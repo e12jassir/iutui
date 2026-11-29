@@ -20,7 +20,7 @@
 
 <br />
 
-Search and play YouTube from your terminal. Use Linux media keys to control playback, or download a track and listen offline. `iutui` (`v0.5.3`) is a keyboard-first TUI and CLI built in Go around `mpv` and `yt-dlp`.
+Search and play YouTube from your terminal. Use Linux media keys to control playback, or download a track and listen offline. `iutui` (`v0.5.4`) is a keyboard-first TUI and CLI built in Go around `mpv` and `yt-dlp`.
 
 ## Quick Install
 
@@ -73,13 +73,13 @@ For audio-only playback of a known YouTube URL, use `iutui play -a '<youtube-url
 
 <br />
 
-Single-video playback resolves through a cookieless `player_client=android` path paired with asynchronous lookahead prefetching. The UI runs inside a single static Go binary built with Bubble Tea and Lip Gloss, keeping the `mpv` demuxer cache bounded to `24 MiB` and leaving zero Python or Node runtime processes behind.
+Single-video playback resolves through a cookieless path (`player_skip=configs` for HD/4K and `player_client=android;player_skip=webpage,configs` for <=480p/audio) paired with asynchronous lookahead prefetching and bounded LRU disk caches. The UI runs inside a single static Go binary built with Bubble Tea and Lip Gloss, keeping the `mpv` demuxer cache bounded to `24 MiB` and leaving zero Python or Node runtime processes behind.
 
 ## Capabilities
 
 | Area | Behavior |
 |---|---|
-| **Playback & Prefetch** | Fast `player_client=android;player_skip=webpage,configs` stream resolution paired with coalesced priority lookups, live `mpv` playlist CDN hot-swapping on track transitions, and smooth `volume-gain` audio fades. |
+| **Playback & Prefetch** | Fast cookieless stream resolution (`player_skip=configs` for HD/4K, `player_client=android;player_skip=webpage,configs` for <=480p/audio) paired with coalesced priority lookups, live `mpv` playlist CDN hot-swapping on track transitions, bounded LRU disk caches, and smooth `volume-gain` audio fades. |
 | **Linux MPRIS2 D-Bus** | Exports track metadata, artist, cover art, position, playback rate, and transport controls over `org.mpris.MediaPlayer2.iutui` for `playerctl`, lock screens, and media keys. |
 | **Live Queue & Autocomplete** | Inspect and edit the active `mpv` queue with `u`; search with `/` using cursor-based editing, persisted search history, and live YouTube suggestions (`Tab` to complete). |
 | **Speed, Loop & Auto-Resume** | Adjust playback rate from `0.5x` to `2.0x` (`{` / `}` / `0`), toggle single-track repeat (`R`), and resume watched videos automatically via `resume.json` with IPC `start=` reuse. |
@@ -104,7 +104,7 @@ Single-video playback resolves through a cookieless `player_client=android` path
 |---|---|
 | `iutui` | Launch the interactive TUI |
 | `iutui --debug-log` | Enable JSON `slog` diagnostics in `$XDG_STATE_HOME/iutui/debug.log` (`0600`) |
-| `iutui --version` | Print installed version (`iutui version 0.5.3`) |
+| `iutui --version` | Print installed version (`iutui version 0.5.4`) |
 | `iutui -q` (`--quick`) | Open the interactive quick selector |
 | `iutui play [-a\|-m\|--pip\|--fs] <id\|url>` | Play a video or URL directly (`-a` audio, `-m` Mix Radio, `--pip`, `--fs`) |
 | `iutui status [--json\|--waybar]` | Print live `mpv` playback state (`plain`, `--json`, or `--waybar`) |
