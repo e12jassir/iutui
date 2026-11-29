@@ -2,6 +2,7 @@ package player
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -206,7 +207,8 @@ func TestBuildMPVArgs_OptionsAndFlagInjection(t *testing.T) {
 				"--keep-open=no",
 				"--force-window=immediate",
 				"--ytdl-format=bestvideo+bestaudio/best",
-				"--ytdl-raw-options=no-playlist=,extractor-args=youtube:player_skip=configs",
+				"--ytdl-raw-options=no-playlist=",
+				"--ytdl-raw-options-append=extractor-args=youtube:player_skip=configs",
 				"--",
 				"https://www.youtube.com/watch?v=abc123",
 			},
@@ -229,7 +231,8 @@ func TestBuildMPVArgs_OptionsAndFlagInjection(t *testing.T) {
 				"--demuxer-max-back-bytes=8MiB",
 				"--force-window=immediate",
 				"--ytdl-format=bestvideo+bestaudio/best",
-				"--ytdl-raw-options=no-playlist=,extractor-args=youtube:player_skip=configs",
+				"--ytdl-raw-options=no-playlist=",
+				"--ytdl-raw-options-append=extractor-args=youtube:player_skip=configs",
 				"--",
 				"https://www.youtube.com/watch?v=abc123",
 			},
@@ -541,8 +544,9 @@ func TestBuildMPVArgs_PerFileOptionScoping(t *testing.T) {
 }
 
 func TestBuildMPVArgs_FastPlaybackExtractorArgsAndYtdlpArgs(t *testing.T) {
-	const androidRaw = "--ytdl-raw-options=no-playlist=,extractor-args=youtube:player_client=android;player_skip=webpage,configs"
-	const hdRaw = "--ytdl-raw-options=no-playlist=,extractor-args=youtube:player_skip=configs"
+	const noPlaylistRaw = "--ytdl-raw-options=no-playlist="
+	const androidAppend = "--ytdl-raw-options-append=extractor-args=youtube:player_client=android;player_skip=webpage,configs"
+	const hdAppend = "--ytdl-raw-options-append=extractor-args=youtube:player_skip=configs"
 
 	cases := []struct {
 		name string
@@ -552,33 +556,36 @@ func TestBuildMPVArgs_FastPlaybackExtractorArgsAndYtdlpArgs(t *testing.T) {
 		{
 			name: "audio mode uses android webpage,configs skip",
 			opts: LaunchOpts{Mode: "audio", FastPlayback: true, URL: "https://www.youtube.com/watch?v=abc"},
-			want: androidRaw,
+			want: androidAppend,
 		},
 		{
 			name: "AudioOnly flag uses android webpage,configs skip",
 			opts: LaunchOpts{Mode: "window", AudioOnly: true, FastPlayback: true, URL: "https://www.youtube.com/watch?v=abc"},
-			want: androidRaw,
+			want: androidAppend,
 		},
 		{
 			name: "480p video uses android webpage,configs skip",
 			opts: LaunchOpts{Mode: "window", Quality: 480, FastPlayback: true, URL: "https://www.youtube.com/watch?v=abc"},
-			want: androidRaw,
+			want: androidAppend,
 		},
 		{
 			name: "720p video uses player_skip=configs",
 			opts: LaunchOpts{Mode: "window", Quality: 720, FastPlayback: true, URL: "https://www.youtube.com/watch?v=abc"},
-			want: hdRaw,
+			want: hdAppend,
 		},
 		{
 			name: "1080p video uses player_skip=configs",
 			opts: LaunchOpts{Mode: "window", Quality: 1080, FastPlayback: true, URL: "https://www.youtube.com/watch?v=abc"},
-			want: hdRaw,
+			want: hdAppend,
 		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			got := BuildMPVArgs(tc.opts)
+			if !slices.Contains(got, noPlaylistRaw) {
+				t.Fatalf("BuildMPVArgs() = %v, missing %q", got, noPlaylistRaw)
+			}
 			if !slices.Contains(got, tc.want) {
 				t.Fatalf("BuildMPVArgs() = %v, want %q", got, tc.want)
 			}
@@ -601,4 +608,39 @@ func TestBuildMPVArgs_FastPlaybackExtractorArgsAndYtdlpArgs(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestBuildMPVArgs_AcceptedByRealMPV(t *testing.T) {
+	mpvBin, err := exec.LookPath("mpv")
+	if err != nil {
+		t.Skip("mpv not installed")
+	}
+
+	cases := []struct {
+		name string
+		opts LaunchOpts
+	}{
+		{
+			name: "audio fast playback",
+			opts: LaunchOpts{Mode: "audio", AudioOnly: true, Quality: 480, Volume: 80, FastPlayback: true},
+		},
+		{
+			name: "480p video fast playback",
+			opts: LaunchOpts{Mode: "window", Quality: 480, Volume: 80, FastPlayback: true},
+		},
+		{
+			name: "1080p video fast playback",
+			opts: LaunchOpts{Mode: "window", Quality: 1080, Volume: 80, FastPlayback: true},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			args := append([]string{"--no-config", "--vo=null", "--ao=null", "--idle=no"}, BuildMPVArgs(tc.opts)...)
+			out, err := exec.Command(mpvBin, args...).CombinedOutput()
+			if err != nil {
+				t.Fatalf("mpv rejected BuildMPVArgs(%s): %v\nargs: %v\noutput:\n%s", tc.name, err, args, string(out))
+			}
+		})
+	}
 }

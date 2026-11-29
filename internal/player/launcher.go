@@ -110,9 +110,15 @@ func BuildMPVArgs(opts LaunchOpts) []string {
 	}
 	if opts.FastPlayback && !opts.AllowPlaylist {
 		if opts.AudioOnly || opts.Mode == "audio" || (opts.Quality > 0 && opts.Quality <= 480) {
-			args = append(args, "--ytdl-raw-options=no-playlist=,extractor-args="+fastAndroidExtractorArgs)
+			args = append(args,
+				"--ytdl-raw-options=no-playlist=",
+				"--ytdl-raw-options-append=extractor-args="+fastAndroidExtractorArgs,
+			)
 		} else {
-			args = append(args, "--ytdl-raw-options=no-playlist=,extractor-args="+fastHDExtractorArgs)
+			args = append(args,
+				"--ytdl-raw-options=no-playlist=",
+				"--ytdl-raw-options-append=extractor-args="+fastHDExtractorArgs,
+			)
 		}
 	} else if opts.CookieJarPath != "" {
 		args = append(args, "--ytdl-raw-options=cookies="+opts.CookieJarPath+","+playlistOpt)
