@@ -468,6 +468,9 @@ func (c *IPCClient) resolvePlayTarget(waitCtx context.Context, v model.Video, mo
 			if st.AudioURL != "" {
 				plan.url = st.AudioURL
 				c.registerResolvedURL(st.AudioURL, vid)
+				if !v.IsLive && c.audioCache != nil {
+					c.audioCache.CacheAsync(c.ctx, vid, st.AudioURL)
+				}
 			}
 			plan.audioFile = ""
 			return
@@ -478,6 +481,18 @@ func (c *IPCClient) resolvePlayTarget(waitCtx context.Context, v model.Video, mo
 			c.registerResolvedURL(st.VideoURL, vid)
 		}
 	}
+	tryAudioDiskCache := func(vid string) bool {
+		if !wantAudio || v.IsLive || c.audioCache == nil {
+			return false
+		}
+		if localPath, ok := c.audioCache.Lookup(vid); ok {
+			plan.url = localPath
+			plan.audioFile = ""
+			c.registerResolvedURL(localPath, vid)
+			return true
+		}
+		return false
+	}
 
 	if !allowPlaylist {
 		if mode != "mix" && c.autoplay.Load() && !v.IsLive && v.ID != "" {
@@ -486,6 +501,9 @@ func (c *IPCClient) resolvePlayTarget(waitCtx context.Context, v model.Video, mo
 				plan.seedID = seed
 				plan.targetURL = "https://www.youtube.com/watch?v=" + seed + "&list=RD" + seed
 			}
+		}
+		if tryAudioDiskCache(v.ID) {
+			return plan
 		}
 		if c.resolver != nil && !v.IsLive {
 			if st, ok := c.resolver.WaitOrGetForMode(waitCtx, v.ID, wantAudio, streamWaitTimeout); ok {
@@ -498,6 +516,9 @@ func (c *IPCClient) resolvePlayTarget(waitCtx context.Context, v model.Video, mo
 	if seedID != "" {
 		plan.url = "https://www.youtube.com/watch?v=" + seedID
 		plan.fallbackURL = plan.url
+		if tryAudioDiskCache(seedID) {
+			return plan
+		}
 		if c.resolver != nil {
 			if st, ok := c.resolver.WaitOrGetForMode(waitCtx, seedID, wantAudio, streamWaitTimeout); ok {
 				applyResolved(seedID, st)
@@ -513,6 +534,9 @@ func (c *IPCClient) resolvePlayTarget(waitCtx context.Context, v model.Video, mo
 		plan.url = "https://www.youtube.com/watch?v=" + plan.seedID
 		plan.fallbackURL = plan.url
 		plan.playlistIDs = ids[1:]
+		if tryAudioDiskCache(plan.seedID) {
+			return plan
+		}
 		if c.resolver != nil {
 			if st, ok := c.resolver.WaitOrGetForMode(waitCtx, plan.seedID, wantAudio, streamWaitTimeout); ok {
 				applyResolved(plan.seedID, st)

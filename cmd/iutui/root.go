@@ -436,6 +436,7 @@ func runTUI(paths platform.Paths) error {
 	}
 	eng := player.NewIPCClient(
 		player.WithSocketPath(paths.SocketPath),
+		player.WithCacheDir(paths.CacheDir, cfg.AudioCacheMB),
 		player.WithRadioClient(player.NewRadioClient(player.WithRadioCookiesPath(cookieJar))),
 		player.WithLaunchDefaults(player.LaunchOpts{
 			Mode:          cfg.DefaultMode,

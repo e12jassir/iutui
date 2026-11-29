@@ -11,6 +11,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -142,6 +143,22 @@ func WithRadioClient(rc *RadioClient) IPCOption {
 	}
 }
 
+// WithCacheDir configures bounded disk caches for played audio tracks (LRU capped at audioCacheMB),
+// resolved playlists, and resolved stream URLs inside cacheDir.
+func WithCacheDir(cacheDir string, audioCacheMB int) IPCOption {
+	return func(c *IPCClient) {
+		dir := strings.TrimSpace(cacheDir)
+		if dir == "" {
+			return
+		}
+		c.streamCachePath = filepath.Join(dir, "streams.json")
+		c.playlistCache = NewPlaylistDiskCache(filepath.Join(dir, "playlists.json"))
+		if audioCacheMB > 0 {
+			c.audioCache = NewAudioDiskCache(filepath.Join(dir, "audio"), audioCacheMB)
+		}
+	}
+}
+
 // Chapter represents a single playback chapter marker reported by mpv.
 type Chapter struct {
 	Title string  `json:"title"`
@@ -174,6 +191,9 @@ type IPCClient struct {
 	lastVideo        model.Video
 	lastMode         string
 	resolver         *StreamResolver
+	streamCachePath  string
+	audioCache       *AudioDiskCache
+	playlistCache    *PlaylistDiskCache
 	prefetchLimitSet bool
 	prefetchLimit    int
 
@@ -286,6 +306,9 @@ func NewIPCClient(opts ...IPCOption) *IPCClient {
 	}
 	if c.prefetchLimitSet && c.resolver != nil {
 		c.resolver.SetPrefetchLimit(c.prefetchLimit)
+	}
+	if c.streamCachePath != "" && c.resolver != nil {
+		c.resolver.SetDiskCachePath(c.streamCachePath)
 	}
 	if c.radioClient != nil && strings.TrimSpace(c.launchDefaults.CookieJarPath) != "" {
 		c.radioClient.SetCookiesPath(c.launchDefaults.CookieJarPath)
@@ -1642,6 +1665,9 @@ func (c *IPCClient) Close() error {
 	})
 
 	c.wg.Wait()
+	if c.audioCache != nil {
+		c.audioCache.Close()
+	}
 	return nil
 }
 

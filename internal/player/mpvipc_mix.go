@@ -413,6 +413,12 @@ func (c *IPCClient) appendMixTracks(mixCtx context.Context, seq uint64, targetUR
 
 func (c *IPCClient) appendTrackToMPV(ctx context.Context, tr RadioTrack, appendMode string) error {
 	url := fmt.Sprintf("https://www.youtube.com/watch?v=%s", tr.ID)
+	if c.audioCache != nil && c.wantAudioOnlyPlayback() {
+		if localPath, ok := c.audioCache.Lookup(tr.ID); ok {
+			url = localPath
+			c.registerResolvedURL(localPath, tr.ID)
+		}
+	}
 	if title := tr.DisplayTitle(); title != "" {
 		if _, err := c.sendCommand(ctx, "loadfile", url, appendMode, -1, map[string]any{"force-media-title": title}); err == nil {
 			return nil
@@ -575,6 +581,9 @@ func (c *IPCClient) hotSwapPlaylistSlotWithStream(ctx context.Context, targetIdx
 	}
 
 	c.registerResolvedURL(cdnURL, vid)
+	if wantAudio && c.audioCache != nil && (strings.HasPrefix(cdnURL, "http://") || strings.HasPrefix(cdnURL, "https://")) {
+		c.audioCache.CacheAsync(c.ctx, vid, cdnURL)
+	}
 	opts := map[string]any{}
 	if title != "" {
 		opts["force-media-title"] = title
@@ -651,6 +660,12 @@ func (c *IPCClient) maybeSwapPlaylistTargetWithCachedCDN(ctx context.Context, cm
 		return
 	}
 	wantAudio := c.wantAudioOnlyPlayback()
+	if wantAudio && c.audioCache != nil {
+		if localPath, ok := c.audioCache.Lookup(vid); ok {
+			c.hotSwapPlaylistSlotWithStream(swapCtx, targetIdx, vid, items[targetIdx].Title, ResolvedStream{AudioURL: localPath}, true, false)
+			return
+		}
+	}
 	if st, ok := c.resolver.GetCachedForMode(vid, wantAudio); ok {
 		c.hotSwapPlaylistSlotWithStream(swapCtx, targetIdx, vid, items[targetIdx].Title, st, wantAudio, false)
 	}
@@ -682,6 +697,14 @@ func (c *IPCClient) prefetchUpcomingTracks(pos, count int) {
 		vid := ExtractYouTubeID(items[idx].Filename)
 		if vid == "" {
 			continue
+		}
+		if wantAudio && c.audioCache != nil {
+			if localPath, ok := c.audioCache.Lookup(vid); ok {
+				swapCtx, swapCancel := context.WithTimeout(c.ctx, 1500*time.Millisecond)
+				c.hotSwapPlaylistSlotWithStream(swapCtx, idx, vid, items[idx].Title, ResolvedStream{AudioURL: localPath}, true, true)
+				swapCancel()
+				continue
+			}
 		}
 		c.resolver.Prefetch(c.ctx, model.Video{ID: vid, Title: items[idx].Title})
 		targets = append(targets, targetSlot{idx: idx, vid: vid, title: items[idx].Title})
@@ -805,6 +828,14 @@ func (c *IPCClient) fetchPlaylistIDs(ctx context.Context, targetURL string, limi
 	if limit <= 0 {
 		limit = 25
 	}
+	if c.playlistCache != nil {
+		if cached, ok := c.playlistCache.Get(targetURL); ok && len(cached) > 0 {
+			if len(cached) > limit {
+				return cached[:limit]
+			}
+			return cached
+		}
+	}
 
 	c.launchMu.RLock()
 	ytdlpBin := c.launchDefaults.YtdlpBin
@@ -848,7 +879,11 @@ func (c *IPCClient) fetchPlaylistIDs(ctx context.Context, targetURL string, limi
 		return nil
 	}
 
-	return parsePlaylistIDs(stdout.Bytes(), limit)
+	ids := parsePlaylistIDs(stdout.Bytes(), limit)
+	if len(ids) > 0 && c.playlistCache != nil {
+		c.playlistCache.Put(targetURL, ids)
+	}
+	return ids
 }
 
 func parsePlaylistIDs(data []byte, limit int) []string {

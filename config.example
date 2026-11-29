@@ -11,6 +11,7 @@ YT_HOME=auto                # auto | foryou | music | subs | later | history | s
 # ── speed & caching ──────────────────────────────────────
 YT_CACHE_TTL=900            # seconds a feed is considered fresh (0 = disable feed & search caching)
 YT_COOKIE_TTL=21600         # seconds between reads of your browser's cookie database
+YT_AUDIO_CACHE_MB=250       # max disk space (MiB) for LRU audio playback cache (0 = off)
 YT_PREFETCH=24              # thumbnails pre-downloaded in parallel (0 = off)
 YT_THUMB_QUALITY=max        # max (HD maxresdefault with hq fallback) | hq | mq
 

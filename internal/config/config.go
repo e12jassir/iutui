@@ -25,6 +25,7 @@ type Config struct {
 	SearchSize    int
 	CacheTTL      int
 	CookieTTL     int
+	AudioCacheMB  int
 	AudioVolume   int
 	Quality       int
 	Speed         float64
@@ -57,6 +58,7 @@ func Default() Config {
 		SearchSize:    40,
 		CacheTTL:      900,
 		CookieTTL:     21600,
+		AudioCacheMB:  250,
 		AudioVolume:   75,
 		Quality:       720, // Crisp HD with ~3x-12x lower data usage than 1080p60/4K60.
 		Speed:         1.0,
@@ -194,6 +196,7 @@ var knownKeys = []string{
 	"YT_SEARCH_SIZE",
 	"YT_CACHE_TTL",
 	"YT_COOKIE_TTL",
+	"YT_AUDIO_CACHE_MB",
 	"YT_AUDIO_VOLUME",
 	"YT_QUALITY",
 	"YT_SPEED",
@@ -307,6 +310,7 @@ func buildConfig(raw map[string]string) Config {
 	cfg.SearchSize = asNum(raw["YT_SEARCH_SIZE"], cfg.SearchSize)
 	cfg.CacheTTL = asNum(raw["YT_CACHE_TTL"], cfg.CacheTTL)
 	cfg.CookieTTL = asNum(raw["YT_COOKIE_TTL"], cfg.CookieTTL)
+	cfg.AudioCacheMB = min(asNum(raw["YT_AUDIO_CACHE_MB"], cfg.AudioCacheMB), 4096)
 	cfg.AudioVolume = asNum(raw["YT_AUDIO_VOLUME"], cfg.AudioVolume)
 	cfg.Quality = asNum(raw["YT_QUALITY"], cfg.Quality)
 	cfg.Prefetch = asNum(raw["YT_PREFETCH"], cfg.Prefetch)

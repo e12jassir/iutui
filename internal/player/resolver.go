@@ -18,7 +18,8 @@ import (
 )
 
 const (
-	streamCacheTTL            = 15 * time.Minute
+	streamCacheTTL            = 90 * time.Minute
+	maxStreamDiskEntries      = 200
 	streamResolveLimit        = 12 * time.Second
 	defaultPrefetchLimit      = 4
 	maxPrefetchLimit          = 8
@@ -31,9 +32,15 @@ const (
 
 // ResolvedStream holds pre-resolved direct CDN stream URLs from yt-dlp or InnerTube.
 type ResolvedStream struct {
-	VideoURL  string
-	AudioURL  string
-	ExpiresAt time.Time
+	VideoURL  string    `json:"video_url,omitempty"`
+	AudioURL  string    `json:"audio_url,omitempty"`
+	ExpiresAt time.Time `json:"expires_at"`
+}
+
+type persistedStreamCache struct {
+	Quality int                       `json:"quality"`
+	Video   map[string]ResolvedStream `json:"video,omitempty"`
+	Audio   map[string]ResolvedStream `json:"audio,omitempty"`
 }
 
 // StreamResolver asynchronously pre-resolves direct stream URLs for selected
@@ -45,6 +52,7 @@ type StreamResolver struct {
 	quality         int
 	audioOnly       bool
 	prefetchLimit   int
+	diskCachePath   string
 	generation      uint64
 	genCtx          context.Context
 	genCancel       context.CancelFunc
@@ -92,6 +100,80 @@ func NewStreamResolver(ytdlpBin string, quality int) *StreamResolver {
 		promotedCh:      make(map[string]chan struct{}),
 		sem:             make(chan struct{}, defaultPrefetchLimit),
 	}
+}
+
+// SetDiskCachePath enables lightweight JSON persistence of resolved stream URLs
+// across restarts, loading any unexpired entries from path immediately.
+func (r *StreamResolver) SetDiskCachePath(path string) {
+	if r == nil {
+		return
+	}
+	trimmed := strings.TrimSpace(path)
+	r.mu.Lock()
+	r.diskCachePath = trimmed
+	q := r.quality
+	r.mu.Unlock()
+	if trimmed == "" {
+		return
+	}
+	raw, err := os.ReadFile(trimmed)
+	if err != nil || len(raw) == 0 {
+		return
+	}
+	var loaded persistedStreamCache
+	if err := json.Unmarshal(raw, &loaded); err != nil {
+		return
+	}
+	now := time.Now()
+	r.mu.Lock()
+	for id, st := range loaded.Audio {
+		if now.Before(st.ExpiresAt) && (st.AudioURL != "" || st.VideoURL != "") {
+			if _, exists := r.audioCache[id]; !exists {
+				r.audioCache[id] = st
+			}
+		}
+	}
+	if loaded.Quality == q {
+		for id, st := range loaded.Video {
+			if now.Before(st.ExpiresAt) && st.VideoURL != "" {
+				if _, exists := r.cache[id]; !exists {
+					r.cache[id] = st
+				}
+			}
+		}
+	}
+	r.mu.Unlock()
+}
+
+func (r *StreamResolver) persistDiskCache() {
+	if r == nil {
+		return
+	}
+	r.mu.RLock()
+	path := r.diskCachePath
+	if path == "" {
+		r.mu.RUnlock()
+		return
+	}
+	now := time.Now()
+	snap := persistedStreamCache{
+		Quality: r.quality,
+		Video:   make(map[string]ResolvedStream),
+		Audio:   make(map[string]ResolvedStream),
+	}
+	for id, st := range r.audioCache {
+		if now.Before(st.ExpiresAt) && len(snap.Audio) < maxStreamDiskEntries {
+			snap.Audio[id] = st
+		}
+	}
+	for id, st := range r.cache {
+		if now.Before(st.ExpiresAt) && len(snap.Video) < maxStreamDiskEntries {
+			snap.Video[id] = st
+		}
+	}
+	r.mu.RUnlock()
+
+	_ = writeJSONAtomic(path, snap)
 }
 
 // SetInnerTubeEndpoint overrides the InnerTube player endpoint (for tests) and enables InnerTube fast path.
@@ -256,7 +338,11 @@ func (r *StreamResolver) Invalidate(videoID string) {
 	r.mu.Lock()
 	delete(r.cache, videoID)
 	delete(r.audioCache, videoID)
+	hasDisk := r.diskCachePath != ""
 	r.mu.Unlock()
+	if hasDisk {
+		r.persistDiskCache()
+	}
 }
 
 // WaitOrGet returns a cached stream for videoID, or waits up to maxWait for an
@@ -362,6 +448,7 @@ func (r *StreamResolver) WaitOrGetForMode(ctx context.Context, videoID string, a
 			return
 		}
 		r.mu.Lock()
+		saved := false
 		if generation == r.generation {
 			if audioOnly {
 				if r.audioCache == nil {
@@ -374,8 +461,12 @@ func (r *StreamResolver) WaitOrGetForMode(ctx context.Context, videoID string, a
 				}
 				r.cache[videoID] = st
 			}
+			saved = r.diskCachePath != ""
 		}
 		r.mu.Unlock()
+		if saved {
+			r.persistDiskCache()
+		}
 	}()
 
 	defer func() {
@@ -611,6 +702,7 @@ func (r *StreamResolver) prefetchInternal(ctx context.Context, v model.Video, mo
 			return
 		}
 		r.mu.Lock()
+		saved := false
 		if generation == r.generation {
 			if wantAudio {
 				if r.audioCache == nil {
@@ -623,8 +715,12 @@ func (r *StreamResolver) prefetchInternal(ctx context.Context, v model.Video, mo
 				}
 				r.cache[v.ID] = st
 			}
+			saved = r.diskCachePath != ""
 		}
 		r.mu.Unlock()
+		if saved {
+			r.persistDiskCache()
+		}
 	}()
 }
 
