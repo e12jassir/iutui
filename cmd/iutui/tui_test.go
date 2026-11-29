@@ -797,3 +797,20 @@ func TestInstallDepsHintAndMissingBins(t *testing.T) {
 		}
 	})
 }
+
+func TestSyncOutputWriterPreservesFileFd(t *testing.T) {
+	f, err := os.CreateTemp(t.TempDir(), "tty-out-*")
+	if err != nil {
+		t.Fatalf("CreateTemp: %v", err)
+	}
+	defer func() { _ = f.Close() }()
+
+	w := &syncOutputWriter{File: f}
+	var fdProvider interface{ Fd() uintptr } = w
+	if fdProvider.Fd() != f.Fd() {
+		t.Fatalf("syncOutputWriter.Fd() = %d, want %d", fdProvider.Fd(), f.Fd())
+	}
+	if _, err := w.Write([]byte("ok")); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+}

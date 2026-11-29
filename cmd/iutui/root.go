@@ -90,14 +90,14 @@ func (n *nativeThumbs) Backend() thumbs.Backend {
 }
 
 type syncOutputWriter struct {
+	*os.File
 	mu sync.Mutex
-	w  io.Writer
 }
 
 func (s *syncOutputWriter) Write(p []byte) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.w.Write(p)
+	return s.File.Write(p)
 }
 
 type systemAdapter struct {
@@ -641,7 +641,7 @@ func runTUI(paths platform.Paths) error {
 		initTheme = theme.ThemeFromPalette(theme.ByName(cfg.Theme))
 	}
 
-	ttyOut := &syncOutputWriter{w: os.Stdout}
+	ttyOut := &syncOutputWriter{File: os.Stdout}
 	tui.SetTTYWriter(ttyOut)
 	defer tui.SetTTYWriter(nil)
 
