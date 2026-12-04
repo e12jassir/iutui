@@ -130,6 +130,8 @@ func TestMixAndPlaylistHelpers(t *testing.T) {
 			want string
 		}{
 			{"valid RD + 11 chars", "RDdQw4w9WgXcQ", "dQw4w9WgXcQ"},
+			{"valid RDAMVM + 11 chars", "RDAMVMdQw4w9WgXcQ", "dQw4w9WgXcQ"},
+			{"valid RDMM + 11 chars", "RDMMdQw4w9WgXcQ", "dQw4w9WgXcQ"},
 			{"trimmed RD + 11 chars", "  RDdQw4w9WgXcQ  ", "dQw4w9WgXcQ"},
 			{"longer RDCLAK playlist", "RDCLAK5uy_k1234567890", ""},
 			{"shorter RD", "RD12345", ""},
@@ -214,4 +216,33 @@ func TestMixAndPlaylistHelpers(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestParseYouTubeURL(t *testing.T) {
+	cases := []struct {
+		raw      string
+		wantKind string
+		wantID   string
+		wantSec  int
+	}{
+		{"https://www.youtube.com/watch?v=dQw4w9WgXcQ", "video", "dQw4w9WgXcQ", 0},
+		{"https://youtube.com/watch?v=dQw4w9WgXcQ&t=1m30s", "video", "dQw4w9WgXcQ", 90},
+		{"youtu.be/dQw4w9WgXcQ?t=45", "video", "dQw4w9WgXcQ", 45},
+		{"https://www.youtube.com/shorts/abcdefghijk", "video", "abcdefghijk", 0},
+		{"https://www.youtube.com/live/abcdefghijk?start=12", "video", "abcdefghijk", 12},
+		{"https://www.youtube.com/playlist?list=PLrAXtmErZgOeiKm4", "playlist", "PLrAXtmErZgOeiKm4", 0},
+		{"https://www.youtube.com/@midudev", "channel", "@midudev", 0},
+		{"https://www.youtube.com/channel/UC1234567890abcdef", "channel", "UC1234567890abcdef", 0},
+		{"regular search query", "", "", 0},
+		{"https://example.com/watch?v=dQw4w9WgXcQ", "", "", 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.raw, func(t *testing.T) {
+			kind, id, sec := ParseYouTubeURL(tc.raw)
+			if kind != tc.wantKind || id != tc.wantID || sec != tc.wantSec {
+				t.Fatalf("ParseYouTubeURL(%q) = (%q, %q, %d), want (%q, %q, %d)",
+					tc.raw, kind, id, sec, tc.wantKind, tc.wantID, tc.wantSec)
+			}
+		})
+	}
 }

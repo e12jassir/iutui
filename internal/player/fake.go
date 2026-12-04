@@ -155,6 +155,14 @@ func (f *FakeEngine) PlayFrom(_ context.Context, v model.Video, mode string, sta
 	return nil
 }
 
+// SetAudioProfile records a live audio profile update on FakeEngine.
+func (f *FakeEngine) SetAudioProfile(_ context.Context, profile string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, FakeCall{Method: "SetAudioProfile", Mode: NormalizeAudioProfile(profile)})
+	return f.err
+}
+
 // Enqueue records the Enqueue call, increments PlaylistCount, and notifies subscribers.
 func (f *FakeEngine) Enqueue(_ context.Context, v model.Video) error {
 	f.mu.Lock()
@@ -548,6 +556,60 @@ func (f *FakeEngine) Status() Status {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.status
+}
+
+// ToggleMute toggles muted playback on FakeEngine and notifies subscribers.
+func (f *FakeEngine) ToggleMute(_ context.Context) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	next := !f.status.Muted
+	f.calls = append(f.calls, FakeCall{Method: "ToggleMute", Enabled: next})
+	if f.err != nil {
+		return f.status.Muted, f.err
+	}
+	f.status.Muted = next
+	f.broadcastLocked(f.status)
+	return next, nil
+}
+
+// SetABLoop sets A-B loop points on FakeEngine and notifies subscribers.
+func (f *FakeEngine) SetABLoop(_ context.Context, aSet bool, a float64, bSet bool, b float64) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, FakeCall{Method: "SetABLoop", Enabled: aSet || bSet, Delta: b})
+	if f.err != nil {
+		return f.err
+	}
+	f.status.ABLoopASet = aSet
+	if aSet {
+		f.status.ABLoopA = a
+	} else {
+		f.status.ABLoopA = 0
+	}
+	f.status.ABLoopBSet = bSet
+	if bSet {
+		f.status.ABLoopB = b
+	} else {
+		f.status.ABLoopB = 0
+	}
+	f.broadcastLocked(f.status)
+	return nil
+}
+
+// ClearABLoop clears A-B loop points on FakeEngine.
+func (f *FakeEngine) ClearABLoop(_ context.Context) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, FakeCall{Method: "ClearABLoop"})
+	if f.err != nil {
+		return f.err
+	}
+	f.status.ABLoopASet = false
+	f.status.ABLoopA = 0
+	f.status.ABLoopBSet = false
+	f.status.ABLoopB = 0
+	f.broadcastLocked(f.status)
+	return nil
 }
 
 // Subscribe returns a channel that receives Status updates until ctx is canceled or Close is called.

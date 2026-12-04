@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -100,6 +101,34 @@ func (s *syncOutputWriter) Write(p []byte) (int, error) {
 	return s.File.Write(p)
 }
 
+// syncFrameWriter serializes Bubble Tea output with Kitty APC writes and wraps
+// alt-screen frame flushes (starting with CSI H) in balanced DEC 2026 Begin/End
+// Synchronized Update sequences at flush time, avoiding Bubble Tea's line diffing
+// ever emitting an unmatched Begin (\x1b[?2026h) without End (\x1b[?2026l).
+type syncFrameWriter struct {
+	*os.File
+	out *syncOutputWriter
+}
+
+func (w *syncFrameWriter) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	w.out.mu.Lock()
+	defer w.out.mu.Unlock()
+	if bytes.HasPrefix(p, []byte("\x1b[H")) {
+		frame := make([]byte, 0, len(p)+16)
+		frame = append(frame, "\x1b[?2026h"...)
+		frame = append(frame, p...)
+		frame = append(frame, "\x1b[?2026l"...)
+		if _, err := w.out.File.Write(frame); err != nil {
+			return 0, err
+		}
+		return len(p), nil
+	}
+	return w.out.File.Write(p)
+}
+
 type systemAdapter struct {
 	sys platform.System
 }
@@ -191,6 +220,7 @@ func newRootCmd() *cobra.Command {
 		newSubscribeCmd(),
 		newChannelsCmd(),
 		newQueueCmd(),
+		newPlaylistsCmd(),
 		newDoctorCmd(),
 	)
 
@@ -414,6 +444,7 @@ func runTUI(paths platform.Paths) error {
 	ytdlpCat.SearchSize = cfg.SearchSize
 	ytdlpCat.SetQuality(cfg.Quality)
 	ytdlpCat.SetExtraArgs(cfg.YtdlpArgs)
+	ytdlpCat.EnableInnerTube()
 	catalogCookieJar := cookieJar
 	if catalogCookieJar == "" && !isCookiesDisabled(cfg.Cookies) && paths.CacheDir != "" {
 		catalogCookieJar = filepath.Join(paths.CacheDir, "cookies.txt")
@@ -423,7 +454,9 @@ func runTUI(paths platform.Paths) error {
 	cat.SetDisableCookieAuthSubs(isCookiesDisabled(cfg.Cookies))
 
 	st := store.NewTSVStore(paths.StateDir)
+	playlistStore := store.NewPlaylistStore(paths.StateDir)
 	musicStats := store.NewListeningStats(paths.StateDir)
+	searchHist := store.NewSearchHistory(paths.StateDir)
 	cat.SubscriptionsProvider = st.Subscriptions
 	cat.LocalMusicProvider = func(ctx context.Context) (catalog.LocalMusicData, error) {
 		liked, _ := st.Liked(ctx)
@@ -432,6 +465,29 @@ func runTUI(paths platform.Paths) error {
 			Liked:   liked,
 			History: hist,
 			Stats:   musicStats.Snapshot(),
+		}, nil
+	}
+	cat.HomeSignalsProvider = func(ctx context.Context) (catalog.HomeSignals, error) {
+		liked, _ := st.Liked(ctx)
+		saved, _ := st.Saved(ctx)
+		hist, _ := st.History(ctx)
+		subs, _ := st.Subscriptions(ctx)
+		queries, _ := searchHist.List()
+		var plVideos []model.Video
+		if pls, err := playlistStore.List(); err == nil {
+			for _, pl := range pls {
+				plVideos = append(plVideos, pl.Videos...)
+			}
+		}
+		return catalog.HomeSignals{
+			Liked:          liked,
+			Saved:          saved,
+			History:        hist,
+			PlaylistVideos: plVideos,
+			Subscriptions:  subs,
+			SearchQueries:  queries,
+			Stats:          musicStats.Snapshot(),
+			Lang:           cfg.Lang,
 		}, nil
 	}
 	eng := player.NewIPCClient(
@@ -448,6 +504,7 @@ func runTUI(paths platform.Paths) error {
 			YtdlpBin:      cfg.YtdlpBin,
 			YtdlpArgs:     cfg.YtdlpArgs,
 			FastPlayback:  true,
+			AudioProfile:  cfg.AudioProfile,
 		}),
 	)
 	defer func() { _ = eng.Close() }()
@@ -461,7 +518,6 @@ func runTUI(paths platform.Paths) error {
 	dl.SetQuality(cfg.Quality)
 	dl.SetExtraArgs(cfg.YtdlpArgs)
 	resumeStore := store.NewResumeStore(paths.StateDir)
-	searchHist := store.NewSearchHistory(paths.StateDir)
 	suggestClient := catalog.NewSuggestClient()
 	thumbRenderer := newNativeThumbs()
 
@@ -484,7 +540,7 @@ func runTUI(paths platform.Paths) error {
 		eng.SetCookieJar(jar)
 		dl.SetCookieJar(jar)
 		if reloadFeed && paths.CacheDir != "" {
-			for _, name := range []string{"feed_home.json", "feed_music.json", "feed_music_local.json", "feed_subs.json"} {
+			for _, name := range []string{"feed_home.json", "feed_home_smart.json", "feed_music.json", "feed_music_local.json", "feed_subs.json"} {
 				_ = os.Remove(filepath.Join(paths.CacheDir, name))
 			}
 		}
@@ -516,8 +572,10 @@ func runTUI(paths platform.Paths) error {
 		Catalog:              cat,
 		Engine:               eng,
 		Store:                st,
+		Playlists:            playlistStore,
 		Downloader:           dl,
 		LyricsClient:         lyricsClient,
+		Details:              catalog.NewDetailsClient(),
 		SuggestProvider:      suggestClient,
 		SearchHistory:        searchHist,
 		ResumeStore:          resumeStore,
@@ -528,6 +586,7 @@ func runTUI(paths platform.Paths) error {
 		InitialQuality:       cfg.Quality,
 		InitialAudioOnly:     cfg.DefaultMode == "audio",
 		InitialDefaultMode:   cfg.DefaultMode,
+		InitialAudioProfile:  cfg.AudioProfile,
 		InitialVolume:        cfg.AudioVolume,
 		InitialPreview:       cfg.Preview,
 		InitialHideShorts:    &hideShorts,
@@ -643,6 +702,7 @@ func runTUI(paths platform.Paths) error {
 	}
 
 	ttyOut := &syncOutputWriter{File: os.Stdout}
+	teaOut := &syncFrameWriter{File: ttyOut.File, out: ttyOut}
 	tui.SetTTYWriter(ttyOut)
 	defer tui.SetTTYWriter(nil)
 
@@ -652,7 +712,7 @@ func runTUI(paths platform.Paths) error {
 			theme:  initTheme,
 			thumbs: thumbRenderer,
 		},
-		tea.WithOutput(ttyOut),
+		tea.WithOutput(teaOut),
 		tea.WithAltScreen(),
 		tea.WithMouseAllMotion(),
 		tea.WithFilter(app.NewBubbleTeaProgramFilter(state)),
@@ -756,12 +816,36 @@ func runTUI(paths platform.Paths) error {
 		"has_cookies", cookieJar != "",
 	)
 
+	var (
+		thumbCoalesceMu    sync.Mutex
+		thumbCoalesceTimer *time.Timer
+	)
 	tui.SetOnThumbReady(func(id string) {
-		if !programDone.Load() {
-			p.Send(app.ThumbReadyMsg{ID: id})
+		if programDone.Load() {
+			return
 		}
+		thumbCoalesceMu.Lock()
+		if thumbCoalesceTimer == nil {
+			thumbCoalesceTimer = time.AfterFunc(45*time.Millisecond, func() {
+				thumbCoalesceMu.Lock()
+				thumbCoalesceTimer = nil
+				thumbCoalesceMu.Unlock()
+				if !programDone.Load() {
+					p.Send(app.ThumbReadyMsg{ID: id})
+				}
+			})
+		}
+		thumbCoalesceMu.Unlock()
 	})
-	defer tui.SetOnThumbReady(nil)
+	defer func() {
+		tui.SetOnThumbReady(nil)
+		thumbCoalesceMu.Lock()
+		if thumbCoalesceTimer != nil {
+			thumbCoalesceTimer.Stop()
+			thumbCoalesceTimer = nil
+		}
+		thumbCoalesceMu.Unlock()
+	}()
 	defer programDone.Store(true)
 
 	sigCh := make(chan os.Signal, 2)
@@ -1022,6 +1106,61 @@ func newQueueCmd() *cobra.Command {
 			return nil
 		},
 	}
+}
+
+func newPlaylistsCmd() *cobra.Command {
+	root := &cobra.Command{
+		Use:   "playlists",
+		Short: "List local playlists (or export one to M3U)",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			paths := platform.ResolvePaths()
+			ps := store.NewPlaylistStore(paths.StateDir)
+			lists, err := ps.List()
+			if err != nil {
+				return err
+			}
+			if len(lists) == 0 {
+				fmt.Fprintln(cmd.OutOrStdout(), "(empty)")
+				return nil
+			}
+			for _, pl := range lists {
+				fmt.Fprintf(cmd.OutOrStdout(), "%s\t%d tracks\t%s\n", pl.ID, len(pl.Videos), pl.Name)
+			}
+			return nil
+		},
+	}
+
+	exportCmd := &cobra.Command{
+		Use:   "export <id-or-name> <dest.m3u>",
+		Short: "Export a local playlist to an Extended M3U file",
+		Args:  cobra.ExactArgs(2),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			paths := platform.ResolvePaths()
+			ps := store.NewPlaylistStore(paths.StateDir)
+			lists, err := ps.List()
+			if err != nil {
+				return err
+			}
+			target := strings.TrimSpace(args[0])
+			var matchedID string
+			for _, pl := range lists {
+				if pl.ID == target || strings.EqualFold(pl.Name, target) {
+					matchedID = pl.ID
+					break
+				}
+			}
+			if matchedID == "" {
+				return fmt.Errorf("playlist %q not found", target)
+			}
+			if err := ps.ExportM3U(matchedID, args[1]); err != nil {
+				return err
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "exported %s -> %s\n", matchedID, args[1])
+			return nil
+		},
+	}
+	root.AddCommand(exportCmd)
+	return root
 }
 
 func newDoctorCmd() *cobra.Command {

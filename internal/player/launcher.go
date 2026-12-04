@@ -23,6 +23,7 @@ type LaunchOpts struct {
 	Quality       int
 	Volume        int
 	Speed         float64
+	AudioProfile  string
 	CookieJarPath string
 	FastPlayback  bool
 	YtdlpBin      string
@@ -62,6 +63,12 @@ func BuildMPVArgs(opts LaunchOpts) []string {
 	}
 	if opts.Speed > 0 && math.Abs(opts.Speed-1.0) > 0.001 {
 		args = append(args, fmt.Sprintf("--speed=%s", strconv.FormatFloat(clampSpeed(opts.Speed), 'f', -1, 64)))
+	}
+	if strings.TrimSpace(opts.AudioProfile) != "" {
+		args = append(args, "--audio-pitch-correction=yes")
+		if af := AudioProfileFilter(opts.AudioProfile); af != "" {
+			args = append(args, "--af="+af)
+		}
 	}
 	var perFileArgs []string
 	if opts.Title != "" {

@@ -32,65 +32,19 @@ func (s *State) handleKey(msg tea.KeyMsg) (*State, tea.Cmd) {
 	if s.ShowHelp {
 		switch key {
 		case "?", "esc":
-			s.ShowHelp = false
+			s.CloseAllModals()
 		case "S":
-			s.ShowHelp = false
-			s.ShowSettings = true
+			s.OpenExclusiveModal(ModalSettings)
 		}
 		return s, nil
 	}
 
-	if s.ShowQueue {
-		switch key {
-		case "esc", "u", "q":
-			s.ShowQueue = false
-			return s, nil
-		case "j", "down":
-			if len(s.MPVPlaylist) > 0 && s.QueueIdx < len(s.MPVPlaylist)-1 {
-				s.QueueIdx++
-				s.syncQueueScroll()
-			}
-			return s, nil
-		case "k", "up":
-			if s.QueueIdx > 0 {
-				s.QueueIdx--
-				s.syncQueueScroll()
-			}
-			return s, nil
-		case "pgdown", "ctrl+d":
-			if len(s.MPVPlaylist) > 0 {
-				step := max(1, s.queueVisibleCount())
-				s.QueueIdx = min(len(s.MPVPlaylist)-1, s.QueueIdx+step)
-				s.syncQueueScroll()
-			}
-			return s, nil
-		case "pgup", "ctrl+u":
-			if len(s.MPVPlaylist) > 0 {
-				step := max(1, s.queueVisibleCount())
-				s.QueueIdx = max(0, s.QueueIdx-step)
-				s.syncQueueScroll()
-			}
-			return s, nil
-		case "home", "g":
-			if len(s.MPVPlaylist) > 0 {
-				s.QueueIdx = 0
-				s.syncQueueScroll()
-			}
-			return s, nil
-		case "end", "G":
-			if len(s.MPVPlaylist) > 0 {
-				s.QueueIdx = len(s.MPVPlaylist) - 1
-				s.syncQueueScroll()
-			}
-			return s, nil
-		case "enter", " ":
-			return s.PlayQueueSelected()
-		case "x", "d", "backspace", "delete":
-			return s.RemoveQueueSelected()
-		case "c":
-			return s.ClearQueue()
-		}
-		return s, nil
+	if s.ShowPalette {
+		return s.handlePaletteKey(msg)
+	}
+
+	if s.ShowQueue && s.QueueSideWidth() == 0 {
+		return s.handleQueueKey(key)
 	}
 
 	if s.ShowChapters {
@@ -148,6 +102,18 @@ func (s *State) handleKey(msg tea.KeyMsg) (*State, tea.Cmd) {
 		return s, nil
 	}
 
+	if s.ShowDetails && s.DetailsSideWidth() == 0 {
+		return s.handleDetailsKey(key)
+	}
+
+	if s.ShowSearchFilters {
+		return s.handleSearchFiltersKey(key)
+	}
+
+	if s.ShowPlaylistModal {
+		return s.handlePlaylistModalKey(msg)
+	}
+
 	if s.ShowSettings {
 		switch key {
 		case "esc", "S", "q":
@@ -184,6 +150,8 @@ func (s *State) handleKey(msg tea.KeyMsg) (*State, tea.Cmd) {
 			return s, s.toggleSubtitlesCmd()
 		case "P":
 			return s, s.togglePiPCmd()
+		case "H":
+			return s.CycleAudioProfile(1)
 		}
 		return s, nil
 	}
@@ -307,18 +275,54 @@ func (s *State) handleKey(msg tea.KeyMsg) (*State, tea.Cmd) {
 		}
 	}
 
+	if s.ShowQueue {
+		return s.handleQueueKey(key)
+	}
+	if s.ShowDetails {
+		return s.handleDetailsKey(key)
+	}
+
 	switch key {
 	case "Q":
 		s.Close()
 		return s, tea.Quit
 	case "?":
-		s.ShowHelp = true
-		return s, nil
+		return s.OpenExclusiveModal(ModalHelp), nil
 	case "S":
-		s.ShowSettings = !s.ShowSettings
-		return s, nil
+		if s.ShowSettings {
+			s.CloseAllModals()
+			return s, nil
+		}
+		return s.OpenExclusiveModal(ModalSettings), nil
 	case "u":
 		return s.OpenQueue()
+	case "ctrl+p", ":":
+		return s.OpenPalette()
+	case "i":
+		return s.OpenDetails(false)
+	case "I":
+		return s.OpenDetails(true)
+	case "\\":
+		if s.View == ViewSearch || s.Focus == FocusMain {
+			return s.OpenSearchFilters()
+		}
+		return s, nil
+	case "E":
+		return s.OpenPlaylistModal()
+	case "X":
+		return s.DeleteSelectedLocalPlaylist()
+	case "N":
+		switch s.View {
+		case ViewHome:
+			return s.LoadMoreHome()
+		case ViewSearch:
+			return s.LoadMoreSearch()
+		case ViewChannel:
+			return s.LoadMoreChannel()
+		case ViewPlaylist:
+			return s.LoadMorePlaylist()
+		}
+		return s, nil
 	case "/":
 		s.openSearchFocus(s.View == ViewSearch)
 		return s, nil
@@ -333,6 +337,14 @@ func (s *State) handleKey(msg tea.KeyMsg) (*State, tea.Cmd) {
 		return s, nil
 	case "esc":
 		if s.Focus == FocusSidebar {
+			s.Focus = FocusMain
+			return s, nil
+		}
+		if s.View == ViewPlaylist {
+			s.View = s.PrevView
+			if s.View == ViewPlaylist {
+				s.View = ViewHome
+			}
 			s.Focus = FocusMain
 			return s, nil
 		}
@@ -362,7 +374,18 @@ func (s *State) handleKey(msg tea.KeyMsg) (*State, tea.Cmd) {
 			step = s.GridCols()
 		}
 		s.SetSelection(s.activeIdx() + step)
-		return s, s.enrichVisibleMetadataCmd(s.VisibleItems(), s.activeIdx())
+		var moreCmd tea.Cmd
+		switch s.View {
+		case ViewHome:
+			moreCmd = s.maybeAutoLoadMoreHome()
+		case ViewSearch:
+			moreCmd = s.maybeAutoLoadMoreSearch()
+		case ViewChannel:
+			moreCmd = s.maybeAutoLoadMoreChannel()
+		case ViewPlaylist:
+			moreCmd = s.maybeAutoLoadMorePlaylist()
+		}
+		return s, tea.Batch(s.enrichVisibleMetadataCmd(s.VisibleItems(), s.activeIdx()), moreCmd)
 	case "k", "up":
 		if s.Focus == FocusSidebar {
 			return s.cycleSidebarTab(-1)
@@ -398,9 +421,15 @@ func (s *State) handleKey(msg tea.KeyMsg) (*State, tea.Cmd) {
 	case "5":
 		return s.SwitchTab(model.TabDownloads)
 	case "[":
+		if s.View == ViewChannel {
+			return s.SwitchChannelTab(s.ChannelTab - 1)
+		}
 		s.CycleChip(-1)
 		return s, s.maybeFetchLiveChip()
 	case "]":
+		if s.View == ViewChannel {
+			return s.SwitchChannelTab(s.ChannelTab + 1)
+		}
 		s.CycleChip(1)
 		return s, s.maybeFetchLiveChip()
 	case "enter":
@@ -414,6 +443,9 @@ func (s *State) handleKey(msg tea.KeyMsg) (*State, tea.Cmd) {
 	case "v":
 		return s.PlaySelected("video")
 	case "x", "V":
+		if key == "x" && s.View == ViewPlaylist && s.PlaylistIsLocal {
+			return s.RemoveSelectedFromLocalPlaylist()
+		}
 		return s.ToggleVideoMode()
 	case "C":
 		return s, s.toggleSubtitlesCmd()
@@ -470,6 +502,8 @@ func (s *State) handleKey(msg tea.KeyMsg) (*State, tea.Cmd) {
 		return s.CycleTheme()
 	case "A":
 		return s.ToggleAutoplay()
+	case "H":
+		return s.CycleAudioProfile(1)
 	case " ":
 		return s, s.engineCmd(func(ctx context.Context) error { return s.Deps.Engine.TogglePause(ctx) }, "")
 	case "n":
@@ -492,6 +526,12 @@ func (s *State) handleKey(msg tea.KeyMsg) (*State, tea.Cmd) {
 		return s.SetPlaybackSpeed(1.0)
 	case "R":
 		return s.ToggleLoop()
+	case "M":
+		return s.ToggleMute()
+	case "K":
+		return s.CycleABLoop()
+	case "e":
+		return s.CycleSleepTimer()
 	case "r":
 		if s.View == ViewSearch && strings.TrimSpace(s.SearchQuery) != "" {
 			return s.RefreshCurrentSearch()
@@ -514,8 +554,66 @@ func (s *State) insertSearchText(ins string) {
 	s.setSearchDraft(string(next), cur+len(insRunes))
 }
 
+func (s *State) handleQueueKey(key string) (*State, tea.Cmd) {
+	switch key {
+	case "esc", "u", "q":
+		s.ShowQueue = false
+		return s, nil
+	case "/":
+		s.openSearchFocus(s.View == ViewSearch)
+		return s, nil
+	case "ctrl+p":
+		return s.OpenPalette()
+	case "j", "down":
+		if len(s.MPVPlaylist) > 0 && s.QueueIdx < len(s.MPVPlaylist)-1 {
+			s.QueueIdx++
+			s.syncQueueScroll()
+		}
+		return s, nil
+	case "k", "up":
+		if s.QueueIdx > 0 {
+			s.QueueIdx--
+			s.syncQueueScroll()
+		}
+		return s, nil
+	case "pgdown", "ctrl+d":
+		if len(s.MPVPlaylist) > 0 {
+			step := max(1, s.queueVisibleCount())
+			s.QueueIdx = min(len(s.MPVPlaylist)-1, s.QueueIdx+step)
+			s.syncQueueScroll()
+		}
+		return s, nil
+	case "pgup", "ctrl+u":
+		if len(s.MPVPlaylist) > 0 {
+			step := max(1, s.queueVisibleCount())
+			s.QueueIdx = max(0, s.QueueIdx-step)
+			s.syncQueueScroll()
+		}
+		return s, nil
+	case "home", "g":
+		if len(s.MPVPlaylist) > 0 {
+			s.QueueIdx = 0
+			s.syncQueueScroll()
+		}
+		return s, nil
+	case "end", "G":
+		if len(s.MPVPlaylist) > 0 {
+			s.QueueIdx = len(s.MPVPlaylist) - 1
+			s.syncQueueScroll()
+		}
+		return s, nil
+	case "enter", " ":
+		return s.PlayQueueSelected()
+	case "x", "d", "backspace", "delete":
+		return s.RemoveQueueSelected()
+	case "c":
+		return s.ClearQueue()
+	}
+	return s, nil
+}
+
 func (s *State) openSearchFocus(prefill bool) {
-	defer s.syncMouseSnapshot()
+	s.CloseAllModals()
 	s.Focus = FocusSearch
 	s.SearchSuggestions = nil
 	s.SuggestIdx = -1
@@ -530,7 +628,6 @@ func (s *State) openSearchFocus(prefill bool) {
 }
 
 func (s *State) onSearchDraftChanged() tea.Cmd {
-	defer s.syncMouseSnapshot()
 	s.SearchSuggestions = nil
 	s.SuggestIdx = -1
 	if s.suggestCancel != nil {
@@ -616,8 +713,16 @@ func (s *State) SubmitSearch() (*State, tea.Cmd) {
 		s.setSearchDraft("", 0)
 		return s, nil
 	}
+	if kind, id, startSec := model.ParseYouTubeURL(q); kind != "" {
+		return s.openDirectYouTubeURL(kind, id, startSec)
+	}
+	var histCmd tea.Cmd
 	if s.Deps.SearchHistory != nil {
-		_ = s.Deps.SearchHistory.Record(q)
+		sh := s.Deps.SearchHistory
+		histCmd = func() tea.Msg {
+			_ = sh.Record(q)
+			return nil
+		}
 	}
 	if s.searchCancel != nil {
 		s.searchCancel()
@@ -628,6 +733,8 @@ func (s *State) SubmitSearch() (*State, tea.Cmd) {
 	s.SearchQuery = q
 	s.setSearchDraft("", 0)
 	s.SearchResults = nil
+	s.SearchContinuation = ""
+	s.SearchMoreLoading = false
 	s.View = ViewSearch
 	s.Focus = FocusMain
 	s.SearchPending = true
@@ -638,16 +745,18 @@ func (s *State) SubmitSearch() (*State, tea.Cmd) {
 	s.searchCancel = cancel
 	catPort := s.Deps.Catalog
 	errNoCatalog := s.Catalog().App.ErrCatalogUnconfigured
+	filter := s.SearchFilter
+	lang := s.Lang
 
 	searchCmd := func() tea.Msg {
 		defer cancel()
 		if catPort == nil {
 			return SearchDoneMsg{Query: q, Seq: seq, Err: errors.New(errNoCatalog)}
 		}
-		videos, err := catPort.Search(ctx, q)
-		return SearchDoneMsg{Query: q, Seq: seq, Videos: videos, Err: err}
+		videos, cont, err := executeCatalogSearch(ctx, catPort, q, filter, lang)
+		return SearchDoneMsg{Query: q, Seq: seq, Videos: videos, Continuation: cont, Err: err}
 	}
-	return s, tea.Batch(searchCmd, s.ensureAnimTick())
+	return s, tea.Batch(histCmd, searchCmd, s.ensureAnimTick())
 }
 
 type searchRefresher interface {
@@ -669,6 +778,8 @@ func (s *State) RefreshCurrentSearch() (*State, tea.Cmd) {
 	seq := s.searchSeq
 
 	s.SearchResults = nil
+	s.SearchContinuation = ""
+	s.SearchMoreLoading = false
 	s.View = ViewSearch
 	s.Focus = FocusMain
 	s.SearchPending = true
@@ -679,11 +790,17 @@ func (s *State) RefreshCurrentSearch() (*State, tea.Cmd) {
 	s.searchCancel = cancel
 	catPort := s.Deps.Catalog
 	errNoCatalog := s.Catalog().App.ErrCatalogUnconfigured
+	filter := s.SearchFilter
+	lang := s.Lang
 
 	searchCmd := func() tea.Msg {
 		defer cancel()
 		if catPort == nil {
 			return SearchDoneMsg{Query: q, Seq: seq, Err: errors.New(errNoCatalog)}
+		}
+		if !filter.IsDefault() {
+			videos, cont, err := executeCatalogSearch(ctx, catPort, q, filter, lang)
+			return SearchDoneMsg{Query: q, Seq: seq, Videos: videos, Continuation: cont, Err: err}
 		}
 		var (
 			videos []model.Video
@@ -726,13 +843,9 @@ func (s *State) SwitchTab(tab model.Tab) (*State, tea.Cmd) {
 	s.ScrollOffset = 0
 	s.HomeChip = 0
 	if tab == model.TabPlaylists {
-		var pls []model.Video
-		for _, v := range s.Feeds[model.TabHome] {
-			if strings.HasPrefix(v.ID, "RD") || strings.Contains(strings.ToLower(v.Title), "mix") || strings.Contains(strings.ToLower(v.Title), "playlist") {
-				pls = append(pls, v)
-			}
-		}
+		pls := s.buildPlaylistsFeed()
 		s.Feeds[model.TabPlaylists] = pls
+		s.visibleKey = visibleCacheKey{}
 		return s, s.enrichVisibleMetadataCmd(pls, 0)
 	}
 	if tab == model.TabWatchLater || tab == model.TabLiked {

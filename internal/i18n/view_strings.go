@@ -141,6 +141,57 @@ type ViewStrings struct {
 	LyricsCloseHint   string
 	LyricsUnavailable string
 	LyricsPanelTitle  string
+
+	// Video Details & Comments
+	DetailsPanelTitle     string
+	DetailsTabInfo        string
+	DetailsTabComments    string
+	DetailsTabRelated     string
+	DetailsLoading        string
+	DetailsNoDesc         string
+	DetailsTimestampsHdr  string
+	DetailsCommentsEmpty  string
+	DetailsCommentsLoad   string
+	DetailsRelatedEmpty   string
+	DetailsSortTop        string
+	DetailsSortNewest     string
+	DetailsLoadMoreHint   string
+	DetailsLoadingMore    string
+	DetailsPinned         string
+	DetailsCreator        string
+	DetailsFooterInfo     string
+	DetailsFooterComments string
+	DetailsFooterRelated  string
+
+	// Search Filters & Pagination
+	FilterModalTitle  string
+	FilterModalApply  string
+	FilterModalReset  string
+	FilterModalFooter string
+	SearchFilterBadge string // {summary}
+
+	// Channel Tabs & Playlists
+	ChannelTabVideos    string
+	ChannelTabPopular   string
+	ChannelTabLive      string
+	ChannelTabPlaylists string
+	HeaderPlaylist      string // {title}
+	LoadingPlaylist     string
+	EmptyPlaylist       string
+	PlaylistLocalTag    string
+	PlaylistModalTitle  string
+	PlaylistModalCreate string
+	PlaylistModalPrompt string
+	PlaylistModalFooter string
+	PlaylistCountFmt    string // {n}
+	HelpPlayExtras      string
+	HelpDetailsSearch   string
+
+	// Command Palette
+	PaletteTitle       string
+	PalettePlaceholder string
+	PaletteEmpty       string
+	PaletteFooter      string
 }
 
 func esViewStrings() ViewStrings {
@@ -271,6 +322,53 @@ func esViewStrings() ViewStrings {
 		ShortTabHistory:   "Hist",
 		LyricsUnavailable: "Sin letra disponible",
 		LyricsPanelTitle:  "♫ Letras",
+
+		DetailsPanelTitle:     " 󰋼 Detalles del video",
+		DetailsTabInfo:        "Info",
+		DetailsTabComments:    "Comentarios",
+		DetailsTabRelated:     "Relacionados",
+		DetailsLoading:        "Cargando detalles...",
+		DetailsNoDesc:         "Sin descripción disponible",
+		DetailsTimestampsHdr:  "Marcas de tiempo (Enter/Click para saltar)",
+		DetailsCommentsEmpty:  "Sin comentarios disponibles",
+		DetailsCommentsLoad:   "Cargando comentarios...",
+		DetailsRelatedEmpty:   "Sin videos relacionados",
+		DetailsSortTop:        "Destacados",
+		DetailsSortNewest:     "Recientes",
+		DetailsLoadMoreHint:   "[N] Cargar más",
+		DetailsLoadingMore:    "Cargando más...",
+		DetailsPinned:         "Fijado",
+		DetailsCreator:        "Creador",
+		DetailsFooterInfo:     "1-3 Pestaña · ↑/↓ Desplazar · Enter Saltar marca · Esc",
+		DetailsFooterComments: "1-3 Pestaña · ↑/↓ · s Orden · N Más · Esc",
+		DetailsFooterRelated:  "1-3 Pestaña · ↑/↓ · Enter Play · q Cola · g Canal",
+
+		FilterModalTitle:  "🔍 Filtros de búsqueda",
+		FilterModalApply:  "Aplicar búsqueda",
+		FilterModalReset:  "Restablecer",
+		FilterModalFooter: "  [↑/↓] Campo · [←/→/Enter] Cambiar · [r] Reset · [Esc] Cerrar",
+		SearchFilterBadge: "Filtro: {summary}",
+
+		ChannelTabVideos:    "Videos",
+		ChannelTabPopular:   "Populares",
+		ChannelTabLive:      "En vivo",
+		ChannelTabPlaylists: "Playlists",
+		HeaderPlaylist:      "Playlist: {title}",
+		LoadingPlaylist:     "Cargando playlist...",
+		EmptyPlaylist:       "No hay videos en esta playlist. Pulsa Esc para volver.",
+		PlaylistLocalTag:    "Playlist local",
+		PlaylistModalTitle:  "♫ Guardar en playlist",
+		PlaylistModalCreate: "+ Crear nueva playlist",
+		PlaylistModalPrompt: "Nombre de la nueva playlist:",
+		PlaylistModalFooter: "  [↑/↓] Mover · [Enter] Alternar/Crear · [d] Borrar · [Esc]",
+		PlaylistCountFmt:    "{n} videos",
+		HelpPlayExtras:      "Silenciar · Loop A-B · Temporizador",
+		HelpDetailsSearch:   "Detalles · Filtros · Playlists · Más",
+
+		PaletteTitle:       "⌘ Paleta de comandos",
+		PalettePlaceholder: "Escribe una acción o atajo...",
+		PaletteEmpty:       "  Sin comandos coincidentes",
+		PaletteFooter:      "  [↑/↓] Mover · [Enter] Ejecutar · [Esc] Cerrar",
 	}
 }
 
@@ -402,5 +500,52 @@ func enViewStrings() ViewStrings {
 		ShortTabSubs:      "Subs",
 		ShortTabDownloads: "Dls",
 		ShortTabHistory:   "Hist",
+
+		DetailsPanelTitle:     " 󰋼 Video Details",
+		DetailsTabInfo:        "Info",
+		DetailsTabComments:    "Comments",
+		DetailsTabRelated:     "Related",
+		DetailsLoading:        "Loading details...",
+		DetailsNoDesc:         "No description available",
+		DetailsTimestampsHdr:  "Timestamps (Enter/Click to seek)",
+		DetailsCommentsEmpty:  "No comments available",
+		DetailsCommentsLoad:   "Loading comments...",
+		DetailsRelatedEmpty:   "No related videos",
+		DetailsSortTop:        "Top",
+		DetailsSortNewest:     "Newest",
+		DetailsLoadMoreHint:   "[N] Load more",
+		DetailsLoadingMore:    "Loading more...",
+		DetailsPinned:         "Pinned",
+		DetailsCreator:        "Creator",
+		DetailsFooterInfo:     "1-3 Tab · ↑/↓ Scroll · Enter Jump timestamp · Esc",
+		DetailsFooterComments: "1-3 Tab · ↑/↓ · s Sort · N More · Esc",
+		DetailsFooterRelated:  "1-3 Tab · ↑/↓ · Enter Play · q Queue · g Channel",
+
+		FilterModalTitle:  "🔍 Search Filters",
+		FilterModalApply:  "Apply search",
+		FilterModalReset:  "Reset",
+		FilterModalFooter: "  [↑/↓] Field · [←/→/Enter] Cycle · [r] Reset · [Esc] Close",
+		SearchFilterBadge: "Filter: {summary}",
+
+		ChannelTabVideos:    "Videos",
+		ChannelTabPopular:   "Popular",
+		ChannelTabLive:      "Live",
+		ChannelTabPlaylists: "Playlists",
+		HeaderPlaylist:      "Playlist: {title}",
+		LoadingPlaylist:     "Loading playlist...",
+		EmptyPlaylist:       "No videos in this playlist. Press Esc to go back.",
+		PlaylistLocalTag:    "Local playlist",
+		PlaylistModalTitle:  "♫ Save to playlist",
+		PlaylistModalCreate: "+ Create new playlist",
+		PlaylistModalPrompt: "New playlist name:",
+		PlaylistModalFooter: "  [↑/↓] Move · [Enter] Toggle/Create · [d] Delete · [Esc]",
+		PlaylistCountFmt:    "{n} videos",
+		HelpPlayExtras:      "Mute · A-B Loop · Sleep timer",
+		HelpDetailsSearch:   "Details · Filters · Playlists · More",
+
+		PaletteTitle:       "⌘ Command Palette",
+		PalettePlaceholder: "Type a command or shortcut...",
+		PaletteEmpty:       "  No matching commands",
+		PaletteFooter:      "  [↑/↓] Move · [Enter] Run · [Esc] Close",
 	}
 }

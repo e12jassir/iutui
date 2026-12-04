@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/e12jassir/iutui/internal/catalog"
 	"github.com/e12jassir/iutui/internal/i18n"
 	"github.com/e12jassir/iutui/internal/model"
 	"github.com/mattn/go-runewidth"
@@ -24,6 +25,26 @@ const (
 func (s *State) handleMouse(msg tea.MouseMsg) (*State, tea.Cmd) {
 	switch {
 	case msg.Button == tea.MouseButtonWheelDown:
+		if s.ShowHelp || s.ShowStillWatching {
+			return s, nil
+		}
+		if s.ShowPalette {
+			if cmds := s.FilteredPaletteCommands(); len(cmds) > 0 {
+				s.PaletteIdx = (s.PaletteIdx + 1) % len(cmds)
+			}
+			return s, nil
+		}
+		if s.ShowSearchFilters {
+			s.SearchFilterRow = (s.SearchFilterRow + 1) % 6
+			return s, nil
+		}
+		if s.ShowPlaylistModal {
+			if !s.PlaylistCreating {
+				total := len(s.PlaylistModalItems) + 1
+				s.PlaylistModalIdx = (s.PlaylistModalIdx + 1) % total
+			}
+			return s, nil
+		}
 		if s.Focus == FocusSearch {
 			if len(s.SearchSuggestions) > 0 {
 				s.SuggestIdx = (s.SuggestIdx + 1) % len(s.SearchSuggestions)
@@ -62,10 +83,58 @@ func (s *State) handleMouse(msg tea.MouseMsg) (*State, tea.Cmd) {
 			s.LyricsScroll += 2
 			return s, nil
 		}
+		if s.ShowDetails {
+			dW := s.DetailsSideWidth()
+			if dW == 0 || (msg.X >= s.Width-dW && msg.Y >= 3) {
+				switch s.DetailsTab {
+				case 0:
+					s.DetailsScroll += 2
+				case 1:
+					s.CommentsScroll += 2
+					return s, s.maybeAutoLoadMoreComments()
+				case 2:
+					if len(s.Details.Related) > 0 && s.DetailsRelatedIdx < len(s.Details.Related)-1 {
+						s.DetailsRelatedIdx++
+					}
+				}
+				return s, nil
+			}
+		}
 		s.scrollMainBy(1)
-		return s, s.enrichVisibleMetadataCmd(s.VisibleItems(), s.activeIdx())
+		var moreCmd tea.Cmd
+		switch s.View {
+		case ViewHome:
+			moreCmd = s.maybeAutoLoadMoreHome()
+		case ViewSearch:
+			moreCmd = s.maybeAutoLoadMoreSearch()
+		case ViewChannel:
+			moreCmd = s.maybeAutoLoadMoreChannel()
+		case ViewPlaylist:
+			moreCmd = s.maybeAutoLoadMorePlaylist()
+		}
+		return s, tea.Batch(s.enrichVisibleMetadataCmd(s.VisibleItems(), s.activeIdx()), moreCmd)
 
 	case msg.Button == tea.MouseButtonWheelUp:
+		if s.ShowHelp || s.ShowStillWatching {
+			return s, nil
+		}
+		if s.ShowPalette {
+			if cmds := s.FilteredPaletteCommands(); len(cmds) > 0 {
+				s.PaletteIdx = (s.PaletteIdx + len(cmds) - 1) % len(cmds)
+			}
+			return s, nil
+		}
+		if s.ShowSearchFilters {
+			s.SearchFilterRow = (s.SearchFilterRow + 6 - 1) % 6
+			return s, nil
+		}
+		if s.ShowPlaylistModal {
+			if !s.PlaylistCreating {
+				total := len(s.PlaylistModalItems) + 1
+				s.PlaylistModalIdx = (s.PlaylistModalIdx + total - 1) % total
+			}
+			return s, nil
+		}
 		if s.Focus == FocusSearch {
 			if len(s.SearchSuggestions) > 0 {
 				if s.SuggestIdx <= 0 {
@@ -108,6 +177,22 @@ func (s *State) handleMouse(msg tea.MouseMsg) (*State, tea.Cmd) {
 			s.LyricsScroll -= 2
 			return s, nil
 		}
+		if s.ShowDetails {
+			dW := s.DetailsSideWidth()
+			if dW == 0 || (msg.X >= s.Width-dW && msg.Y >= 3) {
+				switch s.DetailsTab {
+				case 0:
+					s.DetailsScroll = max(0, s.DetailsScroll-2)
+				case 1:
+					s.CommentsScroll = max(0, s.CommentsScroll-2)
+				case 2:
+					if s.DetailsRelatedIdx > 0 {
+						s.DetailsRelatedIdx--
+					}
+				}
+				return s, nil
+			}
+		}
 		s.scrollMainBy(-1)
 		return s, s.enrichVisibleMetadataCmd(s.VisibleItems(), s.activeIdx())
 
@@ -128,6 +213,9 @@ type mouseHitSnapshot struct {
 	hasPlayerBar      bool
 	showHelp          bool
 	showStillWatching bool
+	showPalette       bool
+	showSearchFilters bool
+	showPlaylistModal bool
 	showSettings      bool
 	settingsIdx       int
 	settingsLeftX     int
@@ -148,6 +236,10 @@ type mouseHitSnapshot struct {
 	chapterIdx        int
 	chaptersLen       int
 	showLyrics        bool
+	showDetails       bool
+	detailsTab        int
+	detailsRelatedIdx int
+	detailsRelatedLen int
 	suggestIdx        int
 	suggestionsLen    int
 	visibleLen        int
@@ -165,6 +257,9 @@ func (s *State) buildMouseSnapshot() *mouseHitSnapshot {
 		hasPlayerBar:      s.HasPlayerBar(),
 		showHelp:          s.ShowHelp,
 		showStillWatching: s.ShowStillWatching,
+		showPalette:       s.ShowPalette,
+		showSearchFilters: s.ShowSearchFilters,
+		showPlaylistModal: s.ShowPlaylistModal,
 		showSettings:      s.ShowSettings,
 		settingsIdx:       s.SettingsIdx,
 		showQualityModal:  s.ShowQualityModal,
@@ -178,6 +273,10 @@ func (s *State) buildMouseSnapshot() *mouseHitSnapshot {
 		chapterIdx:        s.ChapterIdx,
 		chaptersLen:       len(s.Chapters),
 		showLyrics:        s.ShowLyrics,
+		showDetails:       s.ShowDetails,
+		detailsTab:        s.DetailsTab,
+		detailsRelatedIdx: s.DetailsRelatedIdx,
+		detailsRelatedLen: len(s.Details.Related),
 		suggestIdx:        s.SuggestIdx,
 		suggestionsLen:    len(s.SearchSuggestions),
 		visibleLen:        len(s.VisibleItems()),
@@ -237,15 +336,27 @@ func (snap *mouseHitSnapshot) queueSideWidth() int {
 		return 0
 	}
 	remW := snap.width - snap.sidebarWidth()
-	queueSideW := min(46, max(32, remW/3))
+	queueSideW := min(52, max(38, remW*38/100))
 	if remW-queueSideW < 36 {
 		return 0
 	}
 	return queueSideW
 }
 
+func (snap *mouseHitSnapshot) detailsSideWidth() int {
+	if !snap.showDetails || snap.width < miniGuideMinW {
+		return 0
+	}
+	remW := snap.width - snap.sidebarWidth()
+	w := min(52, max(34, remW*38/100))
+	if remW-w < 36 {
+		return 0
+	}
+	return w
+}
+
 func (snap *mouseHitSnapshot) mainInnerWidth() int {
-	remW := snap.width - snap.sidebarWidth() - snap.lyricsSideWidth() - snap.queueSideWidth()
+	remW := snap.width - snap.sidebarWidth() - snap.lyricsSideWidth() - snap.queueSideWidth() - snap.detailsSideWidth()
 	return max(10, remW-2)
 }
 
@@ -466,7 +577,7 @@ func (snap *mouseHitSnapshot) videoIndexAt(x, y int) (int, bool) {
 	if bodyH <= 0 || relY >= bodyH {
 		return 0, false
 	}
-	if snap.view == ViewSearch || snap.view == ViewChannel {
+	if snap.view == ViewSearch || snap.view == ViewChannel || snap.view == ViewPlaylist {
 		visibleCount := max(1, bodyH/searchRowH)
 		if bodyH-visibleCount*searchRowH >= searchRowH/3 {
 			visibleCount++
@@ -509,8 +620,13 @@ func (snap *mouseHitSnapshot) videoIndexAt(x, y int) (int, bool) {
 }
 
 func (snap *mouseHitSnapshot) wouldMotionChange(x, y int) bool {
-	if snap.showHelp || snap.showStillWatching {
+	if snap.showHelp || snap.showStillWatching || snap.showPalette || snap.showSearchFilters || snap.showPlaylistModal {
 		return false
+	}
+	if snap.showDetails {
+		if dW := snap.detailsSideWidth(); dW == 0 || x >= snap.width-dW {
+			return false
+		}
 	}
 	if snap.showSettings {
 		idx, inside := snap.settingsModalRowAt(x, y)
@@ -559,8 +675,13 @@ func (s *State) WouldMouseMotionChange(x, y int) bool {
 }
 
 func (s *State) handleMouseMotion(x, y int) *State {
-	if s.ShowHelp || s.ShowStillWatching {
+	if s.ShowHelp || s.ShowStillWatching || s.ShowPalette || s.ShowSearchFilters || s.ShowPlaylistModal {
 		return s
+	}
+	if s.ShowDetails {
+		if dW := s.DetailsSideWidth(); dW == 0 || x >= s.Width-dW {
+			return s
+		}
 	}
 	if s.ShowSettings {
 		if idx, inside := s.settingsModalRowAt(x, y); inside && idx >= 0 {
@@ -611,6 +732,26 @@ func (s *State) handleMouseMotion(x, y int) *State {
 }
 
 func (s *State) handleLeftClick(x, y int) (*State, tea.Cmd) {
+	if s.ShowPalette {
+		leftX, topY, boxW, boxH, listStartY := s.PaletteModalBounds()
+		if x < leftX || x >= leftX+boxW || y < topY || y >= topY+boxH {
+			s.CloseAllModals()
+			return s, nil
+		}
+		cmds := s.FilteredPaletteCommands()
+		maxVis := min(10, len(cmds))
+		start := 0
+		if s.PaletteIdx >= maxVis {
+			start = s.PaletteIdx - maxVis + 1
+		}
+		row := y - listStartY
+		if row >= 0 && start+row < len(cmds) {
+			id := cmds[start+row].ID
+			s.CloseAllModals()
+			return s.ExecutePaletteCommand(id)
+		}
+		return s, nil
+	}
 	if s.ShowHelp {
 		s.ShowHelp = false
 		return s, nil
@@ -680,6 +821,74 @@ func (s *State) handleLeftClick(x, y int) (*State, tea.Cmd) {
 		}
 		return s, nil
 	}
+	if s.ShowSearchFilters {
+		leftX, topY, boxW, boxH := s.SearchFiltersModalBounds()
+		if x < leftX || x >= leftX+boxW || y < topY || y >= topY+boxH {
+			s.ShowSearchFilters = false
+			return s, nil
+		}
+		rel := y - (topY + 3)
+		if rel >= 0 && rel < 4 {
+			s.SearchFilterRow = rel
+			s.adjustSearchFilterRow(rel, 1)
+		} else if rel == 5 {
+			return s.applySearchFilters()
+		} else if rel == 6 {
+			s.SearchFilter = catalog.SearchFilter{}
+			return s, s.toastCmd(s.Catalog().App.ToastFiltersReset)
+		}
+		return s, nil
+	}
+	if s.ShowPlaylistModal {
+		leftX, topY, boxW, boxH, listStartY := s.PlaylistModalBounds()
+		if x < leftX || x >= leftX+boxW || y < topY || y >= topY+boxH {
+			s.ShowPlaylistModal = false
+			s.PlaylistCreating = false
+			return s, nil
+		}
+		if !s.PlaylistCreating {
+			rel := y - listStartY
+			if rel >= 0 && rel <= len(s.PlaylistModalItems) {
+				s.PlaylistModalIdx = rel
+				return s.handlePlaylistModalKey(tea.KeyMsg{Type: tea.KeyEnter})
+			}
+		}
+		return s, nil
+	}
+	if s.ShowDetails {
+		inside, closeHit, tabHit, sortHit, tsIdx, relIdx := s.detailsPanelHit(x, y)
+		if !inside && s.DetailsSideWidth() == 0 {
+			s.ShowDetails = false
+			return s, nil
+		}
+		if inside {
+			if closeHit {
+				s.ShowDetails = false
+				return s, nil
+			}
+			if tabHit >= 0 {
+				return s.SetDetailsTab(tabHit)
+			}
+			if sortHit {
+				return s.ToggleCommentsSort()
+			}
+			if tsIdx >= 0 {
+				s.DetailsTimestampIdx = tsIdx
+				return s.ActivateDetailsTimestamp()
+			}
+			if relIdx >= 0 && relIdx < len(s.Details.Related) {
+				if relIdx == s.DetailsRelatedIdx {
+					rel := s.Details.Related[relIdx]
+					_, playCmd := s.playVideo(rel, "auto")
+					detCmd := s.startDetailsFetch(rel)
+					return s, tea.Batch(playCmd, detCmd)
+				}
+				s.DetailsRelatedIdx = relIdx
+				return s, nil
+			}
+			return s, nil
+		}
+	}
 
 	// 1. Top Spotatui panels (y == 0..2)
 	if y >= 0 && y <= 2 {
@@ -717,10 +926,18 @@ func (s *State) handleLeftClick(x, y int) (*State, tea.Cmd) {
 		relX := x - (sideW + searchPanelW)
 		switch {
 		case relX <= 5:
-			s.ShowHelp = !s.ShowHelp
+			if s.ShowHelp {
+				s.CloseAllModals()
+			} else {
+				s.OpenExclusiveModal(ModalHelp)
+			}
 			return s, nil
 		case relX <= 9:
-			s.ShowSettings = !s.ShowSettings
+			if s.ShowSettings {
+				s.CloseAllModals()
+			} else {
+				s.OpenExclusiveModal(ModalSettings)
+			}
 			return s, nil
 		default:
 			s.Close()
@@ -860,7 +1077,7 @@ func (s *State) handleLeftClick(x, y int) (*State, tea.Cmd) {
 		return s, nil
 	}
 
-	// 4. Chips row inside Main panel (y == 4) — only shown in Home view (not Search).
+	// 4. Chips row inside Main panel (y == 4) — Home filter chips or Channel tab chips.
 	if y == 4 && s.View == ViewHome {
 		chips := HomeChips
 		cx := mainX + 1
@@ -871,6 +1088,17 @@ func (s *State) handleLeftClick(x, y int) (*State, tea.Cmd) {
 				s.SelectedIdx = 0
 				s.ScrollOffset = 0
 				return s, s.maybeFetchLiveChip()
+			}
+			cx += cw + 1
+		}
+		return s, nil
+	}
+	if y == 4 && s.View == ViewChannel {
+		cx := mainX + 1
+		for i := range ChannelTabKeys {
+			cw := runewidth.StringWidth(s.ChannelTabLabel(i)) + 2
+			if x >= cx && x < cx+cw {
+				return s.SwitchChannelTab(i)
 			}
 			cx += cw + 1
 		}
@@ -911,7 +1139,7 @@ func (s *State) videoIndexAt(x, y int, allowPartialBottom bool) (int, bool) {
 		return 0, false
 	}
 
-	if s.View == ViewSearch || s.View == ViewChannel {
+	if s.View == ViewSearch || s.View == ViewChannel || s.View == ViewPlaylist {
 		visibleCount := max(1, bodyH/searchRowH)
 		if !allowPartialBottom && bodyH-visibleCount*searchRowH >= searchRowH/3 {
 			visibleCount++
@@ -1074,7 +1302,7 @@ func (s *State) QueueSideWidth() int {
 		return 0
 	}
 	remW := s.Width - s.sidebarWidth()
-	queueSideW := min(46, max(32, remW/3))
+	queueSideW := min(52, max(38, remW*38/100))
 	if remW-queueSideW < 36 {
 		return 0
 	}
@@ -1111,7 +1339,7 @@ func (s *State) QueueSideWindow() (start, end, panelX, topY, panelW, panelH int)
 }
 
 func queueSideVisibleCount(panelH int) int {
-	return max(1, (panelH-5)/4)
+	return max(1, (panelH-4)/4)
 }
 
 func (s *State) queueVisibleCount() int {
@@ -1204,6 +1432,14 @@ func (s *State) scrollMainBy(delta int) {
 		s.SelectVisible(nextIdx)
 		return
 	}
+	if s.View == ViewPlaylist {
+		vis := max(1, s.VisibleListRows())
+		maxScroll := max(0, len(items)-vis)
+		s.PlaylistScroll = max(0, min(maxScroll, s.PlaylistScroll+delta))
+		nextIdx := max(0, min(len(items)-1, s.PlaylistIdx+delta))
+		s.SelectVisible(nextIdx)
+		return
+	}
 	cols := max(1, s.GridCols())
 	vis := max(1, s.VisibleGridRows())
 	totalRows := (len(items) + cols - 1) / cols
@@ -1234,7 +1470,7 @@ func (s *State) queueSideRowAt(x, y int) (idx int, inside, closeHit bool) {
 
 // MainInnerWidth returns the inner content width of the main center panel.
 func (s *State) MainInnerWidth() int {
-	remW := s.Width - s.sidebarWidth() - s.LyricsSideWidth() - s.QueueSideWidth()
+	remW := s.Width - s.sidebarWidth() - s.LyricsSideWidth() - s.QueueSideWidth() - s.DetailsSideWidth()
 	return max(10, remW-2)
 }
 

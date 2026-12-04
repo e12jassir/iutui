@@ -29,6 +29,11 @@ type Status struct {
 	Volume        float64 `json:"volume"`
 	Speed         float64 `json:"speed,omitempty"`
 	LoopFile      bool    `json:"loop_file,omitempty"`
+	Muted         bool    `json:"muted,omitempty"`
+	ABLoopASet    bool    `json:"ab_loop_a_set,omitempty"`
+	ABLoopBSet    bool    `json:"ab_loop_b_set,omitempty"`
+	ABLoopA       float64 `json:"ab_loop_a,omitempty"`
+	ABLoopB       float64 `json:"ab_loop_b,omitempty"`
 	PlaylistCount int     `json:"playlist_count"`
 	PlaylistPos   int     `json:"playlist_pos"`
 	IsRunning     bool    `json:"is_running"`

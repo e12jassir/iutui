@@ -247,6 +247,87 @@ func TestIPCClient_RequestIDCorrelationWithInterleavedEvents(t *testing.T) {
 	}
 }
 
+func TestIPCClient_TimePosThrottleAndSeekBypass(t *testing.T) {
+	srv := startTestMPVServer(t, func(conn net.Conn, cmd []any, reqID int64) {
+		_ = json.NewEncoder(conn).Encode(map[string]any{
+			"error":      "success",
+			"request_id": reqID,
+		})
+	})
+
+	client := NewIPCClient(WithSocketPath(srv.sockPath), WithCommandTimeout(time.Second))
+	defer client.Close()
+
+	var conn net.Conn
+	select {
+	case conn = <-srv.accepts:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for client connection")
+	}
+
+	sub := client.Subscribe(context.Background())
+
+	// Drain initial snapshot broadcast.
+	select {
+	case <-sub:
+	case <-time.After(time.Second):
+	}
+
+	// Send 8 rapid small time-pos increments within 250ms: only the first should broadcast.
+	for i := 0; i < 8; i++ {
+		_ = srv.SendJSON(conn, map[string]any{
+			"event": "property-change",
+			"name":  "time-pos",
+			"data":  10.0 + float64(i)*0.05,
+		})
+		time.Sleep(5 * time.Millisecond)
+	}
+	time.Sleep(60 * time.Millisecond)
+
+	var got []Status
+	for draining := true; draining; {
+		select {
+		case st := <-sub:
+			got = append(got, st)
+		default:
+			draining = false
+		}
+	}
+	if len(got) != 1 {
+		t.Fatalf("rapid small time-pos updates produced %d broadcasts, want 1", len(got))
+	}
+
+	// A seek jump >= 0.75s must bypass the 250ms throttle immediately.
+	_ = srv.SendJSON(conn, map[string]any{
+		"event": "property-change",
+		"name":  "time-pos",
+		"data":  25.0,
+	})
+	select {
+	case st := <-sub:
+		if math.Abs(st.TimePos-25.0) > 0.01 {
+			t.Fatalf("seek broadcast TimePos = %v, want 25.0", st.TimePos)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("seek jump >= 0.75s did not broadcast immediately")
+	}
+
+	// Discrete property changes must never be throttled.
+	_ = srv.SendJSON(conn, map[string]any{
+		"event": "property-change",
+		"name":  "pause",
+		"data":  true,
+	})
+	select {
+	case st := <-sub:
+		if !st.Paused {
+			t.Fatal("expected immediate pause=true broadcast")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("pause change did not broadcast immediately")
+	}
+}
+
 func TestIPCClient_LongJSONLinesOver16KB(t *testing.T) {
 	longTitle := strings.Repeat("A", 20*1024) // >16KB, well past old 8KB buffer
 
@@ -4912,6 +4993,93 @@ func TestTogglePiP(t *testing.T) {
 	if ontop {
 		mu.Unlock()
 		t.Fatal("expected ontop=false after second toggle")
+	}
+	mu.Unlock()
+}
+
+func TestIPCClient_ToggleMuteAndABLoop(t *testing.T) {
+	var mu sync.Mutex
+	muted := false
+	var abA any = "no"
+	var abB any = "no"
+	var srv *testMPVServer
+	srv = startTestMPVServer(t, func(conn net.Conn, cmd []any, reqID int64) {
+		if len(cmd) >= 1 {
+			switch fmt.Sprint(cmd[0]) {
+			case "get_property":
+				if len(cmd) >= 2 && fmt.Sprint(cmd[1]) == "mute" {
+					mu.Lock()
+					val := muted
+					mu.Unlock()
+					_ = srv.SendJSON(conn, map[string]any{"request_id": reqID, "data": val, "error": "success"})
+					return
+				}
+			case "set_property":
+				if len(cmd) >= 3 {
+					mu.Lock()
+					switch fmt.Sprint(cmd[1]) {
+					case "mute":
+						if b, ok := cmd[2].(bool); ok {
+							muted = b
+						}
+					case "ab-loop-a":
+						abA = cmd[2]
+					case "ab-loop-b":
+						abB = cmd[2]
+					}
+					mu.Unlock()
+				}
+			}
+		}
+		_ = srv.SendJSON(conn, map[string]any{"request_id": reqID, "error": "success"})
+	})
+
+	client := NewIPCClient(WithSocketPath(srv.sockPath), WithCommandTimeout(time.Second))
+	defer client.Close()
+
+	select {
+	case <-srv.accepts:
+	case <-time.After(time.Second):
+		t.Fatal("server did not accept connection")
+	}
+
+	on, err := client.ToggleMute(context.Background())
+	if err != nil || !on {
+		t.Fatalf("ToggleMute(on) = (%v, %v), want (true, nil)", on, err)
+	}
+	if !client.Status().Muted {
+		t.Fatal("expected Status().Muted to be true")
+	}
+	on, err = client.ToggleMute(context.Background())
+	if err != nil || on {
+		t.Fatalf("ToggleMute(off) = (%v, %v), want (false, nil)", on, err)
+	}
+
+	if err := client.SetABLoop(context.Background(), true, 12.5, true, 42.0); err != nil {
+		t.Fatalf("SetABLoop failed: %v", err)
+	}
+	st := client.Status()
+	if !st.ABLoopASet || !st.ABLoopBSet || st.ABLoopA != 12.5 || st.ABLoopB != 42.0 {
+		t.Fatalf("unexpected A-B loop status: %+v", st)
+	}
+	mu.Lock()
+	if abA != 12.5 || abB != 42.0 {
+		mu.Unlock()
+		t.Fatalf("unexpected mpv properties: abA=%v abB=%v", abA, abB)
+	}
+	mu.Unlock()
+
+	if err := client.ClearABLoop(context.Background()); err != nil {
+		t.Fatalf("ClearABLoop failed: %v", err)
+	}
+	st = client.Status()
+	if st.ABLoopASet || st.ABLoopBSet {
+		t.Fatalf("expected cleared A-B loop status, got %+v", st)
+	}
+	mu.Lock()
+	if abA != "no" || abB != "no" {
+		mu.Unlock()
+		t.Fatalf("expected cleared mpv properties \"no\", got abA=%v abB=%v", abA, abB)
 	}
 	mu.Unlock()
 }

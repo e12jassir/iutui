@@ -26,6 +26,17 @@ func renderPlayerPanel(s *app.State, _ theme.Theme, width int, pal renderPalette
 	if s.PlayerStatus.LoopFile {
 		extra += " · 󰑖"
 	}
+	if s.PlayerStatus.Muted {
+		extra += " · 󰖁"
+	}
+	if s.ABLoopASet && s.ABLoopBSet {
+		extra += " · A↔B"
+	} else if s.ABLoopASet {
+		extra += " · A…"
+	}
+	if rem := s.SleepTimerRemainingLabel(); rem != "" {
+		extra += " · 󰒲 " + rem
+	}
 	panelTitle := vs.PlayerTitle + extra
 	if !s.PlayerStatus.IsRunning && s.PlayLoading {
 		panelTitle = vs.PlayerTitle + " · " + loadingSpinner(s.AnimFrame) + " " + vs.PlayerOpening
@@ -50,23 +61,47 @@ func renderPlayerPanel(s *app.State, _ theme.Theme, width int, pal renderPalette
 		rightStyled = lipgloss.NewStyle().Foreground(rightColor).Bold(rightBold).Render(" " + truncatePlain(rightText, max(10, innerW/3)) + " ")
 	}
 
-	trackLabel := vs.PlayerNothingPlaying
+	availLeft := max(8, innerW-lipgloss.Width(rightStyled)-1)
+	var leftStyled string
 	if s.PlayLoading && s.PlayLoadingTitle != "" {
-		trackLabel = loadingSpinner(s.AnimFrame) + " " + i18n.Format(vs.PlayerOpeningInMPV, map[string]string{"title": s.PlayLoadingTitle})
+		trackLabel := loadingSpinner(s.AnimFrame) + " " + i18n.Format(vs.PlayerOpeningInMPV, map[string]string{"title": s.PlayLoadingTitle})
+		leftStyled = lipgloss.NewStyle().Foreground(pal.spotAccent).Bold(true).Render(" " + truncatePlain(trackLabel, availLeft))
 	} else if strings.TrimSpace(s.PlayerStatus.Title) != "" {
 		title := strings.TrimSpace(s.PlayerStatus.Title)
-		trackLabel = "󰎈 " + title
-		if ch := findChannelForActive(s, title); ch != "" && !strings.Contains(strings.ToLower(title), strings.ToLower(ch)) {
-			trackLabel += " · " + ch
+		icon := "󰎈"
+		iconCol := pal.spotAccent
+		if s.PlayerStatus.Paused {
+			icon = "󰏤"
+			iconCol = pal.yellow
+		}
+		ch := findChannelForActive(s, title)
+		if ch != "" && strings.Contains(strings.ToLower(title), strings.ToLower(ch)) {
+			ch = ""
+		}
+		fullPlain := icon + " " + title
+		if ch != "" {
+			fullPlain += " · " + ch
+		}
+		if runewidth.StringWidth(fullPlain) <= availLeft {
+			leftStyled = " " + lipgloss.NewStyle().Foreground(iconCol).Bold(true).Render(icon) + " " +
+				lipgloss.NewStyle().Foreground(pal.white).Bold(true).Render(title)
+			if ch != "" {
+				leftStyled += lipgloss.NewStyle().Foreground(pal.muted).Render(" · " + ch)
+			}
+		} else {
+			titleBudget := max(4, availLeft-runewidth.StringWidth(icon)-1)
+			leftStyled = " " + lipgloss.NewStyle().Foreground(iconCol).Bold(true).Render(icon) + " " +
+				lipgloss.NewStyle().Foreground(pal.white).Bold(true).Render(truncatePlain(fullPlain[len(icon)+1:], titleBudget))
 		}
 	} else if v, ok := s.SelectedVideo(); ok {
-		trackLabel = i18n.Format(vs.PlayerSelected, map[string]string{"title": v.Title})
+		trackLabel := i18n.Format(vs.PlayerSelected, map[string]string{"title": v.Title})
 		if ch := cleanChannelName(v.Channel); ch != "" && !strings.Contains(strings.ToLower(v.Title), strings.ToLower(ch)) {
 			trackLabel += " · " + ch
 		}
+		leftStyled = lipgloss.NewStyle().Foreground(pal.text).Render(" " + truncatePlain(trackLabel, availLeft))
+	} else {
+		leftStyled = lipgloss.NewStyle().Foreground(pal.muted).Render(" " + truncatePlain(vs.PlayerNothingPlaying, availLeft))
 	}
-	availLeft := max(8, innerW-lipgloss.Width(rightStyled)-1)
-	leftStyled := lipgloss.NewStyle().Foreground(pal.text).Bold(s.PlayerStatus.IsRunning || s.PlayLoading).Render(" " + truncatePlain(trackLabel, availLeft))
 	spacer1 := max(0, innerW-lipgloss.Width(leftStyled)-lipgloss.Width(rightStyled))
 	row1 := leftStyled + strings.Repeat(" ", spacer1) + rightStyled
 

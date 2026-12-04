@@ -197,7 +197,8 @@ func Render(s *app.State, th theme.Theme, tr thumbs.Renderer) string {
 	remW := s.Width - sideW
 	lyricsSideW := s.LyricsSideWidth()
 	queueSideW := s.QueueSideWidth()
-	mainW := remW - lyricsSideW - queueSideW
+	detailsSideW := s.DetailsSideWidth()
+	mainW := remW - lyricsSideW - queueSideW - detailsSideW
 
 	mainPane := renderMain(s, th, tr, mainW, middleH, pal)
 	if s.Focus == app.FocusSearch && len(s.SearchSuggestions) > 0 {
@@ -224,6 +225,8 @@ func Render(s *app.State, th theme.Theme, tr thumbs.Renderer) string {
 		panes = append(panes, renderLyricsPanel(s, th, lyricsSideW, middleH, pal))
 	} else if queueSideW > 0 {
 		panes = append(panes, renderQueueSidePanel(s, th, tr, queueSideW, middleH, pal))
+	} else if detailsSideW > 0 {
+		panes = append(panes, renderDetailsSidePanel(s, th, detailsSideW, middleH, pal))
 	}
 	middle := panes[0]
 	if len(panes) > 1 {
@@ -240,8 +243,14 @@ func Render(s *app.State, th theme.Theme, tr thumbs.Renderer) string {
 	frame := lipgloss.JoinVertical(lipgloss.Left, parts...)
 	if s.ShowStillWatching {
 		frame = renderStillWatchingOverlay(s, s.Width, s.Height, th, pal)
+	} else if s.ShowPalette {
+		frame = renderPaletteOverlay(s, s.Width, s.Height, th, pal)
 	} else if s.ShowQualityModal {
 		frame = renderQualityOverlay(s, s.Width, s.Height, th, pal)
+	} else if s.ShowSearchFilters {
+		frame = renderSearchFiltersOverlay(s, s.Width, s.Height, th, pal)
+	} else if s.ShowPlaylistModal {
+		frame = renderPlaylistModal(s, s.Width, s.Height, th, pal)
 	} else if s.ShowQueue && queueSideW == 0 {
 		frame = renderQueueOverlay(s, s.Width, s.Height, th, pal)
 	} else if s.ShowChapters {
@@ -252,6 +261,8 @@ func Render(s *app.State, th theme.Theme, tr thumbs.Renderer) string {
 		frame = renderHelpOverlay(s, s.Width, s.Height, th, pal)
 	} else if s.ShowLyrics && lyricsSideW == 0 {
 		frame = renderLyricsOverlay(s, s.Width, s.Height, th, pal)
+	} else if s.ShowDetails && detailsSideW == 0 {
+		frame = renderDetailsOverlay(s, s.Width, s.Height, th, pal)
 	}
 	return fitBlock(frame, s.Width, s.Height)
 }
@@ -403,7 +414,7 @@ func renderTopPanels(s *app.State, _ theme.Theme, _ thumbs.Renderer, width int, 
 	searchPanelW := max(24, remW-actionsW)
 	innerW := searchPanelW - 2
 
-	isLoading := s.Syncing || s.SearchPending || s.ChannelPending || s.LyricsLoading || s.LiveLoading[s.ActiveTab]
+	isLoading := s.Syncing || s.SearchPending || s.SearchMoreLoading || s.ChannelPending || s.ChannelMoreLoading || s.PlaylistPending || s.PlaylistMoreLoading || s.LyricsLoading || s.DetailsLoading || s.CommentsLoading || s.CommentsMoreLoading || s.LiveLoading[s.ActiveTab] || s.FeedMoreLoading[s.ActiveTab]
 	syncColor := pal.muted
 	syncIcon := "󰑐"
 	if isLoading {
@@ -611,7 +622,36 @@ func renderSearchInputLine(draft string, cursor int, avail int, pal renderPalett
 func renderChips(s *app.State, th theme.Theme, width int, pal renderPalette) string {
 	var line string
 	if s.View == app.ViewChannel {
-		line = " " + th.ChipActive.Render(s.Catalog().Views.ChipChannel) + " " + th.Chip.Render(truncatePlain(s.ChannelTitle, max(8, width/3)))
+		parts := make([]string, 0, len(app.ChannelTabKeys))
+		for i := range app.ChannelTabKeys {
+			lbl := s.ChannelTabLabel(i)
+			if i == s.ChannelTab {
+				parts = append(parts, th.ChipActive.Render(lbl))
+			} else {
+				parts = append(parts, th.Chip.Render(lbl))
+			}
+		}
+		line = " " + strings.Join(parts, " ")
+		if s.ChannelContinuation != "" && s.Toast == "" {
+			hint := lipgloss.NewStyle().Foreground(pal.dim).Render(s.Catalog().Views.DetailsLoadMoreHint)
+			if rem := width - lipgloss.Width(line) - lipgloss.Width(hint) - 2; rem > 0 {
+				line += strings.Repeat(" ", rem) + hint
+			}
+		}
+	} else if s.View == app.ViewPlaylist {
+		vs := s.Catalog().Views
+		tag := th.ChipActive.Render(vs.PlaylistLocalTag)
+		if !s.PlaylistIsLocal {
+			tag = th.ChipActive.Render(vs.TabPlaylists)
+		}
+		count := th.Chip.Render(i18n.Format(vs.PlaylistCountFmt, map[string]string{"n": strconv.Itoa(len(s.PlaylistVideos))}))
+		line = " " + tag + " " + count
+		if s.PlaylistContinuation != "" && s.Toast == "" {
+			hint := lipgloss.NewStyle().Foreground(pal.dim).Render(vs.DetailsLoadMoreHint)
+			if rem := width - lipgloss.Width(line) - lipgloss.Width(hint) - 2; rem > 0 {
+				line += strings.Repeat(" ", rem) + hint
+			}
+		}
 	} else {
 		chips := app.HomeChips
 		active := s.HomeChip
@@ -626,6 +666,13 @@ func renderChips(s *app.State, th theme.Theme, width int, pal renderPalette) str
 			}
 		}
 		line = " " + strings.Join(parts, " ")
+		if (s.HasPlayerBar() || s.Toast == "") && s.FeedMoreLoading[s.ActiveTab] {
+			vs := s.Catalog().Views
+			rightHint := lipgloss.NewStyle().Foreground(pal.spotAccent).Bold(true).Render(loadingSpinner(s.AnimFrame) + " " + vs.DetailsLoadingMore)
+			if rem := width - lipgloss.Width(line) - lipgloss.Width(rightHint) - 1; rem > 0 {
+				line += strings.Repeat(" ", rem) + rightHint
+			}
+		}
 	}
 	if !s.HasPlayerBar() && s.Toast != "" {
 		leftW := lipgloss.Width(line)
@@ -747,23 +794,51 @@ func renderSidebarTabLine(t model.Tab, name string, active, focused bool, badge 
 	return lipgloss.NewStyle().Foreground(pal.muted).Render(lbl) + strings.Repeat(" ", pad)
 }
 
+func centerPlainStyled(plain string, width int, st lipgloss.Style) string {
+	if width <= 0 {
+		return ""
+	}
+	trimmed := truncatePlain(plain, width)
+	w := runewidth.StringWidth(trimmed)
+	padLeft := max(0, (width-w)/2)
+	padRight := max(0, width-w-padLeft)
+	return strings.Repeat(" ", padLeft) + st.Render(trimmed) + strings.Repeat(" ", padRight)
+}
+
 func renderMiniGuide(s *app.State, _ theme.Theme, width, height int, pal renderPalette) string {
 	innerW := max(4, width-2)
+	boxInner := max(2, innerW-2)
 	vs := s.Catalog().Views
 
 	tabs := []model.Tab{model.TabHome, model.TabMusic, model.TabSubscriptions, model.TabHistory, model.TabDownloads}
-	lines := make([]string, 0, len(tabs)*3)
-	// Row 0 (y=3) is the rounded panel top border so slot 0 starts at y=4 (exact mouse.go slot := (y-4)/3).
+	lines := make([]string, 0, len(tabs)*3+1)
+	borderSt := lipgloss.NewStyle().Foreground(pal.spotAccent).Bold(true)
+	actIconSt := lipgloss.NewStyle().Foreground(pal.spotAccent).Bold(true)
+	actLblSt := lipgloss.NewStyle().Foreground(pal.white).Bold(true)
+	inactIconSt := lipgloss.NewStyle().Foreground(pal.muted)
+	inactLblSt := lipgloss.NewStyle().Foreground(pal.dim)
+
 	for _, t := range tabs {
 		icon := monoTabIcon(t)
 		lbl := shortTabLabel(t, vs)
-		icStyle := lipgloss.NewStyle().Foreground(pal.muted).Width(innerW).Align(lipgloss.Center)
-		lbStyle := lipgloss.NewStyle().Foreground(pal.dim).Width(innerW).Align(lipgloss.Center)
 		if t == s.ActiveTab && s.View == app.ViewHome {
-			icStyle = icStyle.Foreground(pal.spotAccent).Background(pal.surf).Bold(true)
-			lbStyle = lbStyle.Foreground(pal.white).Background(pal.surf).Bold(true)
+			iconTok := " " + icon + " "
+			tokW := runewidth.StringWidth(iconTok)
+			leftDashes := max(0, (boxInner-tokW)/2)
+			rightDashes := max(0, boxInner-tokW-leftDashes)
+			top := borderSt.Render("╭"+strings.Repeat("─", leftDashes)) +
+				actIconSt.Render(iconTok) +
+				borderSt.Render(strings.Repeat("─", rightDashes)+"╮")
+			lbRow := borderSt.Render("│") + centerPlainStyled(lbl, boxInner, actLblSt) + borderSt.Render("│")
+			bot := borderSt.Render("╰" + strings.Repeat("─", boxInner) + "╯")
+			lines = append(lines, top, lbRow, bot)
+			continue
 		}
-		lines = append(lines, icStyle.Render(icon), lbStyle.Render(lbl), "")
+		lines = append(lines,
+			centerPlainStyled(icon, innerW, inactIconSt),
+			centerPlainStyled(lbl, innerW, inactLblSt),
+			"",
+		)
 	}
 	return renderSpotatuiPanel("", lines, width, height, s.Focus == app.FocusSidebar, pal)
 }
@@ -777,16 +852,33 @@ func renderMain(s *app.State, th theme.Theme, tr thumbs.Renderer, width, height 
 	}
 
 	headerRow := ""
-	if s.View == app.ViewSearch || s.View == app.ViewChannel {
+	if s.View == app.ViewSearch || s.View == app.ViewChannel || s.View == app.ViewPlaylist {
 		vs := s.Catalog().Views
 		headerIcon := "󰍉"
 		title := i18n.Format(vs.HeaderSearch, map[string]string{"query": s.SearchQuery})
+		if s.View == app.ViewSearch && !s.SearchFilter.IsDefault() {
+			if sum := s.SearchFilterSummary(); sum != "" {
+				title += " · " + i18n.Format(vs.SearchFilterBadge, map[string]string{"summary": sum})
+			}
+		}
 		if s.View == app.ViewChannel {
 			headerIcon = "󰗃"
 			title = i18n.Format(vs.HeaderChannel, map[string]string{"title": s.ChannelTitle})
+			if strings.TrimSpace(s.ChannelSubscribers) != "" {
+				title += " · " + s.ChannelSubscribers
+			}
+		} else if s.View == app.ViewPlaylist {
+			headerIcon = "󰲸"
+			title = i18n.Format(vs.HeaderPlaylist, map[string]string{"title": s.PlaylistTitle})
 		}
 		headerRow = lipgloss.NewStyle().Foreground(pal.spotAccent).Bold(true).Render(" "+headerIcon) + " " +
 			lipgloss.NewStyle().Foreground(pal.white).Bold(true).Render(truncatePlain(title, max(4, innerW-6)))
+		if s.View == app.ViewSearch && !s.SearchPending && s.SearchContinuation != "" && (s.HasPlayerBar() || s.Toast == "") {
+			hint := lipgloss.NewStyle().Foreground(pal.dim).Render(vs.DetailsLoadMoreHint)
+			if rem := innerW - lipgloss.Width(headerRow) - lipgloss.Width(hint) - 1; rem > 0 {
+				headerRow += strings.Repeat(" ", rem) + hint
+			}
+		}
 	}
 	if !showChips && !s.HasPlayerBar() && s.Toast != "" {
 		leftW := lipgloss.Width(headerRow)
@@ -803,7 +895,7 @@ func renderMain(s *app.State, th theme.Theme, tr thumbs.Renderer, width, height 
 	}
 
 	var body string
-	if s.View == app.ViewSearch || s.View == app.ViewChannel {
+	if s.View == app.ViewSearch || s.View == app.ViewChannel || s.View == app.ViewPlaylist {
 		body = renderSearchList(s, th, tr, innerW, bodyH, pal)
 	} else {
 		body = renderHomeGrid(s, th, tr, innerW, bodyH, pal)

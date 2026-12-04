@@ -4,8 +4,10 @@ import (
 	"context"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/e12jassir/iutui/internal/model"
@@ -21,11 +23,17 @@ type HybridCatalog struct {
 	Direct                *YTDLPCatalog
 	SubscriptionsProvider func(context.Context) ([]string, error)
 	LocalMusicProvider    func(context.Context) (LocalMusicData, error)
+	HomeSignalsProvider   func(context.Context) (HomeSignals, error)
 	LocalMusicBaseURL     string
+	HomeNextURL           string
+	HomeSearchURL         string
+	InnerTubeClient       *http.Client
 	RSSClient             *http.Client
 	DisableCookieAuthSubs bool
 
-	cfgMu sync.RWMutex
+	homeRotation  atomic.Uint64
+	musicRotation atomic.Uint64
+	cfgMu         sync.RWMutex
 }
 
 // SetDisableCookieAuthSubs updates whether cookie-authenticated subscriptions
@@ -86,6 +94,9 @@ func (h *HybridCatalog) loadFeed(ctx context.Context, tab model.Tab, refresh boo
 	if tab == model.TabMusic {
 		return h.musicFeed(ctx, refresh)
 	}
+	if tab == model.TabHome && h.HomeSignalsProvider != nil {
+		return h.homeFeed(ctx, refresh)
+	}
 
 	var directErr error
 	_, _, directSupported := ytdlpTabTarget(tab)
@@ -101,6 +112,139 @@ func (h *HybridCatalog) loadFeed(ctx context.Context, tab model.Tab, refresh boo
 	}
 
 	return h.fallbackBashFeed(ctx, tab, refresh, directErr)
+}
+
+func (h *HybridCatalog) homeFeed(ctx context.Context, refresh bool) ([]model.Video, error) {
+	offset := 0
+	if refresh {
+		offset = int(h.homeRotation.Add(1))
+	}
+
+	videos, handled, recErr := h.buildSmartHome(ctx, refresh, offset, nil)
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if handled && recErr == nil && len(videos) > 0 {
+		if h.Direct != nil {
+			h.Direct.applyCachedMeta(videos)
+		}
+		return videos, nil
+	}
+
+	var directErr error
+	if h.Direct != nil {
+		rawVideos, err := h.directFeed(ctx, model.TabHome, refresh)
+		if err == nil && len(rawVideos) > 0 {
+			clean := filterCleanHomeVideos(rawVideos)
+			if len(clean) > 0 {
+				return clean, nil
+			}
+			return rawVideos, nil
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		directErr = err
+	}
+	if directErr == nil {
+		directErr = recErr
+	}
+	return h.fallbackBashFeed(ctx, model.TabHome, refresh, directErr)
+}
+
+func (h *HybridCatalog) buildSmartHome(ctx context.Context, refresh bool, seedOffset int, excludeIDs map[string]bool) ([]model.Video, bool, error) {
+	if h.HomeSignalsProvider == nil {
+		return nil, false, nil
+	}
+	signals, err := h.HomeSignalsProvider(ctx)
+	if err != nil {
+		return nil, false, err
+	}
+	signals.SeedOffset = seedOffset
+	signals.ExcludeIDs = excludeIDs
+
+	var cacheDir string
+	var cacheTTL time.Duration
+	feedSize := 36
+	var extra []model.Video
+	if h.Direct != nil {
+		cacheDir = h.Direct.CacheDir
+		if ttl, disabled := h.Direct.CacheTTLDuration(); !disabled {
+			cacheTTL = ttl
+		}
+		feedSize = h.Direct.FeedSizeLimit()
+		if cacheDir != "" {
+			if cachedDirect, _, readErr := readCacheFile(filepath.Join(cacheDir, "feed_home.json")); readErr == nil && len(cachedDirect) > 0 {
+				extra = filterCleanHomeVideos(cachedDirect)
+			}
+		}
+	}
+
+	return BuildPersonalizedHomeFeed(ctx, signals, HomeRecommenderOptions{
+		CacheDir:        cacheDir,
+		CacheTTL:        cacheTTL,
+		Refresh:         refresh,
+		FeedSize:        feedSize,
+		HTTPClient:      h.InnerTubeClient,
+		RSSClient:       h.RSSClient,
+		NextEndpointURL: h.HomeNextURL,
+		SearchURL:       h.HomeSearchURL,
+		ExtraCandidates: extra,
+	})
+}
+
+func filterCleanHomeVideos(videos []model.Video) []model.Video {
+	out := make([]model.Video, 0, len(videos))
+	seen := make(map[string]bool, len(videos))
+	for _, v := range videos {
+		if seen[v.ID] || IsSlopOrLowQualityVideo(v) {
+			continue
+		}
+		seen[v.ID] = true
+		out = append(out, v)
+	}
+	return out
+}
+
+// FeedMore fetches an additional rotated page of personalized recommendations
+// for TabHome or TabMusic, excluding any video IDs already visible in the grid.
+func (h *HybridCatalog) FeedMore(ctx context.Context, tab model.Tab, excludeIDs []string) ([]model.Video, error) {
+	if h == nil {
+		return nil, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	ex := make(map[string]bool, len(excludeIDs))
+	for _, id := range excludeIDs {
+		if id != "" {
+			ex[id] = true
+		}
+	}
+	switch tab {
+	case model.TabHome:
+		offset := int(h.homeRotation.Add(1))
+		videos, handled, err := h.buildSmartHome(ctx, true, offset, ex)
+		if err != nil {
+			return nil, err
+		}
+		if handled && len(videos) > 0 && h.Direct != nil {
+			h.Direct.applyCachedMeta(videos)
+		}
+		return videos, nil
+	case model.TabMusic:
+		offset := int(h.musicRotation.Add(1))
+		videos, handled, err := h.buildLocalMusicPage(ctx, true, offset, ex)
+		if err != nil {
+			return nil, err
+		}
+		if handled && len(videos) > 0 && h.Direct != nil {
+			h.Direct.applyCachedMeta(videos)
+		}
+		return videos, nil
+	default:
+		return nil, nil
+	}
 }
 
 func (h *HybridCatalog) musicFeed(ctx context.Context, refresh bool) ([]model.Video, error) {
@@ -161,6 +305,14 @@ func (h *HybridCatalog) musicFeed(ctx context.Context, refresh bool) ([]model.Vi
 }
 
 func (h *HybridCatalog) buildLocalMusic(ctx context.Context, refresh bool) ([]model.Video, bool, error) {
+	offset := 0
+	if refresh {
+		offset = int(h.musicRotation.Add(1))
+	}
+	return h.buildLocalMusicPage(ctx, refresh, offset, nil)
+}
+
+func (h *HybridCatalog) buildLocalMusicPage(ctx context.Context, refresh bool, seedOffset int, excludeIDs map[string]bool) ([]model.Video, bool, error) {
 	if h.LocalMusicProvider == nil {
 		return nil, false, nil
 	}
@@ -178,7 +330,7 @@ func (h *HybridCatalog) buildLocalMusic(ctx context.Context, refresh bool) ([]mo
 		}
 		feedSize = h.Direct.FeedSizeLimit()
 	}
-	return BuildLocalMusicFeed(ctx, data, cacheDir, cacheTTL, refresh, feedSize, h.RSSClient, h.LocalMusicBaseURL)
+	return BuildLocalMusicFeedPage(ctx, data, cacheDir, cacheTTL, refresh, feedSize, h.RSSClient, h.LocalMusicBaseURL, seedOffset, excludeIDs)
 }
 
 func interleaveMusicFeeds(primary, local []model.Video, limit int) []model.Video {
@@ -374,4 +526,54 @@ func (h *HybridCatalog) EnrichMetadata(ctx context.Context, ids []string) (map[s
 		return nil, nil
 	}
 	return h.Direct.EnrichMetadata(ctx, ids)
+}
+
+// SearchFiltered delegates filtered paginated search to Direct when available.
+func (h *HybridCatalog) SearchFiltered(ctx context.Context, query string, filter SearchFilter, lang string) (SearchPage, error) {
+	if h != nil && h.Direct != nil {
+		return h.Direct.SearchFiltered(ctx, query, filter, lang)
+	}
+	videos, err := h.Search(ctx, query)
+	return SearchPage{Videos: videos}, err
+}
+
+// SearchContinue delegates search pagination to Direct.
+func (h *HybridCatalog) SearchContinue(ctx context.Context, continuation, lang string) (SearchPage, error) {
+	if h == nil || h.Direct == nil {
+		return SearchPage{}, nil
+	}
+	return h.Direct.SearchContinue(ctx, continuation, lang)
+}
+
+// ChannelTab delegates enriched channel tab loading to Direct.
+func (h *HybridCatalog) ChannelTab(ctx context.Context, v model.Video, tab, lang string) (ChannelPage, error) {
+	if h != nil && h.Direct != nil {
+		return h.Direct.ChannelTab(ctx, v, tab, lang)
+	}
+	videos, err := h.ChannelVideos(ctx, v, 24)
+	return ChannelPage{Title: v.Channel, ChannelID: v.ChannelID, Tab: ChannelTabVideos, Videos: videos}, err
+}
+
+// ChannelContinue delegates channel pagination to Direct.
+func (h *HybridCatalog) ChannelContinue(ctx context.Context, continuation, lang string) (ChannelPage, error) {
+	if h == nil || h.Direct == nil {
+		return ChannelPage{}, nil
+	}
+	return h.Direct.ChannelContinue(ctx, continuation, lang)
+}
+
+// PlaylistVideos delegates YouTube playlist inspection to Direct.
+func (h *HybridCatalog) PlaylistVideos(ctx context.Context, playlistID, lang string) (PlaylistPage, error) {
+	if h == nil || h.Direct == nil {
+		return PlaylistPage{}, nil
+	}
+	return h.Direct.PlaylistVideos(ctx, playlistID, lang)
+}
+
+// PlaylistContinue delegates YouTube playlist pagination to Direct.
+func (h *HybridCatalog) PlaylistContinue(ctx context.Context, continuation, lang string) (PlaylistPage, error) {
+	if h == nil || h.Direct == nil {
+		return PlaylistPage{}, nil
+	}
+	return h.Direct.PlaylistContinue(ctx, continuation, lang)
 }

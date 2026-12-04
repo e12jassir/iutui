@@ -107,17 +107,53 @@ func (s *State) QualityOptions() []QualityOption {
 	}
 }
 
+func normalizeNotifyTitle(s string) string {
+	s = strings.ToLower(strings.TrimSpace(s))
+	r := strings.NewReplacer(" — ", " - ", " – ", " - ", "  ", " ")
+	return r.Replace(s)
+}
+
+func isTransientStreamTitle(title string) bool {
+	lower := strings.ToLower(strings.TrimSpace(title))
+	return lower == "" ||
+		strings.HasPrefix(lower, "http://") ||
+		strings.HasPrefix(lower, "https://") ||
+		strings.HasPrefix(lower, "videoplayback") ||
+		strings.HasPrefix(lower, "watch?v=")
+}
+
+func queueNeedsMetadataRefresh(items []player.PlaylistItem, playlistPos int) bool {
+	if len(items) == 0 {
+		return false
+	}
+	if playlistPos >= 0 && playlistPos < len(items) && !items[playlistPos].Current {
+		return true
+	}
+	return false
+}
+
 func (s *State) fireTrackNotification(id, title string) {
 	title = strings.TrimSpace(title)
 	if seed := model.MixSeedVideoID(id); seed != "" {
 		id = seed
+	} else if model.IsPlaylistID(id) {
+		id = ""
 	} else {
 		id = strings.TrimSpace(id)
 	}
-	if title == "" {
+	if isTransientStreamTitle(title) {
 		return
 	}
-	s.lastNotifiedID = id
+	if id != "" && id == s.lastNotifiedID {
+		s.lastNotifiedTitle = title
+		return
+	}
+	if id == "" && normalizeNotifyTitle(title) == normalizeNotifyTitle(s.lastNotifiedTitle) {
+		return
+	}
+	if id != "" {
+		s.lastNotifiedID = id
+	}
 	s.lastNotifiedTitle = title
 	if !s.Notify || s.Deps.System == nil {
 		return
@@ -129,25 +165,39 @@ func (s *State) fireTrackNotification(id, title string) {
 }
 
 func (s *State) maybeNotifyStatusTrack(st player.Status) {
-	curID := strings.TrimSpace(s.CurrentPlaying.ID)
-	if curID == "" {
-		curID = strings.TrimSpace(st.VideoID)
+	stID := strings.TrimSpace(st.VideoID)
+	if seed := model.MixSeedVideoID(stID); seed != "" {
+		stID = seed
 	}
+	curID := strings.TrimSpace(s.CurrentPlaying.ID)
 	if seed := model.MixSeedVideoID(curID); seed != "" {
 		curID = seed
+	} else if model.IsPlaylistID(curID) {
+		curID = ""
 	}
+	if stID != "" {
+		curID = stID
+	}
+
 	curTitle := strings.TrimSpace(s.CurrentPlaying.Title)
 	if curTitle == "" {
 		curTitle = strings.TrimSpace(st.Title)
 	}
-	if curTitle == "" {
+	if isTransientStreamTitle(curTitle) {
 		return
 	}
-	if curID != "" && s.lastNotifiedID != "" {
-		if curID == s.lastNotifiedID {
+
+	// Never fire a second notification while mpv's VideoID is transiently empty
+	// right after playVideo already notified for lastNotifiedID.
+	if s.lastNotifiedID != "" {
+		if curID == "" || curID == s.lastNotifiedID {
 			return
 		}
-	} else if curTitle == s.lastNotifiedTitle {
+	}
+	if normalizeNotifyTitle(curTitle) == normalizeNotifyTitle(s.lastNotifiedTitle) {
+		if curID != "" {
+			s.lastNotifiedID = curID
+		}
 		return
 	}
 	s.fireTrackNotification(curID, curTitle)
@@ -220,7 +270,22 @@ func (s *State) handleStillWatchingKey(key string) (*State, tea.Cmd) {
 // PlaySelected launches the highlighted video in the player engine and records history.
 func (s *State) PlaySelected(mode string) (*State, tea.Cmd) {
 	v, ok := s.SelectedVideo()
-	if !ok || s.Deps.Engine == nil {
+	if !ok {
+		return s, nil
+	}
+	if mode == "auto" {
+		_, hasYTPlaylist := s.Deps.Catalog.(playlistCatalog)
+		if IsLocalPlaylistID(v.ID) || (hasYTPlaylist && model.IsPlaylistID(v.ID) && !model.IsMixID(v.ID) && s.View != ViewPlaylist) {
+			return s.OpenPlaylist(v)
+		}
+		if v.Duration == "Canal" && strings.TrimSpace(v.ChannelID) != "" {
+			return s.openChannelVideo(v)
+		}
+	}
+	if s.View == ViewPlaylist && mode == "auto" {
+		return s.PlayPlaylistTrack(mode)
+	}
+	if s.Deps.Engine == nil {
 		return s, nil
 	}
 	return s.playVideo(v, mode)
@@ -244,6 +309,7 @@ func (s *State) playVideo(v model.Video, mode string) (*State, tea.Cmd) {
 		return s, nil
 	}
 	s.LyricsScroll = 0
+	abClearCmd := s.clearABLoopCmd()
 	if s.CurrentPlaying.ID != "" && s.CurrentPlaying.ID != v.ID {
 		s.saveCurrentResumePosition()
 		if !s.skipHistoryPush {
@@ -308,7 +374,13 @@ func (s *State) playVideo(v model.Video, mode string) (*State, tea.Cmd) {
 	s.PlayLoading = true
 	s.PlayLoadingTitle = v.Title
 	s.PlayerStatus.Title = v.Title
-	s.PlayerStatus.VideoID = model.MixSeedVideoID(v.ID)
+	if seed := model.MixSeedVideoID(v.ID); seed != "" {
+		s.PlayerStatus.VideoID = seed
+	} else if !model.IsPlaylistID(v.ID) {
+		s.PlayerStatus.VideoID = v.ID
+	} else {
+		s.PlayerStatus.VideoID = ""
+	}
 	s.PlayerStatus.TimePos = resumePos
 	s.PlayerStatus.Duration = 0
 	s.RegisterUserActivity()
@@ -321,6 +393,7 @@ func (s *State) playVideo(v model.Video, mode string) (*State, tea.Cmd) {
 	s.syncRadioTaste()
 
 	s.HistoryIDs[v.ID] = true
+	s.histVer++
 	if hist, ok := s.Feeds[model.TabHistory]; ok {
 		updated := make([]model.Video, 0, len(hist)+1)
 		updated = append(updated, v)
@@ -369,7 +442,7 @@ func (s *State) playVideo(v model.Video, mode string) (*State, tea.Cmd) {
 	if s.ShowLyrics {
 		lyricsCmd = s.startLyricsFetch(v.ID, v.Title, v.Channel, float64(parseDurationSeconds(v.Duration)))
 	}
-	return s, tea.Batch(toastCmd, playCmd, lyricsCmd, s.ensureAnimTick())
+	return s, tea.Batch(abClearCmd, toastCmd, playCmd, lyricsCmd, s.ensureAnimTick())
 }
 
 // NextTrack advances playback through the active mpv playlist, queued tracks, or visible grid.
@@ -644,11 +717,9 @@ func (s *State) ToggleQueue() (*State, tea.Cmd) {
 // OpenQueue opens the live mpv queue drawer/modal and refreshes playlist entries from Engine.
 func (s *State) OpenQueue() (*State, tea.Cmd) {
 	defer s.syncMouseSnapshot()
-	s.ShowHelp = false
-	s.ShowSettings = false
-	s.ShowQualityModal = false
-	s.ShowChapters = false
+	s.CloseAllModals()
 	s.ShowLyrics = false
+	s.ShowDetails = false
 	s.ShowQueue = true
 
 	if pc, ok := s.Deps.Engine.(playlistController); ok {
@@ -850,13 +921,7 @@ func (s *State) QualityLabel() string {
 
 // OpenQualityModal opens the resolution / data-saver / audio-only selector centered on the current preset.
 func (s *State) OpenQualityModal() *State {
-	defer s.syncMouseSnapshot()
-	s.ShowHelp = false
-	s.ShowSettings = false
-	s.ShowChapters = false
-	s.ShowQualityModal = true
-	s.QualityIdx = s.currentQualityOptionIndex()
-	return s
+	return s.OpenExclusiveModal(ModalQuality)
 }
 
 func (s *State) currentQualityOptionIndex() int {

@@ -2794,8 +2794,8 @@ func TestLiveFiltersDownloadAudioCrossNavAndAll16Settings(t *testing.T) {
 			t.Fatalf("Interleave visible IDs = %v, want %v", gotMixed, wantMixed)
 		}
 
-		// Disabling HideShorts brings back short videos immediately.
-		s, _ = s.AdjustSetting(SettingIdxHideShorts, 1)
+		// Disabling HideShorts internally brings back short videos immediately.
+		s.HideShorts = false
 		if len(s.VisibleItems()) != len(videos) {
 			t.Fatalf("expected all %d videos after HideShorts=false, got %d", len(videos), len(s.VisibleItems()))
 		}
@@ -2884,7 +2884,7 @@ func TestLiveFiltersDownloadAudioCrossNavAndAll16Settings(t *testing.T) {
 			"YT_AUDIO_VOLUME":   cfgWrites["YT_AUDIO_VOLUME"],
 			"YT_SPEED":          cfgWrites["YT_SPEED"],
 			"YT_AUTOPLAY":       cfgWrites["YT_AUTOPLAY"],
-			"YT_HIDE_SHORTS":    cfgWrites["YT_HIDE_SHORTS"],
+			"YT_AUDIO_PROFILE":  cfgWrites["YT_AUDIO_PROFILE"],
 			"YT_INTERLEAVE":     cfgWrites["YT_INTERLEAVE"],
 			"YT_FEED_SIZE":      cfgWrites["YT_FEED_SIZE"],
 			"YT_SEARCH_SIZE":    cfgWrites["YT_SEARCH_SIZE"],
@@ -2900,7 +2900,7 @@ func TestLiveFiltersDownloadAudioCrossNavAndAll16Settings(t *testing.T) {
 			"YT_AUDIO_VOLUME":   "80",
 			"YT_SPEED":          "1.25",
 			"YT_AUTOPLAY":       "0",
-			"YT_HIDE_SHORTS":    "0",
+			"YT_AUDIO_PROFILE":  "direct",
 			"YT_INTERLEAVE":     "0",
 			"YT_FEED_SIZE":      "150",
 			"YT_SEARCH_SIZE":    "60",
@@ -4115,13 +4115,13 @@ func TestSetLangPrefEnglishSettingsAndToast(t *testing.T) {
 	if rows[SettingIdxTheme].Label != "Interface theme" {
 		t.Fatalf("Label = %q, want %q", rows[SettingIdxTheme].Label, "Interface theme")
 	}
-	if rows[SettingIdxHideShorts].Value != "ON" && rows[SettingIdxHideShorts].Value != "OFF" {
-		t.Fatalf("HideShorts Value = %q, want ON or OFF", rows[SettingIdxHideShorts].Value)
+	if rows[SettingIdxAudioProfile].Value == "" {
+		t.Fatalf("AudioProfile Value is empty")
 	}
 
-	s, _ = s.AdjustSetting(SettingIdxHideShorts, 1)
-	if !strings.HasPrefix(s.Toast, "Hide Shorts: ") {
-		t.Fatalf("Toast = %q, want prefix %q", s.Toast, "Hide Shorts: ")
+	s, _ = s.AdjustSetting(SettingIdxAudioProfile, 1)
+	if !strings.Contains(s.Toast, "Audio: Direct") {
+		t.Fatalf("Toast = %q, want substring %q", s.Toast, "Audio: Direct")
 	}
 }
 

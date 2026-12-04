@@ -41,7 +41,14 @@ func (s *linuxSystem) CopyText(ctx context.Context, text string) error {
 }
 
 func (s *linuxSystem) Notify(ctx context.Context, title, body string) error {
-	return exec.CommandContext(ctx, "notify-send", title, body).Run()
+	return exec.CommandContext(
+		ctx,
+		"notify-send",
+		"-a", "iutui",
+		"-h", "string:x-canonical-private-synchronous:iutui-track",
+		title,
+		body,
+	).Run()
 }
 
 func hasCmd(name string) bool {

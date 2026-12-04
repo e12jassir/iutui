@@ -404,3 +404,24 @@ func TestTSVStoreRecordHistoryCapsAtMaxEntries(t *testing.T) {
 		}
 	}
 }
+
+func TestTSVStoreReadVideosDeduplicatesLegacyDuplicateRows(t *testing.T) {
+	dir := t.TempDir()
+	raw := strings.Join([]string{
+		"9sz2AwRD6P0\tFirst Newest\tChanA\t04:10\thttps://www.youtube.com/watch?v=9sz2AwRD6P0\t1M\tNA\t1700000003",
+		"9sz2AwRD6P0\tDuplicate Row\tChanA\t04:10\thttps://www.youtube.com/watch?v=9sz2AwRD6P0\t1M\tNA\t1700000002",
+		"9sz2AwRD6P0\tDuplicate Row 2\tChanA\t04:10\thttps://www.youtube.com/watch?v=9sz2AwRD6P0\t1M\tNA\t1700000001",
+		"otherVid001\tSecond Unique\tChanB\t03:20\thttps://www.youtube.com/watch?v=otherVid001\t2M\tNA\t1700000000",
+	}, "\n") + "\n"
+	if err := os.WriteFile(filepath.Join(dir, "history.tsv"), []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s := NewTSVStore(dir)
+	got, err := s.History(context.Background())
+	if err != nil {
+		t.Fatalf("History() error: %v", err)
+	}
+	if len(got) != 2 || got[0].ID != "9sz2AwRD6P0" || got[0].Title != "First Newest" || got[1].ID != "otherVid001" {
+		t.Fatalf("expected deduplicated history preserving newest row, got %+v", got)
+	}
+}

@@ -81,8 +81,9 @@ Single-video playback resolves through a cookieless path (`player_skip=configs` 
 |---|---|
 | **Playback & Prefetch** | Fast cookieless stream resolution (`player_skip=configs` for HD/4K, `player_client=android;player_skip=webpage,configs` for <=480p/audio) paired with coalesced priority lookups, live `mpv` playlist CDN hot-swapping on track transitions, bounded LRU disk caches, and smooth `volume-gain` audio fades. |
 | **Linux MPRIS2 D-Bus** | Exports track metadata, artist, cover art, position, playback rate, and transport controls over `org.mpris.MediaPlayer2.iutui` for `playerctl`, lock screens, and media keys. |
-| **Live Queue & Autocomplete** | Inspect and edit the active `mpv` queue with `u`; search with `/` using cursor-based editing, persisted search history, and live YouTube suggestions (`Tab` to complete). |
-| **Speed, Loop & Auto-Resume** | Adjust playback rate from `0.5x` to `2.0x` (`{` / `}` / `0`), toggle single-track repeat (`R`), and resume watched videos automatically via `resume.json` with IPC `start=` reuse. |
+| **Live Queue & Autocomplete** | Inspect and edit the active `mpv` queue with `u`; search via pure-Go InnerTube `/` (or paste any YouTube video/short/playlist/@channel URL to jump directly) with cursor editing, persisted search history, live suggestions (`Tab`), YouTube filters (`\`), and continuous pagination (`N`). |
+| **Video Details, Channels & Playlists** | Docked `Info \| Comments \| Related` panel (`i` / `I`) with full descriptions, likes, paginated comments (`top`/`newest`), related videos, and seekable timestamps; enriched channel tabs (`Videos`, `Popular`, `Live`, `Playlists` via `[` / `]`); plus multi-instance-locked local playlists (`E`), M3U export, and remote YouTube playlist inspection. |
+| **Command Palette & Controls** | Open the fuzzy Command Palette with `Ctrl+P` or `:` to search and run any action; adjust playback rate (`0.5x`–`2.0x`), mute (`M`), single-track loop (`R`), custom `A-B` loops (`K`), sleep timers (`e`), and cross-instance safe auto-resume (`resume.json`). |
 | **Offline Downloads & Feeds** | Background downloads (`d`) show percentage, speed, and ETA, and play directly from disk when opened offline. Sync the **Music** tab with authenticated YouTube Music (`FEmusic_home` via browser cookies) blended with smart local curation, and manage Watch Later (`w`), Liked (`W`), and local RSS subscriptions (`s`, including `@handles`) with no account. |
 | **SponsorBlock, Lyrics & Data Saver** | Skip sponsor segments via `B`, view 3-layer synced lyrics and YouTube captions (`L` — pure-Go YouTube InnerTube `captionTracks` + duration-aware `LRCLIB`, live sync adjustment `z`/`Z`/`Y`, source toggle `y`), toggle `mpv` subtitles (`C`) or Picture-in-Picture (`P`), jump chapters (`o`), cycle presets (`f` / `c`), or switch live between video and audio-only (`V` / `x`). |
 | **Themes, i18n, Settings & Diagnostics** | Bilingual `es`/`en` UI (`YT_LANG`), 18 live settings in Settings Studio (`S`), 6 built-in themes (`youtube-dark`, `catppuccin`, `tokyonight`, `gruvbox`, `kanagawa`, `terminal` via `t`), `NO_COLOR` support, and JSON `slog` traces via `--debug-log`. |
@@ -113,6 +114,7 @@ Single-video playback resolves through a cookieless path (`player_skip=configs` 
 | `iutui subscribe <id\|handle\|url>` | Subscribe to a channel via local RSS |
 | `iutui channels` | List subscribed channels |
 | `iutui queue` | Show background and completed downloads |
+| `iutui playlists [export <id\|name> <file.m3u>]` | List local playlists or export one to an M3U playlist |
 | `iutui doctor` | Verify dependencies (with install hints), check browser cookie status, and print resolved XDG and socket paths |
 
 ---
@@ -137,8 +139,11 @@ Mouse clicks and scrolling work across cards, sidebar tabs, overlays, and the pl
 | `z` / `Z` / `Y` | Shift lyrics sync `-0.5s` / `+0.5s` / reset | `y` | Copy video URL (or switch lyrics source when `L` open) |
 | `{` / `}` / `0` | Speed `-0.25x` / `+0.25x` / `1.0x` | `b` / `B` | Toggle SponsorBlock skipping |
 | `R` | Toggle single-track loop | `t` / `T` | Cycle color theme |
-| `/` (`Tab` / `↓` / `↑`) | Focus search and cycle suggestions | `f` / `F` | Open Quality & Audio-Only modal |
-| `[` / `]` | Cycle local filter chips | `c` | Cycle quality (`MAX`/`1080p`/`720p`/`480p`/`360p`/Audio) |
+| `M` / `K` / `e` | Mute / A–B loop / Sleep timer | `i` / `I` | Open video Info, Comments & Related panel |
+| `\` / `N` | Search filters modal / Load more items | `E` | Add to or create Local Playlist |
+| `Ctrl+P` / `:` | Open fuzzy Command Palette | `X` / `x` | Delete playlist (`TabPlaylists`) / remove track |
+| `/` (`Tab` / `↓` / `↑`) | Focus search, URL jump & suggestions | `f` / `F` | Open Quality & Audio-Only modal |
+| `[` / `]` | Cycle local filter chips (or Channel tabs) | `c` | Cycle quality (`MAX`/`1080p`/`720p`/`480p`/`360p`/Audio) |
 | `1`..`5` | Quick-switch main tabs | `A` | Toggle continuous Autoplay |
 | `Tab` | Switch focus between view and sidebar | `r` | Force refresh current view |
 | `S` | Toggle Settings Studio (18 live settings) | `?` | Open help overlay |

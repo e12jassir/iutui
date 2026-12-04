@@ -270,11 +270,14 @@ func parseDurationSeconds(text string) int {
 func isJunkTitle(title string) bool {
 	lower := strings.ToLower(title)
 	junkTokens := []string{
-		"1 hour", "2 hours", "3 hours", "10 hours", "full album",
-		"álbum completo", "album completo", "compilation", "recopilación",
+		"1 hour", "2 hours", "3 hours", "10 hours", "10 horas", "1 hora",
+		"full album", "álbum completo", "album completo", "compilation", "recopilación",
 		"sped up", "slowed + reverb", "slowed & reverb", "slowed and reverb",
-		"nightcore", "8d audio", "bass boosted", "reaction", "tutorial",
-		"karaoke", "mega mix", "megamix",
+		"nightcore", "8d audio", "chipmunk", "bass boosted", "reaction", "reacción", "reaccionando",
+		"tutorial", "karaoke", "pista sin voz", "sin voz", "pista musical", "backing track",
+		"ringtone", "tono de llamada", "estado para whatsapp", "estados para whatsapp",
+		"ai cover", "ia cover", "cover ia", "yo me llamo", "imitador", "parodia",
+		"mega mix", "megamix",
 	}
 	for _, tok := range junkTokens {
 		if strings.Contains(lower, tok) {
@@ -821,6 +824,16 @@ func (c *RadioClient) fetchYouTubeNext(ctx context.Context, seedID string) ([]Ra
 		"playlistId": "RD" + seedID,
 	}
 
+	cookieHeader, sapisid := loadYouTubeCookies(c.getCookiesPath())
+	if cookieHeader != "" && sapisid != "" {
+		rawAuth, statusAuth, errAuth := c.doNextPost(ctx, c.ytBaseURL, rdPayload, cookieHeader, sapisid, c.ytBaseURL)
+		if errAuth == nil && statusAuth >= 200 && statusAuth < 300 {
+			if tracks := parseInnerTubeNextTracks(rawAuth); len(tracks) > 0 {
+				return tracks, nil
+			}
+		}
+	}
+
 	raw, status, err := c.doNextPost(ctx, c.ytBaseURL, rdPayload, "", "", c.ytBaseURL)
 	if err == nil && status >= 200 && status < 300 {
 		if tracks := parseInnerTubeNextTracks(raw); len(tracks) > 0 {
@@ -839,6 +852,14 @@ func (c *RadioClient) fetchYouTubeNext(ctx context.Context, seedID string) ([]Ra
 			},
 		},
 		"videoId": seedID,
+	}
+	if cookieHeader != "" && sapisid != "" {
+		rawAuth2, statusAuth2, errAuth2 := c.doNextPost(ctx, c.ytBaseURL, watchPayload, cookieHeader, sapisid, c.ytBaseURL)
+		if errAuth2 == nil && statusAuth2 >= 200 && statusAuth2 < 300 {
+			if tracks := parseInnerTubeNextTracks(rawAuth2); len(tracks) > 0 {
+				return tracks, nil
+			}
+		}
 	}
 	raw2, status2, err2 := c.doNextPost(ctx, c.ytBaseURL, watchPayload, "", "", c.ytBaseURL)
 	if err2 != nil {

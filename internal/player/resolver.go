@@ -923,11 +923,17 @@ func resolveViaInnerTube(ctx context.Context, hc *http.Client, endpoint, videoID
 
 func pickInnerTubeStreams(resp innerTubePlayerResp, audioOnly bool, maxHeight int) (ResolvedStream, bool) {
 	var bestAudio innerTubeFormat
+	bestAudioScore := -1
 	for _, f := range resp.StreamingData.AdaptiveFormats {
 		if f.URL == "" || !strings.HasPrefix(f.MimeType, "audio/") {
 			continue
 		}
-		if f.Bitrate > bestAudio.Bitrate {
+		score := f.Bitrate
+		if strings.Contains(strings.ToLower(f.MimeType), "opus") {
+			score += 64000 // Prefer Opus 48 kHz (itag 251) over equivalent-bitrate AAC 128k
+		}
+		if score > bestAudioScore {
+			bestAudioScore = score
 			bestAudio = f
 		}
 	}
@@ -1001,7 +1007,7 @@ func runResolve(ctx context.Context, bin, videoID, fmtStr, cookieJar, extractorA
 	if len(extraArgs) > 0 {
 		args = append(args, extraArgs...)
 	}
-	args = append(args, "-S", "proto:https", "-f", fmtStr, "-g", target)
+	args = append(args, "-S", "proto:https,acodec:opus,abr", "-f", fmtStr, "-g", target)
 
 	cmd := exec.CommandContext(ctx, bin, args...)
 	platform.SetProcessGroup(cmd)

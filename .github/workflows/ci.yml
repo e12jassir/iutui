@@ -35,6 +35,10 @@ jobs:
         run: |
           go vet ./...
           go test -race -cover -count=1 ./...
+      - name: benchmark smoke check
+        if: runner.os == 'Linux'
+        run: |
+          go test -run=^$ -bench=BenchmarkRenderHome120x36 -benchtime=100ms ./internal/tui/views
       - name: cross-build verification
         if: runner.os == 'Linux'
         run: |

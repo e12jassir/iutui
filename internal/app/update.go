@@ -47,10 +47,11 @@ type LiveLoadedMsg struct {
 
 // SearchDoneMsg arrives when an asynchronous search finishes.
 type SearchDoneMsg struct {
-	Query  string
-	Seq    uint64
-	Videos []model.Video
-	Err    error
+	Query        string
+	Seq          uint64
+	Videos       []model.Video
+	Continuation string
+	Err          error
 }
 
 // SavedLoadedMsg arrives when saved/liked/history/subscriptions finish loading.
@@ -122,10 +123,14 @@ type VideoModeToggledMsg struct {
 
 // ChannelLoadedMsg arrives when an asynchronous channel video fetch completes.
 type ChannelLoadedMsg struct {
-	Channel string
-	Seq     uint64
-	Videos  []model.Video
-	Err     error
+	Channel      string
+	ChannelID    string
+	Subscribers  string
+	Bio          string
+	Continuation string
+	Seq          uint64
+	Videos       []model.Video
+	Err          error
 }
 
 // SubscriptionToggledMsg arrives when Store toggles a channel subscription.
@@ -208,7 +213,6 @@ func (s *State) Init() tea.Cmd {
 
 // Update handles Bubble Tea messages and returns updated state + next command.
 func (s *State) Update(msg tea.Msg) (*State, tea.Cmd) {
-	defer s.syncMouseSnapshot()
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		s.Width = msg.Width
@@ -218,11 +222,13 @@ func (s *State) Update(msg tea.Msg) (*State, tea.Cmd) {
 		if s.ShowQueue {
 			s.syncQueueScroll()
 		}
+		s.syncMouseSnapshot()
 		return s, nil
 
 	case FeedLoadedMsg:
 		s.Syncing = false
 		if msg.Err != nil {
+			s.syncMouseSnapshot()
 			return s, s.toastCmd(i18n.Format(s.Catalog().App.ErrLoadTab, map[string]string{"tab": s.TabName(msg.Tab), "err": msg.Err.Error()}))
 		}
 		s.Feeds[msg.Tab] = msg.Videos
@@ -230,8 +236,10 @@ func (s *State) Update(msg tea.Msg) (*State, tea.Cmd) {
 		if msg.Tab == s.ActiveTab {
 			s.SetSelection(s.SelectedIdx)
 			s.prefetchTop(msg.Videos, 4)
+			s.syncMouseSnapshot()
 			return s, tea.Batch(s.enrichVisibleMetadataCmd(msg.Videos, s.SelectedIdx), labelCmd)
 		}
+		s.syncMouseSnapshot()
 		return s, tea.Batch(s.enrichVisibleMetadataCmd(msg.Videos, 0), labelCmd)
 
 	case SearchDoneMsg:
@@ -239,18 +247,63 @@ func (s *State) Update(msg tea.Msg) (*State, tea.Cmd) {
 			return s, nil // stale search result
 		}
 		s.SearchPending = false
+		s.SearchMoreLoading = false
 		if msg.Err != nil {
 			if errors.Is(msg.Err, context.Canceled) {
 				return s, nil
 			}
-			return s, s.toastCmd(i18n.Format(s.Catalog().App.ErrSearch, map[string]string{"err": msg.Err.Error()}))
+			s.syncMouseSnapshot()
+			return s, s.toastCmd(i18n.Format(s.Catalog().App.ErrSearch, map[string]string{"err": s.friendlyError(msg.Err)}))
 		}
 		s.SearchResults = msg.Videos
+		s.SearchContinuation = msg.Continuation
 		s.ResultIdx = 0
 		s.ResultScroll = 0
 		s.SetSelection(0)
 		s.prefetchTop(msg.Videos, 4)
+		s.syncMouseSnapshot()
 		return s, s.enrichVisibleMetadataCmd(msg.Videos, 0)
+
+	case SearchMoreDoneMsg:
+		if (msg.Seq != 0 && msg.Seq != s.searchMoreSeq) || msg.Query != s.SearchQuery {
+			return s, nil
+		}
+		s.SearchMoreLoading = false
+		if msg.Err != nil {
+			if errors.Is(msg.Err, context.Canceled) {
+				return s, nil
+			}
+			return s, s.toastCmd(i18n.Format(s.Catalog().App.ErrSearch, map[string]string{"err": s.friendlyError(msg.Err)}))
+		}
+		s.SearchContinuation = msg.Page.Continuation
+		s.SearchResults = appendUniqueVideos(s.SearchResults, msg.Page.Videos)
+		s.syncMouseSnapshot()
+		return s, s.enrichVisibleMetadataCmd(s.SearchResults, s.ResultIdx)
+
+	case FeedMoreDoneMsg:
+		if msg.Seq != 0 && msg.Seq != s.feedMoreSeq {
+			return s, nil
+		}
+		if s.FeedMoreLoading != nil {
+			s.FeedMoreLoading[msg.Tab] = false
+		}
+		if msg.Err != nil {
+			if errors.Is(msg.Err, context.Canceled) || msg.Quiet {
+				return s, nil
+			}
+			return s, s.toastCmd(i18n.Format(s.Catalog().App.ErrLoadTab, map[string]string{"tab": s.TabName(msg.Tab), "err": s.friendlyError(msg.Err)}))
+		}
+		if len(msg.Videos) == 0 {
+			if !msg.Quiet {
+				return s, s.toastCmd(s.Catalog().App.ToastNoMoreResults)
+			}
+			return s, nil
+		}
+		s.Feeds[msg.Tab] = appendUniqueVideos(s.Feeds[msg.Tab], msg.Videos)
+		s.savedVer++
+		labelCmd := s.hydrateSubscriptionLabelsCmd(msg.Videos)
+		s.syncMouseSnapshot()
+		return s, tea.Batch(s.enrichVisibleMetadataCmd(s.Feeds[msg.Tab], s.SelectedIdx), labelCmd)
 
 	case SavedLoadedMsg:
 		s.SavedIDs = make(map[string]bool, len(msg.Saved))
@@ -265,6 +318,8 @@ func (s *State) Update(msg tea.Msg) (*State, tea.Cmd) {
 		for _, v := range msg.History {
 			s.HistoryIDs[v.ID] = true
 		}
+		s.savedVer++
+		s.histVer++
 		s.Subscriptions = msg.Subs
 		if len(msg.SubLabels) > 0 {
 			if s.SubscriptionLabels == nil {
@@ -302,6 +357,7 @@ func (s *State) Update(msg tea.Msg) (*State, tea.Cmd) {
 		}
 		s.syncRadioTaste()
 		labelCmds = append(labelCmds, s.enrichVisibleMetadataCmd(s.VisibleItems(), s.SelectedIdx))
+		s.syncMouseSnapshot()
 		return s, tea.Batch(labelCmds...)
 
 	case ToggledSaveMsg:
@@ -310,11 +366,13 @@ func (s *State) Update(msg tea.Msg) (*State, tea.Cmd) {
 		}
 		if msg.Saved {
 			s.SavedIDs[msg.Video.ID] = true
+			s.savedVer++
 			s.Feeds[model.TabWatchLater] = prependUniqueVideo(s.Feeds[model.TabWatchLater], msg.Video)
 			s.SetSelection(s.SelectedIdx)
 			return s, s.toastCmd(i18n.Format(s.Catalog().App.ToastSaved, map[string]string{"title": msg.Video.Title}))
 		}
 		delete(s.SavedIDs, msg.Video.ID)
+		s.savedVer++
 		s.Feeds[model.TabWatchLater] = removeVideoByID(s.Feeds[model.TabWatchLater], msg.Video.ID)
 		s.SetSelection(s.SelectedIdx)
 		return s, s.toastCmd(s.Catalog().App.ToastUnsaved)
@@ -351,6 +409,7 @@ func (s *State) Update(msg tea.Msg) (*State, tea.Cmd) {
 		delete(s.Feeds, model.TabSubscriptions)
 		if s.View == ViewHome && (s.ActiveTab == model.TabHome || s.ActiveTab == model.TabMusic || s.ActiveTab == model.TabSubscriptions) {
 			s.Syncing = true
+			s.syncMouseSnapshot()
 			return s, tea.Batch(
 				s.toastCmd(s.Catalog().App.ToastSessionFeed),
 				s.loadFeedCmd(s.ActiveTab, true),
@@ -362,7 +421,8 @@ func (s *State) Update(msg tea.Msg) (*State, tea.Cmd) {
 	case ActionResultMsg:
 		if msg.Err != nil {
 			s.PlayLoading = false
-			return s, s.toastCmd(i18n.Format(s.Catalog().App.ErrGeneric, map[string]string{"err": msg.Err.Error()}))
+			s.syncMouseSnapshot()
+			return s, s.toastCmd(i18n.Format(s.Catalog().App.ErrGeneric, map[string]string{"err": s.friendlyError(msg.Err)}))
 		}
 		if msg.Info != "" {
 			return s, s.toastCmd(msg.Info)
@@ -372,9 +432,11 @@ func (s *State) Update(msg tea.Msg) (*State, tea.Cmd) {
 	case LiveLoadedMsg:
 		delete(s.LiveLoading, msg.Tab)
 		if msg.Err != nil {
+			s.syncMouseSnapshot()
 			return s, s.toastCmd(i18n.Format(s.Catalog().App.ErrLiveSearch, map[string]string{"err": msg.Err.Error()}))
 		}
 		if len(msg.Videos) == 0 {
+			s.syncMouseSnapshot()
 			return s, s.toastCmd(s.Catalog().App.ToastNoLiveNow)
 		}
 		existing := s.Feeds[msg.Tab]
@@ -398,14 +460,17 @@ func (s *State) Update(msg tea.Msg) (*State, tea.Cmd) {
 		if msg.Tab == s.ActiveTab && len(s.VisibleItems()) > 0 {
 			s.SetSelection(0)
 			s.prefetchTop(s.VisibleItems(), 4)
+			s.syncMouseSnapshot()
 			return s, s.enrichVisibleMetadataCmd(s.VisibleItems(), 0)
 		}
+		s.syncMouseSnapshot()
 		return s, s.enrichVisibleMetadataCmd(s.Feeds[msg.Tab], 0)
 
 	case PlayStartedMsg:
 		s.playInFlight = false
 		if msg.Err != nil {
 			s.PlayLoading = false
+			s.syncMouseSnapshot()
 			return s, s.toastCmd(i18n.Format(s.Catalog().App.ErrGeneric, map[string]string{"err": msg.Err.Error()}))
 		}
 		if s.PlayerStatus.IsRunning {
@@ -415,12 +480,14 @@ func (s *State) Update(msg tea.Msg) (*State, tea.Cmd) {
 			if pc, ok := s.Deps.Engine.(playlistController); ok {
 				s.queueRefreshPending = true
 				ctx := s.appCtx
+				s.syncMouseSnapshot()
 				return s, func() tea.Msg {
 					items, err := pc.Playlist(ctx)
 					return QueueLoadedMsg{Items: items, Err: err}
 				}
 			}
 		}
+		s.syncMouseSnapshot()
 		return s, nil
 
 	case DownloadDoneMsg:
@@ -433,6 +500,7 @@ func (s *State) Update(msg tea.Msg) (*State, tea.Cmd) {
 		if s.ActiveTab == model.TabDownloads {
 			reload = s.loadFeedCmd(model.TabDownloads, true)
 		}
+		s.syncMouseSnapshot()
 		return s, tea.Batch(s.toastCmd(i18n.Format(s.Catalog().App.ToastDownloaded, map[string]string{"title": msg.Video.Title})), reload)
 
 	case DownloadProgressMsg:
@@ -475,18 +543,91 @@ func (s *State) Update(msg tea.Msg) (*State, tea.Cmd) {
 			return s, nil
 		}
 		s.ChannelPending = false
+		s.ChannelMoreLoading = false
+		if msg.Err != nil {
+			if errors.Is(msg.Err, context.Canceled) {
+				return s, nil
+			}
+			s.syncMouseSnapshot()
+			return s, s.toastCmd(i18n.Format(s.Catalog().App.ErrLoadChannel, map[string]string{"err": s.friendlyError(msg.Err)}))
+		}
+		if msg.Channel != "" {
+			s.ChannelTitle = msg.Channel
+		}
+		if msg.ChannelID != "" {
+			s.ChannelID = msg.ChannelID
+		}
+		if msg.Subscribers != "" {
+			s.ChannelSubscribers = msg.Subscribers
+		}
+		if msg.Bio != "" {
+			s.ChannelBio = msg.Bio
+		}
+		s.ChannelContinuation = msg.Continuation
+		s.ChannelVideos = msg.Videos
+		s.ChannelIdx = 0
+		s.ChannelScroll = 0
+		s.SetSelection(0)
+		s.prefetchTop(msg.Videos, 4)
+		s.syncMouseSnapshot()
+		return s, s.enrichVisibleMetadataCmd(msg.Videos, 0)
+
+	case ChannelMoreDoneMsg:
+		if msg.Seq != 0 && msg.Seq != s.channelMoreSeq {
+			return s, nil
+		}
+		s.ChannelMoreLoading = false
 		if msg.Err != nil {
 			if errors.Is(msg.Err, context.Canceled) {
 				return s, nil
 			}
 			return s, s.toastCmd(i18n.Format(s.Catalog().App.ErrLoadChannel, map[string]string{"err": msg.Err.Error()}))
 		}
-		s.ChannelVideos = msg.Videos
-		s.ChannelIdx = 0
-		s.ChannelScroll = 0
+		s.ChannelContinuation = msg.Continuation
+		s.ChannelVideos = appendUniqueVideos(s.ChannelVideos, msg.Videos)
+		s.syncMouseSnapshot()
+		return s, s.enrichVisibleMetadataCmd(s.ChannelVideos, s.ChannelIdx)
+
+	case PlaylistLoadedMsg:
+		if msg.Seq != 0 && msg.Seq != s.playlistSeq {
+			return s, nil
+		}
+		s.PlaylistPending = false
+		s.PlaylistMoreLoading = false
+		if msg.Err != nil {
+			if errors.Is(msg.Err, context.Canceled) {
+				return s, nil
+			}
+			s.syncMouseSnapshot()
+			return s, s.toastCmd(s.friendlyError(msg.Err))
+		}
+		if msg.Title != "" {
+			s.PlaylistTitle = msg.Title
+		}
+		s.PlaylistContinuation = msg.Continuation
+		s.PlaylistVideos = msg.Videos
+		s.PlaylistIdx = 0
+		s.PlaylistScroll = 0
 		s.SetSelection(0)
 		s.prefetchTop(msg.Videos, 4)
+		s.syncMouseSnapshot()
 		return s, s.enrichVisibleMetadataCmd(msg.Videos, 0)
+
+	case PlaylistMoreDoneMsg:
+		if msg.Seq != 0 && msg.Seq != s.playlistMoreSeq {
+			return s, nil
+		}
+		s.PlaylistMoreLoading = false
+		if msg.Err != nil {
+			if errors.Is(msg.Err, context.Canceled) {
+				return s, nil
+			}
+			return s, s.toastCmd(msg.Err.Error())
+		}
+		s.PlaylistContinuation = msg.Continuation
+		s.PlaylistVideos = appendUniqueVideos(s.PlaylistVideos, msg.Videos)
+		s.syncMouseSnapshot()
+		return s, s.enrichVisibleMetadataCmd(s.PlaylistVideos, s.PlaylistIdx)
 
 	case SubscriptionToggledMsg:
 		if msg.Err != nil {
@@ -517,6 +658,7 @@ func (s *State) Update(msg tea.Msg) (*State, tea.Cmd) {
 			s.Syncing = true
 			reload = tea.Batch(s.loadFeedCmd(model.TabSubscriptions, true), s.ensureAnimTick())
 		}
+		s.syncMouseSnapshot()
 		if msg.Subscribed {
 			return s, tea.Batch(s.toastCmd(i18n.Format(s.Catalog().App.ToastSubscribed, map[string]string{"channel": msg.Channel})), reload)
 		}
@@ -532,6 +674,7 @@ func (s *State) Update(msg tea.Msg) (*State, tea.Cmd) {
 		s.Chapters = msg.Chapters
 		s.ChapterIdx = activeChapterIndex(msg.Chapters, s.PlayerStatus.TimePos)
 		s.ShowChapters = true
+		s.syncMouseSnapshot()
 		return s, nil
 
 	case LyricsLoadedMsg:
@@ -554,6 +697,80 @@ func (s *State) Update(msg tea.Msg) (*State, tea.Cmd) {
 		}
 		s.Lyrics = msg.Lyrics
 		s.LyricsErr = ""
+		return s, nil
+
+	case DetailsLoadedMsg:
+		if msg.Seq != 0 && msg.Seq != s.detailsSeq {
+			return s, nil
+		}
+		s.DetailsLoading = false
+		if msg.Err != nil {
+			if errors.Is(msg.Err, context.Canceled) {
+				return s, nil
+			}
+			s.DetailsErr = s.friendlyError(msg.Err)
+			s.syncMouseSnapshot()
+			return s, nil
+		}
+		s.Details = msg.Details
+		s.DetailsErr = ""
+		if msg.Details.CommentCount != "" {
+			s.CommentsTotal = msg.Details.CommentCount
+		}
+		if len(msg.Details.CommentsSortTokens) > 0 {
+			s.CommentsSortTokens = msg.Details.CommentsSortTokens
+		}
+		var nextCmd tea.Cmd
+		if msg.Details.CommentsToken != "" && len(s.Comments) == 0 && !s.CommentsLoading {
+			nextCmd = s.startCommentsFetch(msg.Details.CommentsToken, false)
+		}
+		s.syncMouseSnapshot()
+		return s, nextCmd
+
+	case CommentsLoadedMsg:
+		if msg.Seq != 0 && msg.Seq != s.commentsSeq {
+			return s, nil
+		}
+		s.CommentsLoading = false
+		s.CommentsMoreLoading = false
+		if msg.Err != nil {
+			if errors.Is(msg.Err, context.Canceled) {
+				return s, nil
+			}
+			if !msg.Append {
+				s.CommentsErr = s.friendlyError(msg.Err)
+			}
+			s.syncMouseSnapshot()
+			return s, nil
+		}
+		s.CommentsErr = ""
+		if msg.Page.TotalCount != "" {
+			s.CommentsTotal = msg.Page.TotalCount
+		}
+		if len(msg.Page.SortTokens) > 0 {
+			s.CommentsSortTokens = msg.Page.SortTokens
+		}
+		s.CommentsNextToken = msg.Page.NextToken
+		if msg.Append {
+			seen := make(map[string]bool, len(s.Comments))
+			for _, c := range s.Comments {
+				if c.ID != "" {
+					seen[c.ID] = true
+				}
+			}
+			for _, c := range msg.Page.Comments {
+				if c.ID != "" && seen[c.ID] {
+					continue
+				}
+				if c.ID != "" {
+					seen[c.ID] = true
+				}
+				s.Comments = append(s.Comments, c)
+			}
+		} else {
+			s.Comments = msg.Page.Comments
+		}
+		s.syncMouseSnapshot()
 		return s, nil
 
 	case MetadataEnrichedMsg:
@@ -581,10 +798,12 @@ func (s *State) Update(msg tea.Msg) (*State, tea.Cmd) {
 		if msg.Err != nil || len(msg.Items) == 0 {
 			s.SearchSuggestions = nil
 			s.SuggestIdx = -1
+			s.syncMouseSnapshot()
 			return s, nil
 		}
 		s.SearchSuggestions = msg.Items
 		s.SuggestIdx = -1
+		s.syncMouseSnapshot()
 		return s, nil
 
 	case QueueLoadedMsg:
@@ -630,6 +849,7 @@ func (s *State) Update(msg tea.Msg) (*State, tea.Cmd) {
 			s.QueueIdx = max(0, len(s.MPVPlaylist)-1)
 		}
 		s.syncQueueScroll()
+		s.syncMouseSnapshot()
 		return s, nil
 
 	case LoopToggledMsg:
@@ -642,13 +862,45 @@ func (s *State) Update(msg tea.Msg) (*State, tea.Cmd) {
 		}
 		return s, s.toastCmd(s.Catalog().App.ToastRepeatOff)
 
+	case MuteToggledMsg:
+		if msg.Err != nil {
+			return s, s.toastCmd(i18n.Format(s.Catalog().App.ErrGeneric, map[string]string{"err": msg.Err.Error()}))
+		}
+		s.PlayerStatus.Muted = msg.Muted
+		if msg.Muted {
+			return s, s.toastCmd(s.Catalog().App.ToastMuteOn)
+		}
+		return s, s.toastCmd(s.Catalog().App.ToastMuteOff)
+
+	case SleepTimerTickMsg:
+		if msg.Seq != s.sleepTimerSeq || s.SleepTimerMode == "" || s.SleepTimerMode == "track" {
+			return s, nil
+		}
+		if !s.SleepTimerEndsAt.IsZero() && !time.Now().Before(s.SleepTimerEndsAt) {
+			s.SleepTimerMode = ""
+			s.SleepTimerEndsAt = time.Time{}
+			s.sleepTimerSeq++
+			return s, tea.Batch(s.pauseForSleepCmd(), s.toastCmd(s.Catalog().App.ToastSleepTriggered))
+		}
+		seq := s.sleepTimerSeq
+		return s, tea.Tick(time.Second, func(time.Time) tea.Msg {
+			return SleepTimerTickMsg{Seq: seq}
+		})
+
 	case PlayerStatusMsg:
-		wasPlaying := s.PlayerStatus.IsRunning && !s.PlayerStatus.Paused
+		prevHasBar := s.HasPlayerBar()
+		prevPlaylistLen := len(s.MPVPlaylist)
 		prevRunning := s.PlayerStatus.IsRunning
 		prevPos := s.PlayerStatus.TimePos
 		prevDur := s.PlayerStatus.Duration
+		var resumeSaveCmds []tea.Cmd
 		if prevRunning && !msg.Status.IsRunning && !s.playInFlight && s.CurrentPlaying.ID != "" && s.Deps.ResumeStore != nil {
-			_ = s.Deps.ResumeStore.SavePosition(s.CurrentPlaying.ID, prevPos, prevDur)
+			rs := s.Deps.ResumeStore
+			saveID := s.CurrentPlaying.ID
+			resumeSaveCmds = append(resumeSaveCmds, func() tea.Msg {
+				_ = rs.SavePosition(saveID, prevPos, prevDur)
+				return nil
+			})
 		}
 		isStaleTitle := s.playInFlight && s.PlayLoadingTitle != "" && msg.Status.Title != "" && msg.Status.Title != s.PlayLoadingTitle
 		if isStaleTitle {
@@ -667,22 +919,48 @@ func (s *State) Update(msg tea.Msg) (*State, tea.Cmd) {
 				diff = -diff
 			}
 			if s.CurrentPlaying.ID != s.lastResumeSaveID || diff >= 10 {
-				_ = s.Deps.ResumeStore.SavePosition(s.CurrentPlaying.ID, msg.Status.TimePos, msg.Status.Duration)
-				s.lastResumeSaveID = s.CurrentPlaying.ID
-				s.lastResumeSavePos = msg.Status.TimePos
+				rs := s.Deps.ResumeStore
+				saveID := s.CurrentPlaying.ID
+				savePos := msg.Status.TimePos
+				saveDur := msg.Status.Duration
+				s.lastResumeSaveID = saveID
+				s.lastResumeSavePos = savePos
+				resumeSaveCmds = append(resumeSaveCmds, func() tea.Msg {
+					_ = rs.SavePosition(saveID, savePos, saveDur)
+					return nil
+				})
 			}
 		}
 		var historyCmd tea.Cmd
+		var trackExtraCmds []tea.Cmd
 		if !msg.Status.IsRunning {
 			s.lastPlaylistPos = -1
 			s.navigatingBack = false
 			s.trackMaxPos = 0
 			s.trackDur = 0
+			if c := s.clearABLoopCmd(); c != nil {
+				trackExtraCmds = append(trackExtraCmds, c)
+			}
+			if prevRunning && s.SleepTimerMode == "track" {
+				s.SleepTimerMode = ""
+				s.SleepTimerEndsAt = time.Time{}
+				s.sleepTimerSeq++
+				trackExtraCmds = append(trackExtraCmds, s.toastCmd(s.Catalog().App.ToastSleepTriggered))
+			}
 		} else if !isStaleTitle && !s.playInFlight {
 			prevPosIdx := s.lastPlaylistPos
 			posChanged := msg.Status.PlaylistPos >= 0 && prevPosIdx >= 0 && msg.Status.PlaylistPos != prevPosIdx
 			idChanged := msg.Status.VideoID != "" && s.CurrentPlaying.ID != "" && msg.Status.VideoID != s.CurrentPlaying.ID
 			if idChanged || posChanged {
+				if c := s.clearABLoopCmd(); c != nil {
+					trackExtraCmds = append(trackExtraCmds, c)
+				}
+				if s.SleepTimerMode == "track" {
+					s.SleepTimerMode = ""
+					s.SleepTimerEndsAt = time.Time{}
+					s.sleepTimerSeq++
+					trackExtraCmds = append(trackExtraCmds, s.pauseForSleepCmd(), s.toastCmd(s.Catalog().App.ToastSleepTriggered))
+				}
 				titleHint := msg.Status.Title
 				if idChanged && strings.TrimSpace(titleHint) == strings.TrimSpace(s.CurrentPlaying.Title) {
 					titleHint = ""
@@ -727,6 +1005,7 @@ func (s *State) Update(msg tea.Msg) (*State, tea.Cmd) {
 					s.Queue = removeVideoByID(s.Queue, nextTrack.ID)
 					s.CurrentPlaying = nextTrack
 					s.HistoryIDs[nextTrack.ID] = true
+					s.histVer++
 					if hist, ok := s.Feeds[model.TabHistory]; ok {
 						s.Feeds[model.TabHistory] = prependUniqueVideo(hist, nextTrack)
 					}
@@ -747,13 +1026,24 @@ func (s *State) Update(msg tea.Msg) (*State, tea.Cmd) {
 					s.CurrentPlaying = model.Video{Title: msg.Status.Title}
 				}
 			} else {
-				if curTitle := strings.TrimSpace(msg.Status.Title); curTitle != "" && !strings.EqualFold(strings.TrimSpace(s.CurrentPlaying.Title), curTitle) {
+				if curTitle := strings.TrimSpace(msg.Status.Title); curTitle != "" && !isTransientStreamTitle(curTitle) && !strings.EqualFold(strings.TrimSpace(s.CurrentPlaying.Title), curTitle) {
+					prevPlaying := s.CurrentPlaying
 					resolved := s.resolvePlayingVideo(msg.Status.VideoID, curTitle)
 					if resolved.Title == "" {
 						resolved.Title = curTitle
 					}
 					if resolved.ID == "" {
-						resolved.ID = msg.Status.VideoID
+						if msg.Status.VideoID != "" {
+							resolved.ID = msg.Status.VideoID
+						} else {
+							resolved.ID = prevPlaying.ID
+						}
+					}
+					if resolved.Channel == "" && resolved.ID == prevPlaying.ID {
+						resolved.Channel = prevPlaying.Channel
+					}
+					if resolved.Duration == "" && resolved.ID == prevPlaying.ID {
+						resolved.Duration = prevPlaying.Duration
 					}
 					s.CurrentPlaying = resolved
 				}
@@ -783,11 +1073,14 @@ func (s *State) Update(msg tea.Msg) (*State, tea.Cmd) {
 			s.lastTrackTitle = msg.Status.Title
 		}
 		cmds := []tea.Cmd{s.waitPlayerStatusCmd()}
+		cmds = append(cmds, resumeSaveCmds...)
 		if historyCmd != nil {
 			cmds = append(cmds, historyCmd)
 		}
+		cmds = append(cmds, trackExtraCmds...)
 		if s.ShowQueue && msg.Status.IsRunning && !isStaleTitle && !s.playInFlight &&
-			msg.Status.PlaylistCount > 0 && msg.Status.PlaylistCount != len(s.MPVPlaylist) && !s.queueRefreshPending {
+			msg.Status.PlaylistCount > 0 && !s.queueRefreshPending &&
+			(msg.Status.PlaylistCount != len(s.MPVPlaylist) || queueNeedsMetadataRefresh(s.MPVPlaylist, msg.Status.PlaylistPos)) {
 			if pc, ok := s.Deps.Engine.(playlistController); ok {
 				s.queueRefreshPending = true
 				ctx := s.appCtx
@@ -820,16 +1113,12 @@ func (s *State) Update(msg tea.Msg) (*State, tea.Cmd) {
 				}
 			}
 		}
-		nowPlaying := msg.Status.IsRunning && !msg.Status.Paused
-		if !wasPlaying && nowPlaying && !s.ShowStillWatching {
-			cmds = append(cmds, s.tickCmd())
+		if s.HasPlayerBar() != prevHasBar || len(s.MPVPlaylist) != prevPlaylistLen || s.ShowStillWatching {
+			s.syncMouseSnapshot()
 		}
 		return s, tea.Batch(cmds...)
 
 	case TickMsg:
-		if s.PlayerStatus.IsRunning && !s.PlayerStatus.Paused {
-			return s, s.tickCmd()
-		}
 		return s, nil
 
 	case AnimTickMsg:
@@ -849,14 +1138,18 @@ func (s *State) Update(msg tea.Msg) (*State, tea.Cmd) {
 	case tea.MouseMsg:
 		if s.ShowStillWatching {
 			if msg.Button == tea.MouseButtonLeft && msg.Action == tea.MouseActionPress {
-				return s.resumeStillWatching()
+				next, cmd := s.resumeStillWatching()
+				next.syncMouseSnapshot()
+				return next, cmd
 			}
 			return s, nil
 		}
 		if msg.Action == tea.MouseActionPress || msg.Button == tea.MouseButtonWheelUp || msg.Button == tea.MouseButtonWheelDown {
 			s.RegisterUserActivity()
 		}
-		return s.handleMouse(msg)
+		next, cmd := s.handleMouse(msg)
+		next.syncMouseSnapshot()
+		return next, cmd
 
 	case tea.KeyMsg:
 		if !s.programFilterAttached.Load() {
@@ -867,12 +1160,16 @@ func (s *State) Update(msg tea.Msg) (*State, tea.Cmd) {
 			msg = filtered
 		}
 		if s.ShowStillWatching {
-			return s.handleStillWatchingKey(msg.String())
+			next, cmd := s.handleStillWatchingKey(msg.String())
+			next.syncMouseSnapshot()
+			return next, cmd
 		}
 		if k := msg.String(); k != "ctrl+c" && k != "Q" {
 			s.RegisterUserActivity()
 		}
-		return s.handleKey(msg)
+		next, cmd := s.handleKey(msg)
+		next.syncMouseSnapshot()
+		return next, cmd
 	}
 
 	return s, nil

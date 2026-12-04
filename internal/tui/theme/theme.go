@@ -86,8 +86,9 @@ func DefaultTheme() Theme {
 			Bold(true).
 			Padding(0, 1),
 		BadgeDuration: lipgloss.NewStyle().
-			Background(Bg).
+			Background(Surf).
 			Foreground(White).
+			Bold(true).
 			Padding(0, 1),
 		StatusBadge: lipgloss.NewStyle().
 			Background(SurfHi).
@@ -247,21 +248,21 @@ var palettesByName = map[string]Palette{
 		Name:      "terminal",
 		Bg:        lipgloss.Color("0"),
 		Panel:     lipgloss.Color("0"),
-		Surf:      lipgloss.Color("0"),
-		SurfHi:    lipgloss.Color("8"),
-		Border:    lipgloss.Color("8"),
-		Rule:      lipgloss.Color("8"),
-		Text:      lipgloss.Color("7"),
+		Surf:      lipgloss.Color("236"),
+		SurfHi:    lipgloss.Color("238"),
+		Border:    lipgloss.Color("240"),
+		Rule:      lipgloss.Color("237"),
+		Text:      lipgloss.Color("15"),
 		White:     lipgloss.Color("15"),
-		Muted:     lipgloss.Color("7"),
-		Dim:       lipgloss.Color("8"),
-		Red:       lipgloss.Color("1"),
-		Live:      lipgloss.Color("9"),
-		Blue:      lipgloss.Color("4"),
-		Yellow:    lipgloss.Color("3"),
-		Track:     lipgloss.Color("8"),
-		Accent:    lipgloss.Color("6"),
-		Secondary: lipgloss.Color("14"),
+		Muted:     lipgloss.Color("250"),
+		Dim:       lipgloss.Color("243"),
+		Red:       lipgloss.Color("9"),
+		Live:      lipgloss.Color("1"),
+		Blue:      lipgloss.Color("12"),
+		Yellow:    lipgloss.Color("11"),
+		Track:     lipgloss.Color("238"),
+		Accent:    lipgloss.Color("14"),
+		Secondary: lipgloss.Color("6"),
 	},
 }
 
@@ -338,9 +339,10 @@ func ThemeFromPalette(p Palette) Theme {
 	}
 	badgeDur := lipgloss.NewStyle().
 		Foreground(p.White).
+		Bold(true).
 		Padding(0, 1)
-	if p.Name != "terminal" && p.Name != "no-color" {
-		badgeDur = badgeDur.Background(p.Bg)
+	if p.Name != "no-color" {
+		badgeDur = badgeDur.Background(p.Surf)
 	}
 	return Theme{
 		HeaderLogo: lipgloss.NewStyle().

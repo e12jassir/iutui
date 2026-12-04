@@ -140,34 +140,39 @@ func (r *ResumeStore) SavePosition(videoID string, position, duration float64) e
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	entries, err := r.loadLocked(p)
-	if err != nil {
-		return err
-	}
-	if entries == nil {
-		entries = make(map[string]ResumeEntry)
+	return withFileLock(p+".lock", func() error {
+		entries, err := readResumeFile(p)
+		if err != nil {
+			return err
+		}
+		if entries == nil {
+			entries = make(map[string]ResumeEntry)
+		}
+
+		if duration <= 0 || position < 5 || position >= duration-5 || (position/duration) >= 0.95 {
+			if _, exists := entries[id]; !exists {
+				r.cache = entries
+				r.loaded = true
+				return nil
+			}
+			delete(entries, id)
+		} else {
+			entries[id] = ResumeEntry{
+				Position:  position,
+				Duration:  duration,
+				UpdatedAt: time.Now().UTC(),
+			}
+			pruneResumeEntries(entries, r.maxEntries())
+		}
+
 		r.cache = entries
-	}
-
-	if duration <= 0 || position < 5 || position >= duration-5 || (position/duration) >= 0.95 {
-		if _, exists := entries[id]; !exists {
-			return nil
+		r.loaded = true
+		data, err := json.Marshal(entries)
+		if err != nil {
+			return err
 		}
-		delete(entries, id)
-	} else {
-		entries[id] = ResumeEntry{
-			Position:  position,
-			Duration:  duration,
-			UpdatedAt: time.Now().UTC(),
-		}
-		pruneResumeEntries(entries, r.maxEntries())
-	}
-
-	data, err := json.Marshal(entries)
-	if err != nil {
-		return err
-	}
-	return writeBytesAtomic(p, data)
+		return writeBytesAtomic(p, data)
+	})
 }
 
 func readResumeFile(path string) (map[string]ResumeEntry, error) {

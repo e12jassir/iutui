@@ -27,7 +27,7 @@ import (
 
 func TestCobraSubcommandsRegistered(t *testing.T) {
 	root := newRootCmd()
-	want := []string{"play", "status", "seek", "pause", "next", "prev", "subscribe", "channels", "queue", "doctor"}
+	want := []string{"play", "status", "seek", "pause", "next", "prev", "subscribe", "channels", "queue", "playlists", "doctor"}
 	for _, name := range want {
 		sub, _, err := root.Find([]string{name})
 		if err != nil || sub == nil || sub.Name() != name {
@@ -812,5 +812,51 @@ func TestSyncOutputWriterPreservesFileFd(t *testing.T) {
 	}
 	if _, err := w.Write([]byte("ok")); err != nil {
 		t.Fatalf("Write: %v", err)
+	}
+}
+
+func TestTeaModelViewHasNoOrphanSyncEscapesAndSyncFrameWriterMatchesPairs(t *testing.T) {
+	s := app.NewState(app.Dependencies{
+		Catalog: &catalog.FakeCatalog{},
+		Engine:  player.NewFakeEngine(),
+	})
+	defer s.Close()
+	s.Width = 120
+	s.Height = 36
+	s.Ready = true
+	m := teaModel{state: s, theme: theme.DefaultTheme(), thumbs: thumbs.NewTextRenderer()}
+	out := m.View()
+	if strings.Contains(out, "\x1b[?2026h") || strings.Contains(out, "\x1b[?2026l") {
+		t.Fatalf("teaModel.View() must not embed DEC 2026 escapes for Bubble Tea line diffing")
+	}
+
+	tmpPath := filepath.Join(t.TempDir(), "tty-frame.out")
+	f, err := os.Create(tmpPath)
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	base := &syncOutputWriter{File: f}
+	fw := &syncFrameWriter{File: f, out: base}
+
+	var fdProvider interface{ Fd() uintptr } = fw
+	if fdProvider.Fd() != f.Fd() {
+		t.Fatalf("syncFrameWriter.Fd() = %d, want %d", fdProvider.Fd(), f.Fd())
+	}
+	if _, err := fw.Write([]byte("\x1b[?1049h")); err != nil {
+		t.Fatalf("Write control: %v", err)
+	}
+	if _, err := fw.Write([]byte("\x1b[Hframe-body")); err != nil {
+		t.Fatalf("Write frame: %v", err)
+	}
+	_ = f.Close()
+
+	rawBytes, err := os.ReadFile(tmpPath)
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	got := string(rawBytes)
+	want := "\x1b[?1049h\x1b[?2026h\x1b[Hframe-body\x1b[?2026l"
+	if got != want {
+		t.Fatalf("syncFrameWriter output = %q, want %q", got, want)
 	}
 }

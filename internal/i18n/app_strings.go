@@ -23,7 +23,7 @@ type AppStrings struct {
 	LblAutoplay      string
 	LblSponsorBlock  string
 	LblNotify        string
-	LblHideShorts    string
+	LblAudioProfile  string
 	LblInterleave    string
 	LblFeedSize      string
 	LblSearchSize    string
@@ -46,6 +46,12 @@ type AppStrings struct {
 	ValModeAudio     string
 	ValModePiP       string
 	ValModeFS        string
+	ValAudioStudio   string
+	ValAudioDirect   string
+	ValAudioPunch    string
+	ValAudioBass     string
+	ValAudioVocal    string
+	ValAudioAcoustic string
 	ValFeedSize      string // {n}
 	ValSearchSize    string // {n}
 	ValCookiesAuto   string
@@ -68,7 +74,7 @@ type AppStrings struct {
 	DescAutoplay      string
 	DescSponsorBlock  string
 	DescNotify        string
-	DescHideShorts    string
+	DescAudioProfile  string
 	DescInterleave    string
 	DescFeedSize      string
 	DescSearchSize    string
@@ -82,6 +88,7 @@ type AppStrings struct {
 	ToastThumbQuality string // {quality}
 	ToastMode         string // {mode}
 	ToastVolume       string // {vol}
+	ToastAudioProfile string // {profile}
 	ToastFeedSize     string // {n}
 	ToastSearchSize   string // {n}
 	ToastCacheTTL     string // {val}
@@ -164,6 +171,102 @@ type AppStrings struct {
 	ToastLyricsSourceLRCLib    string
 	ToastLyricsSourceYT        string
 
+	// Details & Comments
+	ToastDetailsUnavail  string
+	ToastNoTimestamps    string
+	ToastTimestampSeek   string // {time}, {title}
+	ToastCommentsSortTop string
+	ToastCommentsSortNew string
+	ToastNoMoreComments  string
+	ToastNoMoreResults   string
+	ToastLoadingMore     string
+
+	// Search Filters
+	ToastFiltersReset   string
+	ToastFiltersApplied string
+	FilterDefaultLabel  string
+	FilterSortLabel     string
+	FilterSortRelevance string
+	FilterSortDate      string
+	FilterSortViews     string
+	FilterDateLabel     string
+	FilterDateAny       string
+	FilterDateToday     string
+	FilterDateWeek      string
+	FilterDateMonth     string
+	FilterDateYear      string
+	FilterDurLabel      string
+	FilterDurAny        string
+	FilterDurShort      string
+	FilterDurMedium     string
+	FilterDurLong       string
+	FilterTypeLabel     string
+	FilterTypeAny       string
+	FilterTypeVideo     string
+	FilterTypeChannel   string
+	FilterTypePlaylist  string
+	FilterTypeLive      string
+
+	// Playlists
+	ToastPlaylistCreated   string // {name}
+	ToastPlaylistAdded     string // {name}
+	ToastPlaylistRemoved   string // {name}
+	ToastPlaylistDeleted   string // {name}
+	ToastPlaylistUnavail   string
+	ToastPlaylistEmpty     string
+	ToastPlaylistNameEmpty string
+
+	// Pro Playback (Mute, A-B Loop, Sleep Timer)
+	ToastMuteOn          string
+	ToastMuteOff         string
+	ToastMuteUnsupported string
+	ToastABLoopA         string // {pos}
+	ToastABLoopSet       string // {a}, {b}
+	ToastABLoopInvalidB  string
+	ToastABLoopCleared   string
+	ToastSleepSet        string // {mode}
+	ToastSleepOff        string
+	ToastSleepTriggered  string
+	SleepMode15m         string
+	SleepMode30m         string
+	SleepMode60m         string
+	SleepModeTrack       string
+
+	// Classified errors & URL/Palette toasts
+	ErrRateLimited        string
+	ErrUnavailable        string
+	ErrNetworkTimeout     string
+	ErrMPVDisconnected    string
+	ToastOpeningURL       string // {target}
+	ToastPlaylistExported string // {path}
+	ToastExportNoPlaylist string
+
+	// Command Palette actions
+	PalDetails       string
+	PalDetailsActive string
+	PalSearchFilters string
+	PalPlaylists     string
+	PalExportM3U     string
+	PalMute          string
+	PalABLoop        string
+	PalSleepTimer    string
+	PalLyrics        string
+	PalChapters      string
+	PalQueue         string
+	PalQuality       string
+	PalAudioProfile  string
+	PalToggleVideo   string
+	PalSubtitles     string
+	PalPiP           string
+	PalSponsorBlock  string
+	PalAutoplay      string
+	PalTheme         string
+	PalSettings      string
+	PalCopyURL       string
+	PalOpenBrowser   string
+	PalRefresh       string
+	PalHelp          string
+
 	// Update toasts & errors
 	ErrCatalogUnconfigured string
 	ErrLyricsNotFound      string
@@ -212,7 +315,7 @@ func esAppStrings() AppStrings {
 		LblAutoplay:      "Autoplay",
 		LblSponsorBlock:  "SponsorBlock",
 		LblNotify:        "Notificaciones",
-		LblHideShorts:    "Ocultar Shorts",
+		LblAudioProfile:  "Perfil de audio",
 		LblInterleave:    "Mezclar canales",
 		LblFeedSize:      "Tamaño del feed",
 		LblSearchSize:    "Resultados búsqueda",
@@ -234,6 +337,12 @@ func esAppStrings() AppStrings {
 		ValModeAudio:     "Solo Audio (sin ventana)",
 		ValModePiP:       "PiP (flotante)",
 		ValModeFS:        "Pantalla completa",
+		ValAudioStudio:   "Estudio (Hi-Fi · Nivelado)",
+		ValAudioDirect:   "Directo (Bit-pure Opus)",
+		ValAudioPunch:    "Rock / Vallenato (Punch)",
+		ValAudioBass:     "Bass Boost (Graves)",
+		ValAudioVocal:    "Claridad Vocal / Podcast",
+		ValAudioAcoustic: "Acústico (Harman)",
 		ValFeedSize:      "{n} videos",
 		ValSearchSize:    "{n} resultados",
 		ValCookiesAuto:   "auto (Zen / Firefox)",
@@ -255,7 +364,7 @@ func esAppStrings() AppStrings {
 		DescAutoplay:      "Avanza automáticamente al siguiente video al terminar",
 		DescSponsorBlock:  "Omite patrocinadores e intros automáticamente en mpv",
 		DescNotify:        "Muestra notificación del sistema al cambiar de pista",
-		DescHideShorts:    "Filtra videos verticales cortos (<= 60s o #shorts) de los feeds",
+		DescAudioProfile:  "Motor DSP Hi-Fi en vivo en mpv (Opus 48 kHz, nivelado EBU y EQ)",
 		DescInterleave:    "Intercala canales en Inicio, Música y Suscripciones para variar",
 		DescFeedSize:      "Cantidad máxima de videos cargados por pestaña de catálogo",
 		DescSearchSize:    "Número máximo de resultados por búsqueda ejecutada",
@@ -268,6 +377,7 @@ func esAppStrings() AppStrings {
 		ToastThumbQuality: "🖼 Calidad miniaturas: {quality}",
 		ToastMode:         "🎬 Modo: {mode}",
 		ToastVolume:       "🔊 Volumen: {vol}",
+		ToastAudioProfile: "󰓃 Audio: {profile}",
 		ToastFeedSize:     "📺 Tamaño del feed: {n} videos",
 		ToastSearchSize:   "🔍 Resultados búsqueda: {n}",
 		ToastCacheTTL:     "💾 Caché del catálogo: {val}",
@@ -346,6 +456,96 @@ func esAppStrings() AppStrings {
 		ToastLyricsSourceLRCLib:    "📝 Fuente: LRCLib",
 		ToastLyricsSourceYT:        "📝 Fuente: YouTube CC",
 
+		ToastDetailsUnavail:  "Detalles del video no disponibles",
+		ToastNoTimestamps:    "Sin marcas de tiempo en la descripción",
+		ToastTimestampSeek:   "⏩ {time} · {title}",
+		ToastCommentsSortTop: "💬 Comentarios: Destacados",
+		ToastCommentsSortNew: "💬 Comentarios: Más recientes",
+		ToastNoMoreComments:  "No hay más comentarios",
+		ToastNoMoreResults:   "No hay más resultados",
+		ToastLoadingMore:     "Cargando más...",
+
+		ToastFiltersReset:   "🔍 Filtros restablecidos",
+		ToastFiltersApplied: "🔍 Filtros aplicados",
+		FilterDefaultLabel:  "Todos",
+		FilterSortLabel:     "Orden",
+		FilterSortRelevance: "Relevancia",
+		FilterSortDate:      "Fecha de subida",
+		FilterSortViews:     "Más vistas",
+		FilterDateLabel:     "Fecha",
+		FilterDateAny:       "Cualquiera",
+		FilterDateToday:     "Hoy",
+		FilterDateWeek:      "Esta semana",
+		FilterDateMonth:     "Este mes",
+		FilterDateYear:      "Este año",
+		FilterDurLabel:      "Duración",
+		FilterDurAny:        "Cualquiera",
+		FilterDurShort:      "Corta (<3m)",
+		FilterDurMedium:     "Media (3-20m)",
+		FilterDurLong:       "Larga (>20m)",
+		FilterTypeLabel:     "Tipo",
+		FilterTypeAny:       "Todo",
+		FilterTypeVideo:     "Videos",
+		FilterTypeChannel:   "Canales",
+		FilterTypePlaylist:  "Playlists",
+		FilterTypeLive:      "En vivo",
+
+		ToastPlaylistCreated:   "♫ Playlist creada: {name}",
+		ToastPlaylistAdded:     "✓ Añadido a {name}",
+		ToastPlaylistRemoved:   "✕ Quitado de {name}",
+		ToastPlaylistDeleted:   "🗑 Playlist eliminada: {name}",
+		ToastPlaylistUnavail:   "Playlists locales no disponibles",
+		ToastPlaylistEmpty:     "La playlist está vacía",
+		ToastPlaylistNameEmpty: "Escribe un nombre para la playlist",
+
+		ToastMuteOn:          "🔇 Silenciado",
+		ToastMuteOff:         "🔊 Audio activado",
+		ToastMuteUnsupported: "Silencio no soportado",
+		ToastABLoopA:         "🔁 Loop A fijado en {pos} (pulsa K para B)",
+		ToastABLoopSet:       "🔁 Loop A-B: {a} -> {b}",
+		ToastABLoopInvalidB:  "El punto B debe ir después de A",
+		ToastABLoopCleared:   "🔁 Loop A-B desactivado",
+		ToastSleepSet:        "⏲ Temporizador: {mode}",
+		ToastSleepOff:        "⏲ Temporizador desactivado",
+		ToastSleepTriggered:  "⏲ Pausa automática por temporizador",
+		SleepMode15m:         "15 min",
+		SleepMode30m:         "30 min",
+		SleepMode60m:         "60 min",
+		SleepModeTrack:       "Fin de pista",
+
+		ErrRateLimited:        "YouTube limitó las peticiones temporalmente (429). Intenta de nuevo en unos segundos.",
+		ErrUnavailable:        "Contenido no disponible o restringido en YouTube.",
+		ErrNetworkTimeout:     "Error de red o tiempo de espera agotado al conectar con YouTube.",
+		ErrMPVDisconnected:    "mpv no está activo o el socket está desconectado.",
+		ToastOpeningURL:       "↗ Abriendo URL: {target}",
+		ToastPlaylistExported: "✓ Playlist exportada a {path}",
+		ToastExportNoPlaylist: "Abre o crea una playlist local primero para exportar M3U",
+
+		PalDetails:       "Detalles, comentarios y relacionados (video seleccionado)",
+		PalDetailsActive: "Detalles y comentarios (reproducción actual)",
+		PalSearchFilters: "Filtros de búsqueda de YouTube",
+		PalPlaylists:     "Guardar en / gestionar playlists locales",
+		PalExportM3U:     "Exportar playlist local a archivo M3U",
+		PalMute:          "Silenciar / reactivar audio (mpv)",
+		PalABLoop:        "Loop A-B (fijar A, B o limpiar)",
+		PalSleepTimer:    "Temporizador de apagado (15m / 30m / 60m / pista)",
+		PalLyrics:        "Ver letras sincronizadas / subtítulos CC",
+		PalChapters:      "Abrir capítulos del video",
+		PalQueue:         "Ver / editar cola de reproducción",
+		PalQuality:       "Calidad de video y modo solo audio",
+		PalAudioProfile:  "Cambiar perfil de audio Hi-Fi / EQ en vivo",
+		PalToggleVideo:   "Alternar video <-> solo audio en vivo",
+		PalSubtitles:     "Activar / ocultar subtítulos en mpv",
+		PalPiP:           "Ventana flotante Picture-in-Picture",
+		PalSponsorBlock:  "Alternar salto automático SponsorBlock",
+		PalAutoplay:      "Alternar reproducción automática",
+		PalTheme:         "Cambiar paleta de tema visual",
+		PalSettings:      "Abrir configuración",
+		PalCopyURL:       "Copiar enlace de YouTube al portapapeles",
+		PalOpenBrowser:   "Abrir en navegador predeterminado",
+		PalRefresh:       "Recargar vista / búsqueda actual",
+		PalHelp:          "Mostrar ayuda y atajos",
+
 		ErrCatalogUnconfigured: "catálogo no configurado",
 		ErrLyricsNotFound:      "Sin letra encontrada",
 		ErrLyricsFmt:           "Error de letra: {err}",
@@ -394,7 +594,7 @@ func enAppStrings() AppStrings {
 		LblAutoplay:      "Autoplay",
 		LblSponsorBlock:  "SponsorBlock",
 		LblNotify:        "Notifications",
-		LblHideShorts:    "Hide Shorts",
+		LblAudioProfile:  "Audio profile",
 		LblInterleave:    "Mix channels",
 		LblFeedSize:      "Feed size",
 		LblSearchSize:    "Search results",
@@ -416,6 +616,12 @@ func enAppStrings() AppStrings {
 		ValModeAudio:     "Audio only (no window)",
 		ValModePiP:       "PiP (floating)",
 		ValModeFS:        "Fullscreen",
+		ValAudioStudio:   "Studio (Hi-Fi · Leveled)",
+		ValAudioDirect:   "Direct (Bit-pure Opus)",
+		ValAudioPunch:    "Rock / Vallenato (Punch)",
+		ValAudioBass:     "Bass Boost (Deep low-end)",
+		ValAudioVocal:    "Vocal Clarity / Podcast",
+		ValAudioAcoustic: "Acoustic (Harman)",
 		ValFeedSize:      "{n} videos",
 		ValSearchSize:    "{n} results",
 		ValCookiesAuto:   "auto (Zen / Firefox)",
@@ -437,7 +643,7 @@ func enAppStrings() AppStrings {
 		DescAutoplay:      "Automatically advances to the next video when finished",
 		DescSponsorBlock:  "Automatically skips sponsors and intros in mpv",
 		DescNotify:        "Show desktop notification when track changes",
-		DescHideShorts:    "Filters short vertical videos (<= 60s or #shorts) from feeds",
+		DescAudioProfile:  "Live Hi-Fi DSP engine in mpv (Opus 48 kHz, EBU leveling & EQ)",
 		DescInterleave:    "Interleaves channels in Home, Music, and Subscriptions for variety",
 		DescFeedSize:      "Maximum number of videos loaded per catalog tab",
 		DescSearchSize:    "Maximum number of results per search query",
@@ -450,6 +656,7 @@ func enAppStrings() AppStrings {
 		ToastThumbQuality: "🖼 Thumbnail quality: {quality}",
 		ToastMode:         "🎬 Mode: {mode}",
 		ToastVolume:       "🔊 Volume: {vol}",
+		ToastAudioProfile: "󰓃 Audio: {profile}",
 		ToastFeedSize:     "📺 Feed size: {n} videos",
 		ToastSearchSize:   "🔍 Search results: {n}",
 		ToastCacheTTL:     "💾 Catalog cache: {val}",
@@ -527,6 +734,96 @@ func enAppStrings() AppStrings {
 		ToastLyricsSyncFmt:         "⏱ Lyrics sync: {offset}s",
 		ToastLyricsSourceLRCLib:    "📝 Source: LRCLib",
 		ToastLyricsSourceYT:        "📝 Source: YouTube CC",
+
+		ToastDetailsUnavail:  "Video details unavailable",
+		ToastNoTimestamps:    "No timestamps in description",
+		ToastTimestampSeek:   "⏩ {time} · {title}",
+		ToastCommentsSortTop: "💬 Comments: Top",
+		ToastCommentsSortNew: "💬 Comments: Newest",
+		ToastNoMoreComments:  "No more comments",
+		ToastNoMoreResults:   "No more results",
+		ToastLoadingMore:     "Loading more...",
+
+		ToastFiltersReset:   "🔍 Filters reset",
+		ToastFiltersApplied: "🔍 Filters applied",
+		FilterDefaultLabel:  "All",
+		FilterSortLabel:     "Sort by",
+		FilterSortRelevance: "Relevance",
+		FilterSortDate:      "Upload date",
+		FilterSortViews:     "View count",
+		FilterDateLabel:     "Upload date",
+		FilterDateAny:       "Any time",
+		FilterDateToday:     "Today",
+		FilterDateWeek:      "This week",
+		FilterDateMonth:     "This month",
+		FilterDateYear:      "This year",
+		FilterDurLabel:      "Duration",
+		FilterDurAny:        "Any",
+		FilterDurShort:      "Short (<3m)",
+		FilterDurMedium:     "Medium (3-20m)",
+		FilterDurLong:       "Long (>20m)",
+		FilterTypeLabel:     "Type",
+		FilterTypeAny:       "All",
+		FilterTypeVideo:     "Videos",
+		FilterTypeChannel:   "Channels",
+		FilterTypePlaylist:  "Playlists",
+		FilterTypeLive:      "Live",
+
+		ToastPlaylistCreated:   "♫ Playlist created: {name}",
+		ToastPlaylistAdded:     "✓ Added to {name}",
+		ToastPlaylistRemoved:   "✕ Removed from {name}",
+		ToastPlaylistDeleted:   "🗑 Playlist deleted: {name}",
+		ToastPlaylistUnavail:   "Local playlists unavailable",
+		ToastPlaylistEmpty:     "Playlist is empty",
+		ToastPlaylistNameEmpty: "Enter a playlist name",
+
+		ToastMuteOn:          "🔇 Muted",
+		ToastMuteOff:         "🔊 Unmuted",
+		ToastMuteUnsupported: "Mute not supported",
+		ToastABLoopA:         "🔁 Loop A set at {pos} (press K for B)",
+		ToastABLoopSet:       "🔁 Loop A-B: {a} -> {b}",
+		ToastABLoopInvalidB:  "Point B must be after point A",
+		ToastABLoopCleared:   "🔁 Loop A-B cleared",
+		ToastSleepSet:        "⏲ Sleep timer: {mode}",
+		ToastSleepOff:        "⏲ Sleep timer off",
+		ToastSleepTriggered:  "⏲ Paused by sleep timer",
+		SleepMode15m:         "15 min",
+		SleepMode30m:         "30 min",
+		SleepMode60m:         "60 min",
+		SleepModeTrack:       "End of track",
+
+		ErrRateLimited:        "YouTube rate-limited requests temporarily (429). Try again shortly.",
+		ErrUnavailable:        "Content unavailable or restricted on YouTube.",
+		ErrNetworkTimeout:     "Network error or request timed out reaching YouTube.",
+		ErrMPVDisconnected:    "mpv is not running or its IPC socket is disconnected.",
+		ToastOpeningURL:       "↗ Opening URL: {target}",
+		ToastPlaylistExported: "✓ Playlist exported to {path}",
+		ToastExportNoPlaylist: "Open or create a local playlist first to export M3U",
+
+		PalDetails:       "Video details, comments & related (selected)",
+		PalDetailsActive: "Video details & comments (now playing)",
+		PalSearchFilters: "YouTube search filters",
+		PalPlaylists:     "Save to / manage local playlists",
+		PalExportM3U:     "Export local playlist to M3U file",
+		PalMute:          "Mute / unmute audio (mpv)",
+		PalABLoop:        "A-B Loop (set A, B, or clear)",
+		PalSleepTimer:    "Sleep timer (15m / 30m / 60m / track)",
+		PalLyrics:        "Toggle synced lyrics / YouTube captions",
+		PalChapters:      "Open video chapters",
+		PalQueue:         "Open live playback queue",
+		PalQuality:       "Video quality & audio-only modal",
+		PalAudioProfile:  "Cycle live Hi-Fi / EQ audio profile",
+		PalToggleVideo:   "Switch live video <-> audio-only",
+		PalSubtitles:     "Toggle mpv subtitles (CC)",
+		PalPiP:           "Toggle Picture-in-Picture window",
+		PalSponsorBlock:  "Toggle SponsorBlock auto-skip",
+		PalAutoplay:      "Toggle continuous autoplay",
+		PalTheme:         "Cycle color theme",
+		PalSettings:      "Open Settings Studio",
+		PalCopyURL:       "Copy YouTube URL to clipboard",
+		PalOpenBrowser:   "Open in default browser",
+		PalRefresh:       "Refresh current view / search",
+		PalHelp:          "Show keyboard shortcuts help",
 
 		ErrCatalogUnconfigured: "catalog not configured",
 		ErrLyricsNotFound:      "No lyrics found",

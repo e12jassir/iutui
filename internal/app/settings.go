@@ -8,6 +8,7 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/e12jassir/iutui/internal/i18n"
+	"github.com/e12jassir/iutui/internal/player"
 	"github.com/e12jassir/iutui/internal/tui/theme"
 )
 
@@ -24,7 +25,7 @@ const (
 	SettingIdxAutoplay      = 8
 	SettingIdxSponsorBlock  = 9
 	SettingIdxNotify        = 10
-	SettingIdxHideShorts    = 11
+	SettingIdxAudioProfile  = 11
 	SettingIdxInterleave    = 12
 	SettingIdxFeedSize      = 13
 	SettingIdxSearchSize    = 14
@@ -247,13 +248,12 @@ func (s *State) SettingsRows() []SettingRow {
 			Enabled: s.Notify,
 		},
 		{
-			Index:   SettingIdxHideShorts,
-			Section: as.SecCatalog,
-			Label:   as.LblHideShorts,
-			Value:   onOff(s.HideShorts),
-			Desc:    as.DescHideShorts,
-			IsBool:  true,
-			Enabled: s.HideShorts,
+			Index:    SettingIdxAudioProfile,
+			Section:  as.SecPlayback,
+			Label:    as.LblAudioProfile,
+			Value:    s.AudioProfileLabel(),
+			Desc:     as.DescAudioProfile,
+			Shortcut: "H",
 		},
 		{
 			Index:   SettingIdxInterleave,
@@ -613,12 +613,8 @@ func (s *State) AdjustSetting(idx, delta int) (*State, tea.Cmd) {
 			s.saveBoolConfigCmd("YT_NOTIFY", s.Notify),
 		)
 
-	case SettingIdxHideShorts:
-		s.HideShorts = !s.HideShorts
-		if s.View == ViewHome {
-			s.SetSelection(s.SelectedIdx)
-		}
-		return s, tea.Batch(s.boolToast(s.Catalog().App.LblHideShorts, s.HideShorts), s.saveBoolConfigCmd("YT_HIDE_SHORTS", s.HideShorts))
+	case SettingIdxAudioProfile:
+		return s.CycleAudioProfile(delta)
 
 	case SettingIdxInterleave:
 		s.Interleave = !s.Interleave
@@ -752,4 +748,59 @@ func (s *State) saveBoolConfigCmd(key string, enabled bool) tea.Cmd {
 		val = "1"
 	}
 	return s.saveConfigCmd(key, val)
+}
+
+type audioProfileSetter interface {
+	SetAudioProfile(ctx context.Context, profile string) error
+}
+
+// AudioProfileLabel returns the localized display label for the active Hi-Fi DSP audio profile.
+func (s *State) AudioProfileLabel() string {
+	as := s.Catalog().App
+	switch player.NormalizeAudioProfile(s.AudioProfile) {
+	case player.AudioProfileDirect:
+		return as.ValAudioDirect
+	case player.AudioProfilePunch:
+		return as.ValAudioPunch
+	case player.AudioProfileBass:
+		return as.ValAudioBass
+	case player.AudioProfileVocal:
+		return as.ValAudioVocal
+	case player.AudioProfileAcoustic:
+		return as.ValAudioAcoustic
+	default:
+		return as.ValAudioStudio
+	}
+}
+
+// CycleAudioProfile switches to the next (or previous) Hi-Fi audio DSP profile live via mpv IPC
+// and persists YT_AUDIO_PROFILE to config.
+func (s *State) CycleAudioProfile(delta int) (*State, tea.Cmd) {
+	if delta == 0 {
+		delta = 1
+	}
+	order := player.AudioProfileOrder()
+	cur := player.NormalizeAudioProfile(s.AudioProfile)
+	idx := 0
+	for i, p := range order {
+		if p == cur {
+			idx = i
+			break
+		}
+	}
+	n := len(order)
+	next := order[((idx+delta)%n+n)%n]
+	s.AudioProfile = next
+
+	var cmds []tea.Cmd
+	if ap, ok := s.Deps.Engine.(audioProfileSetter); ok && s.Deps.Engine != nil {
+		cmds = append(cmds, s.engineCmd(func(ctx context.Context) error {
+			return ap.SetAudioProfile(ctx, next)
+		}, ""))
+	}
+	cmds = append(cmds,
+		s.saveConfigCmd("YT_AUDIO_PROFILE", next),
+		s.toastCmd(i18n.Format(s.Catalog().App.ToastAudioProfile, map[string]string{"profile": s.AudioProfileLabel()})),
+	)
+	return s, tea.Batch(cmds...)
 }

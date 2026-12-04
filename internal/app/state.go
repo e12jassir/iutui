@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+	"unsafe"
 
 	"github.com/e12jassir/iutui/internal/catalog"
 	"github.com/e12jassir/iutui/internal/download"
@@ -55,6 +56,7 @@ const (
 	ViewHome ViewMode = iota
 	ViewSearch
 	ViewChannel
+	ViewPlaylist
 )
 
 // FocusArea identifies which region currently receives keyboard input.
@@ -106,13 +108,25 @@ type Downloader interface {
 	Enqueue(ctx context.Context, v model.Video, audioOnly bool) error
 }
 
+// PlaylistStore persists user-curated local playlists.
+type PlaylistStore interface {
+	List() ([]store.UserPlaylist, error)
+	Get(id string) (store.UserPlaylist, bool, error)
+	Create(name string) (store.UserPlaylist, error)
+	Delete(id string) error
+	ToggleVideo(playlistID string, v model.Video) (bool, error)
+	RemoveVideo(playlistID, videoID string) error
+}
+
 // Dependencies holds the injected application ports.
 type Dependencies struct {
 	Catalog              catalog.Catalog
 	Engine               player.Engine
 	Store                store.Store
+	Playlists            PlaylistStore
 	Downloader           Downloader
 	LyricsClient         *lyrics.Client
+	Details              DetailsProvider
 	SuggestProvider      SuggestProvider
 	SearchHistory        SearchHistoryStore
 	ResumeStore          ResumePositionStore
@@ -124,6 +138,7 @@ type Dependencies struct {
 	InitialAudioOnly     bool
 	InitialDefaultMode   string
 	InitialVolume        int
+	InitialAudioProfile  string
 	InitialPreview       string
 	InitialHideShorts    *bool
 	InitialInterleave    *bool
@@ -156,19 +171,48 @@ type State struct {
 	Focus     FocusArea
 	HomeChip  int
 
-	Feeds              map[model.Tab][]model.Video
-	SearchResults      []model.Video
-	SearchQuery        string
-	SearchDraft        string
-	SearchCursor       int
-	searchCursorSynced string
-	SearchPending      bool
-	ChannelTitle       string
-	ChannelVideos      []model.Video
-	ChannelIdx         int
-	ChannelScroll      int
-	ChannelPending     bool
-	Syncing            bool
+	Feeds                map[model.Tab][]model.Video
+	SearchResults        []model.Video
+	SearchQuery          string
+	SearchDraft          string
+	SearchCursor         int
+	searchCursorSynced   string
+	SearchPending        bool
+	SearchFilter         catalog.SearchFilter
+	ShowSearchFilters    bool
+	SearchFilterRow      int
+	SearchContinuation   string
+	SearchMoreLoading    bool
+	searchMoreSeq        uint64
+	ChannelID            string
+	ChannelTitle         string
+	ChannelSubscribers   string
+	ChannelBio           string
+	ChannelTab           int
+	ChannelVideos        []model.Video
+	ChannelIdx           int
+	ChannelScroll        int
+	ChannelPending       bool
+	ChannelContinuation  string
+	ChannelMoreLoading   bool
+	channelMoreSeq       uint64
+	PlaylistID           string
+	PlaylistTitle        string
+	PlaylistIsLocal      bool
+	PlaylistVideos       []model.Video
+	PlaylistIdx          int
+	PlaylistScroll       int
+	PlaylistPending      bool
+	PlaylistContinuation string
+	PlaylistMoreLoading  bool
+	playlistMoreSeq      uint64
+	ShowPlaylistModal    bool
+	PlaylistModalTarget  model.Video
+	PlaylistModalItems   []store.UserPlaylist
+	PlaylistModalIdx     int
+	PlaylistCreating     bool
+	PlaylistNewName      string
+	Syncing              bool
 
 	SelectedIdx  int
 	ScrollOffset int
@@ -202,6 +246,9 @@ type State struct {
 	ShowChapters        bool
 	Chapters            []player.Chapter
 	ChapterIdx          int
+	ShowPalette         bool
+	PaletteQuery        string
+	PaletteIdx          int
 	ShowLyrics          bool
 	LyricsLoading       bool
 	Lyrics              lyrics.TrackLyrics
@@ -211,10 +258,35 @@ type State struct {
 	LyricsVideoID       string
 	LyricsOffset        float64
 	LyricsPreferSource  string
+	ABLoopASet          bool
+	ABLoopBSet          bool
+	ABLoopA             float64
+	ABLoopB             float64
+	SleepTimerMode      string // "", "15m", "30m", "60m", "track"
+	SleepTimerEndsAt    time.Time
+	sleepTimerSeq       uint64
 	ShowQueue           bool
 	QueueIdx            int
 	QueueScroll         int
 	queueRefreshPending bool
+	ShowDetails         bool
+	DetailsTab          int
+	DetailsLoading      bool
+	DetailsVideo        model.Video
+	Details             catalog.VideoDetails
+	DetailsErr          string
+	DetailsScroll       int
+	DetailsTimestampIdx int
+	DetailsRelatedIdx   int
+	Comments            []catalog.Comment
+	CommentsLoading     bool
+	CommentsMoreLoading bool
+	CommentsErr         string
+	CommentsNextToken   string
+	CommentsSort        string
+	CommentsScroll      int
+	CommentsTotal       string
+	CommentsSortTokens  map[string]string
 	lastResumeSaveID    string
 	lastResumeSavePos   float64
 	MPVPlaylist         []player.PlaylistItem
@@ -228,6 +300,7 @@ type State struct {
 	AudioOnly     bool
 	DefaultMode   string
 	AudioVolume   int
+	AudioProfile  string
 	PreviewMode   string
 	ThumbQuality  string
 	HideShorts    bool
@@ -247,8 +320,10 @@ type State struct {
 	Height        int
 	Ready         bool
 
-	LiveLoading   map[model.Tab]bool
-	metaRequested map[string]bool
+	LiveLoading     map[model.Tab]bool
+	FeedMoreLoading map[model.Tab]bool
+	feedMoreSeq     uint64
+	metaRequested   map[string]bool
 
 	LastInteractionAt        time.Time
 	AutoplayTracksSinceInput int
@@ -268,14 +343,40 @@ type State struct {
 	suggestSeq            uint64
 	channelCancel         context.CancelFunc
 	channelSeq            uint64
+	playlistCancel        context.CancelFunc
+	playlistSeq           uint64
 	lyricsCancel          context.CancelFunc
 	lyricsSeq             uint64
+	detailsCancel         context.CancelFunc
+	detailsSeq            uint64
+	commentsCancel        context.CancelFunc
+	commentsSeq           uint64
 	statusCh              <-chan player.Status
 	escapeGuard           EscapeGuard
 	mouseSnap             atomic.Pointer[mouseHitSnapshot]
 	programFilterAttached atomic.Bool
+	visibleKey            visibleCacheKey
+	visibleCache          []model.Video
+	savedVer              uint64
+	histVer               uint64
 	appCtx                context.Context
 	appCancel             context.CancelFunc
+}
+
+type visibleCacheKey struct {
+	valid      bool
+	tab        model.Tab
+	chip       int
+	hideShorts bool
+	interleave bool
+	srcPtr     uintptr
+	srcLen     int
+	firstID    string
+	lastID     string
+	savedLen   int
+	histLen    int
+	savedVer   uint64
+	histVer    uint64
 }
 
 // NewState constructs an initialized application State with injected ports.
@@ -359,6 +460,7 @@ func NewState(deps Dependencies) *State {
 		AudioOnly:          deps.InitialAudioOnly || defMode == "audio",
 		DefaultMode:        defMode,
 		AudioVolume:        vol,
+		AudioProfile:       player.NormalizeAudioProfile(deps.InitialAudioProfile),
 		PreviewMode:        preview,
 		ThumbQuality:       thumbQuality,
 		HideShorts:         hideShorts,
@@ -377,6 +479,7 @@ func NewState(deps Dependencies) *State {
 		HistoryIDs:         make(map[string]bool),
 		SubscriptionLabels: make(map[string]string),
 		LiveLoading:        make(map[model.Tab]bool),
+		FeedMoreLoading:    make(map[model.Tab]bool),
 		DownloadProgress:   make(map[string]download.Item),
 		SuggestIdx:         -1,
 		metaRequested:      make(map[string]bool),
@@ -531,7 +634,7 @@ func (s *State) HasPlayerBar() bool {
 
 // IsAnimating reports whether any loading/syncing animation is active.
 func (s *State) IsAnimating() bool {
-	return s.Syncing || s.SearchPending || s.PlayLoading || s.ChannelPending || s.LyricsLoading || s.LiveLoading[s.ActiveTab]
+	return s.Syncing || s.SearchPending || s.SearchMoreLoading || s.PlayLoading || s.ChannelPending || s.ChannelMoreLoading || s.PlaylistPending || s.PlaylistMoreLoading || s.LyricsLoading || s.DetailsLoading || s.CommentsLoading || s.CommentsMoreLoading || s.LiveLoading[s.ActiveTab] || s.FeedMoreLoading[s.ActiveTab]
 }
 
 // RegisterUserActivity records a user interaction and resets the idle autoplay counter.
@@ -552,8 +655,17 @@ func (s *State) Close() {
 	if s.channelCancel != nil {
 		s.channelCancel()
 	}
+	if s.playlistCancel != nil {
+		s.playlistCancel()
+	}
 	if s.lyricsCancel != nil {
 		s.lyricsCancel()
+	}
+	if s.detailsCancel != nil {
+		s.detailsCancel()
+	}
+	if s.commentsCancel != nil {
+		s.commentsCancel()
 	}
 	if s.appCancel != nil {
 		s.appCancel()
@@ -602,7 +714,36 @@ func (s *State) VisibleItems() []model.Video {
 	if s.View == ViewChannel {
 		return s.ChannelVideos
 	}
-	items := s.Feeds[s.ActiveTab]
+	if s.View == ViewPlaylist {
+		return s.PlaylistVideos
+	}
+	src := s.Feeds[s.ActiveTab]
+	var firstID, lastID string
+	var srcPtr uintptr
+	if len(src) > 0 {
+		srcPtr = uintptr(unsafe.Pointer(unsafe.SliceData(src)))
+		firstID = src[0].ID
+		lastID = src[len(src)-1].ID
+	}
+	key := visibleCacheKey{
+		valid:      true,
+		tab:        s.ActiveTab,
+		chip:       s.HomeChip,
+		hideShorts: s.HideShorts,
+		interleave: s.Interleave,
+		srcPtr:     srcPtr,
+		srcLen:     len(src),
+		firstID:    firstID,
+		lastID:     lastID,
+		savedLen:   len(s.SavedIDs),
+		histLen:    len(s.HistoryIDs),
+		savedVer:   s.savedVer,
+		histVer:    s.histVer,
+	}
+	if s.visibleKey == key && s.visibleCache != nil {
+		return s.visibleCache
+	}
+	items := src
 	if s.ActiveTab == model.TabHome || s.ActiveTab == model.TabMusic || s.ActiveTab == model.TabSubscriptions {
 		if s.HideShorts {
 			filtered := make([]model.Video, 0, len(items))
@@ -627,8 +768,13 @@ func (s *State) VisibleItems() []model.Video {
 		}
 	}
 	if s.ActiveTab == model.TabHome || s.ActiveTab == model.TabMusic {
-		return filterByChip(items, HomeChips, s.HomeChip, s)
+		items = filterByChip(items, HomeChips, s.HomeChip, s)
 	}
+	if items == nil {
+		items = []model.Video{}
+	}
+	s.visibleKey = key
+	s.visibleCache = items
 	return items
 }
 
@@ -739,6 +885,8 @@ func (s *State) ActiveListIndex() int {
 		return s.ResultIdx
 	case ViewChannel:
 		return s.ChannelIdx
+	case ViewPlaylist:
+		return s.PlaylistIdx
 	default:
 		return s.SelectedIdx
 	}
@@ -751,6 +899,8 @@ func (s *State) ActiveListScroll() int {
 		return s.ResultScroll
 	case ViewChannel:
 		return s.ChannelScroll
+	case ViewPlaylist:
+		return s.PlaylistScroll
 	default:
 		return s.ScrollOffset
 	}
@@ -834,6 +984,19 @@ func (s *State) syncScrollToSelection() {
 		if s.ChannelScroll < 0 {
 			s.ChannelScroll = 0
 		}
+	case ViewPlaylist:
+		vis := s.VisibleListRows()
+		if vis <= 0 {
+			return
+		}
+		if s.PlaylistIdx < s.PlaylistScroll {
+			s.PlaylistScroll = s.PlaylistIdx
+		} else if s.PlaylistIdx >= s.PlaylistScroll+vis {
+			s.PlaylistScroll = s.PlaylistIdx - vis + 1
+		}
+		if s.PlaylistScroll < 0 {
+			s.PlaylistScroll = 0
+		}
 	default:
 		cols := s.GridCols()
 		if cols <= 0 {
@@ -880,6 +1043,11 @@ func (s *State) setSelection(idx int, syncScroll bool) {
 			if syncScroll {
 				s.ChannelScroll = 0
 			}
+		case ViewPlaylist:
+			s.PlaylistIdx = 0
+			if syncScroll {
+				s.PlaylistScroll = 0
+			}
 		default:
 			s.SelectedIdx = 0
 			if syncScroll {
@@ -899,6 +1067,8 @@ func (s *State) setSelection(idx int, syncScroll bool) {
 		s.ResultIdx = idx
 	case ViewChannel:
 		s.ChannelIdx = idx
+	case ViewPlaylist:
+		s.PlaylistIdx = idx
 	default:
 		s.SelectedIdx = idx
 	}

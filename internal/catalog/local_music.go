@@ -67,6 +67,23 @@ func BuildLocalMusicFeed(
 	hc *http.Client,
 	baseURL string,
 ) (videos []model.Video, handled bool, err error) {
+	return BuildLocalMusicFeedPage(ctx, data, cacheDir, cacheTTL, refresh, feedSize, hc, baseURL, 0, nil)
+}
+
+// BuildLocalMusicFeedPage builds a personalized TabMusic page with seed rotation
+// (seedOffset) and optional exclusion of already-visible IDs for infinite scroll.
+func BuildLocalMusicFeedPage(
+	ctx context.Context,
+	data LocalMusicData,
+	cacheDir string,
+	cacheTTL time.Duration,
+	refresh bool,
+	feedSize int,
+	hc *http.Client,
+	baseURL string,
+	seedOffset int,
+	excludeIDs map[string]bool,
+) (videos []model.Video, handled bool, err error) {
 	if feedSize <= 0 {
 		feedSize = 30
 	}
@@ -87,13 +104,14 @@ func BuildLocalMusicFeed(
 	if strings.TrimSpace(cacheDir) != "" {
 		cachePath = filepath.Join(cacheDir, localMusicCacheFile)
 	}
-	if !refresh && cachePath != "" && cacheTTL > 0 {
+	canUseCache := !refresh && seedOffset == 0 && len(excludeIDs) == 0 && cachePath != "" && cacheTTL > 0
+	if canUseCache {
 		if cached, modAt, readErr := readCacheFile(cachePath); readErr == nil && len(cached) > 0 && time.Since(modAt) < cacheTTL {
 			return cached, true, nil
 		}
 	}
 
-	seeds := pickLocalSeeds(eligible, data.Liked, data.Stats, 5)
+	seeds := pickLocalSeedsRotated(eligible, data.Liked, data.Stats, 5, seedOffset)
 	if len(seeds) == 0 {
 		return nil, false, nil
 	}
@@ -130,7 +148,7 @@ func BuildLocalMusicFeed(
 
 	for b := range ch {
 		for idx, cand := range b.tracks {
-			if cand.video.ID == "" || seedSet[cand.video.ID] || isLocalJunkTitle(cand.video.Title) {
+			if cand.video.ID == "" || seedSet[cand.video.ID] || excludeIDs[cand.video.ID] || isLocalJunkTitle(cand.video.Title) {
 				continue
 			}
 			if cand.durationSec > 0 && (cand.durationSec < 75 || cand.durationSec > 720) {
@@ -299,7 +317,7 @@ func BuildLocalMusicFeed(
 			continue
 		}
 		sk := lmCanonicalSongKey(v.Title, v.Channel)
-		if pickedIDs[v.ID] || (sk != "" && pickedSongs[sk]) {
+		if pickedIDs[v.ID] || excludeIDs[v.ID] || (sk != "" && pickedSongs[sk]) {
 			continue
 		}
 		if st, ok := data.Stats[v.ID]; ok && st.Skips > st.Completes+1 {
@@ -332,7 +350,7 @@ func BuildLocalMusicFeed(
 		}
 	}
 
-	if cachePath != "" && cacheTTL > 0 && len(out) > 0 {
+	if canUseCache && len(out) > 0 {
 		_ = writeCacheFile(cachePath, out)
 	}
 	return out, true, nil
@@ -392,6 +410,10 @@ func isMusicEligibleVideo(v model.Video, stats map[string]store.TrackStat) bool 
 }
 
 func pickLocalSeeds(eligible, liked []model.Video, stats map[string]store.TrackStat, maxSeeds int) []model.Video {
+	return pickLocalSeedsRotated(eligible, liked, stats, maxSeeds, 0)
+}
+
+func pickLocalSeedsRotated(eligible, liked []model.Video, stats map[string]store.TrackStat, maxSeeds, offset int) []model.Video {
 	likedIDs := make(map[string]bool, len(liked))
 	for _, v := range liked {
 		likedIDs[v.ID] = true
@@ -423,10 +445,19 @@ func pickLocalSeeds(eligible, liked []model.Video, stats map[string]store.TrackS
 	sort.SliceStable(cands, func(i, j int) bool {
 		return cands[i].score > cands[j].score
 	})
+	if len(cands) == 0 {
+		return nil
+	}
+
+	if offset < 0 {
+		offset = -offset
+	}
+	start := (offset * 2) % len(cands)
 
 	usedArtists := make(map[string]bool)
 	seeds := make([]model.Video, 0, maxSeeds)
-	for _, c := range cands {
+	for step := 0; step < len(cands); step++ {
+		c := cands[(start+step)%len(cands)]
 		if c.artistKey != "" && usedArtists[c.artistKey] {
 			continue
 		}
@@ -438,7 +469,8 @@ func pickLocalSeeds(eligible, liked []model.Video, stats map[string]store.TrackS
 			return seeds
 		}
 	}
-	for _, c := range cands {
+	for step := 0; step < len(cands); step++ {
+		c := cands[(start+step)%len(cands)]
 		already := false
 		for _, s := range seeds {
 			if s.ID == c.video.ID {
@@ -640,11 +672,14 @@ func parseLocalRadioCandidates(raw []byte) []localRadioCandidate {
 func isLocalJunkTitle(title string) bool {
 	lower := strings.ToLower(title)
 	for _, tok := range []string{
-		"1 hour", "2 hours", "3 hours", "10 hours", "full album",
-		"álbum completo", "album completo", "compilation", "recopilación",
+		"1 hour", "2 hours", "3 hours", "10 hours", "10 horas", "1 hora",
+		"full album", "álbum completo", "album completo", "compilation", "recopilación",
 		"sped up", "slowed + reverb", "slowed & reverb", "slowed and reverb",
-		"nightcore", "8d audio", "bass boosted", "reaction", "tutorial",
-		"karaoke", "mega mix", "megamix",
+		"nightcore", "8d audio", "chipmunk", "bass boosted", "reaction", "reacción", "reaccionando",
+		"tutorial", "karaoke", "pista sin voz", "sin voz", "pista musical", "backing track",
+		"ringtone", "tono de llamada", "estado para whatsapp", "estados para whatsapp",
+		"ai cover", "ia cover", "cover ia", "yo me llamo", "imitador", "parodia",
+		"mega mix", "megamix",
 	} {
 		if strings.Contains(lower, tok) {
 			return true

@@ -2,9 +2,9 @@
 │▶ iutui ││ 󰍉 soda stereo                                                                            󰑐  ││  󰋗   󰒓   󰐥  │
 ╰────────╯╰─────────────────────────────────────────────────────────────────────────────────────────────╯╰─────────────╯
 ╭────────╮                                                                                                              
-│   󰋜    │   Todo   En vivo   Guardados   Vistos                                                                        
-│ Inicio │ ╭────────────────────────────────╮                                                                           
-│        │ │ ┌────────────────────────────┐ │    ┌────────────────────────────┐      ┌────────────────────────────┐     
+│╭─ 󰋜 ──╮│   Todo   En vivo   Guardados   Vistos                                                                        
+││Inicio││ ╭────────────────────────────────╮                                                                           
+│╰──────╯│ │ ┌────────────────────────────┐ │    ┌────────────────────────────┐      ┌────────────────────────────┐     
 │   󰝚    │ │ │                            │ │    │                            │      │                            │     
 │ Música │ │ │                            │ │    │                            │      │                            │     
 │        │ │ │                            │ │    │                            │      │                            │     
@@ -12,10 +12,10 @@
 │  Subs  │ │ │                            │ │    │                            │      │                            │     
 │        │ │ │                            │ │    │                            │      │                            │     
 │   󰋚    │ │ └────────────────────────────┘ │    └────────────────────────────┘      └────────────────────────────┘     
-│  Hist  │ │  05:18  󰥔 󰎈 Sonando            │     ● EN VIVO                           42:10                             
+│  Hist  │ │  05:18  󰥔 󰎈 Sonando            │     ● EN VIVO                           42:10  󰄬                          
 │        │ │ Soda Stereo - De Música Ligera │    Lofi Hip Hop Radio - Beats to       Go Concurrency Patterns &          
 │   󰇚    │ │ (En Vivo Estadio River)        │    Relax/Study to                      Context Internals                  
-│  Desc  │ │ Soda Stereo Oficial            │    Lofi Girl                           GopherCon                          
+│  Desc  │ │ 󰀄 Soda Stereo Oficial          │    󰀄 Lofi Girl                         ★ GopherCon                        
 │        │ │ 142M vistas · hace 5 años      │    38K viendo                          410K vistas · hace 1 año           
 │        │ ╰────────────────────────────────╯                                                                           
 │        │                                                                                                              

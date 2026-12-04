@@ -38,6 +38,7 @@ var observedProperties = []string{
 	"path",
 	"speed",
 	"loop-file",
+	"mute",
 }
 
 // IPCOption configures an IPCClient.
@@ -256,8 +257,10 @@ type IPCClient struct {
 	pendingMu sync.Mutex
 	pending   map[int64]chan ipcResponse
 
-	statusMu sync.RWMutex
-	status   Status
+	statusMu             sync.RWMutex
+	status               Status
+	lastTimePosBroadcast time.Time
+	lastBroadcastTimePos float64
 
 	subMu     sync.Mutex
 	subs      map[uint64]chan Status
@@ -628,11 +631,28 @@ func (c *IPCClient) applyPropertyChange(name string, data any) {
 			c.status.LoopFile = b
 			changed = true
 		}
+	case "mute":
+		if b, ok := data.(bool); ok && c.status.Muted != b {
+			c.status.Muted = b
+			changed = true
+		}
 	}
 	st := c.status
+	shouldBroadcast := changed
+	if changed && name == "time-pos" && timePosUpdated {
+		now := time.Now()
+		if !c.lastTimePosBroadcast.IsZero() &&
+			now.Sub(c.lastTimePosBroadcast) < 250*time.Millisecond &&
+			math.Abs(st.TimePos-c.lastBroadcastTimePos) < 0.75 {
+			shouldBroadcast = false
+		} else {
+			c.lastTimePosBroadcast = now
+			c.lastBroadcastTimePos = st.TimePos
+		}
+	}
 	c.statusMu.Unlock()
 
-	if changed {
+	if shouldBroadcast {
 		c.broadcast(st)
 	}
 	if pathVideoID != "" {
@@ -1378,6 +1398,25 @@ func (c *IPCClient) SetSpeed(ctx context.Context, speed float64) error {
 	return nil
 }
 
+// SetAudioProfile updates the active audio mastering/EQ profile and applies it
+// immediately to a running mpv instance via set_property af without interrupting playback.
+func (c *IPCClient) SetAudioProfile(ctx context.Context, profile string) error {
+	if c.ctx.Err() != nil {
+		return ErrClientClosed
+	}
+	norm := NormalizeAudioProfile(profile)
+	af := AudioProfileFilter(norm)
+	if c.isConnected() {
+		if _, err := c.sendCommand(ctx, "set_property", "af", af); err != nil {
+			return err
+		}
+	}
+	c.launchMu.Lock()
+	c.launchDefaults.AudioProfile = norm
+	c.launchMu.Unlock()
+	return nil
+}
+
 // ToggleLoop toggles single-file looping between "inf" and "no" on mpv.
 func (c *IPCClient) ToggleLoop(ctx context.Context) (bool, error) {
 	cur := c.Status().LoopFile
@@ -1395,6 +1434,66 @@ func (c *IPCClient) ToggleLoop(ctx context.Context) (bool, error) {
 	c.statusMu.Unlock()
 	c.broadcast(st)
 	return next, nil
+}
+
+// ToggleMute toggles mpv's audio mute property and broadcasts the updated state.
+func (c *IPCClient) ToggleMute(ctx context.Context) (bool, error) {
+	cur := c.Status().Muted
+	if resp, err := c.sendCommand(ctx, "get_property", "mute"); err == nil {
+		if b, ok := resp.Data.(bool); ok {
+			cur = b
+		}
+	}
+	next := !cur
+	if _, err := c.sendCommand(ctx, "set_property", "mute", next); err != nil {
+		return cur, err
+	}
+	c.statusMu.Lock()
+	c.status.Muted = next
+	st := c.status
+	c.statusMu.Unlock()
+	c.broadcast(st)
+	return next, nil
+}
+
+// SetABLoop configures mpv's ab-loop-a and ab-loop-b properties and updates status.
+func (c *IPCClient) SetABLoop(ctx context.Context, aSet bool, a float64, bSet bool, b float64) error {
+	var aVal any = "no"
+	if aSet {
+		aVal = a
+	}
+	if _, err := c.sendCommand(ctx, "set_property", "ab-loop-a", aVal); err != nil {
+		return err
+	}
+	var bVal any = "no"
+	if bSet {
+		bVal = b
+	}
+	if _, err := c.sendCommand(ctx, "set_property", "ab-loop-b", bVal); err != nil {
+		return err
+	}
+	c.statusMu.Lock()
+	c.status.ABLoopASet = aSet
+	if aSet {
+		c.status.ABLoopA = a
+	} else {
+		c.status.ABLoopA = 0
+	}
+	c.status.ABLoopBSet = bSet
+	if bSet {
+		c.status.ABLoopB = b
+	} else {
+		c.status.ABLoopB = 0
+	}
+	st := c.status
+	c.statusMu.Unlock()
+	c.broadcast(st)
+	return nil
+}
+
+// ClearABLoop disables any active A-B loop points in mpv.
+func (c *IPCClient) ClearABLoop(ctx context.Context) error {
+	return c.SetABLoop(ctx, false, 0, false, 0)
 }
 
 // CycleSubtitles toggles mpv's sub-visibility property and ensures sid=auto when enabling.

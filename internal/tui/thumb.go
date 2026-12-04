@@ -191,6 +191,7 @@ var (
 	fetchingMu         sync.Mutex
 	fetchingMap        = make(map[string]bool)
 	knownLocalThumbs   = make(map[string]bool)
+	localThumbPaths    = make(map[string]string)
 	failedFetchUntil   = make(map[string]time.Time)
 	prefetchMu         sync.Mutex
 	prefetchCond       = sync.NewCond(&prefetchMu)
@@ -264,6 +265,7 @@ func clearFetchCooldowns() {
 	fetchingMu.Lock()
 	failedFetchUntil = make(map[string]time.Time)
 	knownLocalThumbs = make(map[string]bool)
+	localThumbPaths = make(map[string]string)
 	fetchingMu.Unlock()
 
 	prepareMu.Lock()
@@ -432,6 +434,7 @@ func pruneThumbDiskCache(thumbsDir string, maxFiles int) {
 	}
 	fetchingMu.Lock()
 	clear(knownLocalThumbs)
+	clear(localThumbPaths)
 	fetchingMu.Unlock()
 }
 
@@ -450,6 +453,7 @@ func ClearThumbCache() {
 	fetchingMu.Lock()
 	fetchingMap = make(map[string]bool)
 	knownLocalThumbs = make(map[string]bool)
+	localThumbPaths = make(map[string]string)
 	failedFetchUntil = make(map[string]time.Time)
 	fetchingMu.Unlock()
 
@@ -555,9 +559,20 @@ func isKittyGraphicsSupported() bool {
 	) == thumbs.BackendKitty
 }
 
-// cleanThumbID strips playlist/mix prefixes like "RD" so YouTube's i.ytimg.com returns a valid thumbnail.
+// cleanThumbID strips playlist/mix prefixes like "RD", "RDAMVM", or "RDMM" so YouTube's
+// i.ytimg.com returns a valid video thumbnail, and rejects non-video playlist IDs.
 func cleanThumbID(id string) string {
 	id = strings.TrimSpace(id)
+	for _, nonVideoPrefix := range []string{"RDCLAK5uy_", "RDEM", "OLAK5uy_", "PL", "UU", "FL", "LP", "local-pl:"} {
+		if strings.HasPrefix(id, nonVideoPrefix) {
+			return ""
+		}
+	}
+	for _, mixPrefix := range []string{"RDAMVM", "RDMM", "RDVM", "RDAO", "RDQM"} {
+		if strings.HasPrefix(id, mixPrefix) && len(id) > len(mixPrefix)+5 {
+			return strings.TrimPrefix(id, mixPrefix)
+		}
+	}
 	if strings.HasPrefix(id, "RD") && len(id) > 7 {
 		return strings.TrimPrefix(id, "RD")
 	}
@@ -577,10 +592,25 @@ func GetThumbnailFile(id string) string {
 	if !isValidCleanThumbID(cleanID) {
 		return ""
 	}
+	variants := thumbQualityVariants()
+	cacheKey := cleanID + "_" + getThumbQuality()
+	fetchingMu.Lock()
+	if cached, ok := localThumbPaths[cacheKey]; ok {
+		fetchingMu.Unlock()
+		return cached
+	}
+	fetchingMu.Unlock()
+
 	thumbsDir := filepath.Join(getThumbCacheDir(), "thumbs")
-	for _, q := range thumbQualityVariants() {
+	for i, q := range variants {
 		f := filepath.Join(thumbsDir, fmt.Sprintf("%s_%s.jpg", cleanID, q))
 		if info, err := os.Stat(f); err == nil && !info.IsDir() && info.Size() >= 1000 {
+			if i == 0 {
+				fetchingMu.Lock()
+				localThumbPaths[cacheKey] = f
+				knownLocalThumbs[cacheKey] = true
+				fetchingMu.Unlock()
+			}
 			return f
 		}
 	}
@@ -752,13 +782,51 @@ func RenderThumbnailANSI(id string, width, height int) string {
 		return renderEmptyThumb(width, height)
 	}
 
-	ansiStr, err := renderHighDefBlocks(file, width, height)
-	if err != nil || ansiStr == "" {
-		return renderEmptyThumb(width, height)
-	}
+	prepareBlocksAsync(cacheKey, id, file, width, height)
+	return renderEmptyThumb(width, height)
+}
 
-	thumbCacheLRU.put(cacheKey, thumbCacheValue{ansi: ansiStr}, false)
-	return ansiStr
+func prepareBlocksAsync(cacheKey, id, file string, width, height int) {
+	now := time.Now()
+	prepareMu.Lock()
+	if preparingMap[cacheKey] {
+		prepareMu.Unlock()
+		return
+	}
+	if until, ok := failedPrepareUntil[cacheKey]; ok && now.Before(until) {
+		prepareMu.Unlock()
+		return
+	}
+	preparingMap[cacheKey] = true
+	prepareMu.Unlock()
+
+	asyncWG.Add(1)
+	go func() {
+		defer asyncWG.Done()
+		ready := false
+
+		prepareSem <- struct{}{}
+		func() {
+			defer func() { <-prepareSem }()
+			if ansiStr, err := renderHighDefBlocks(file, width, height); err == nil && ansiStr != "" {
+				thumbCacheLRU.put(cacheKey, thumbCacheValue{ansi: ansiStr}, false)
+				ready = true
+			}
+		}()
+
+		prepareMu.Lock()
+		delete(preparingMap, cacheKey)
+		if ready {
+			delete(failedPrepareUntil, cacheKey)
+		} else {
+			failedPrepareUntil[cacheKey] = time.Now().Add(thumbFailCooldown)
+		}
+		prepareMu.Unlock()
+
+		if ready {
+			notifyThumbReady(id)
+		}
+	}()
 }
 
 func prepareKittyAsync(cacheKey, id, file string, width, height int) {
@@ -919,6 +987,7 @@ func uploadKittyImage(imgID uint32, path string, cols, rows int) error {
 	}
 
 	dst := image.NewRGBA(image.Rect(0, 0, dstW, dstH))
+	pixAt := fastPixelAccessor(srcImg)
 	for y := 0; y < dstH; y++ {
 		fy := float64(y) * float64(cropH-1) / float64(dstH-1)
 		y0 := cropY0 + int(fy)
@@ -927,6 +996,7 @@ func uploadKittyImage(imgID uint32, path string, cols, rows int) error {
 			y1 = y0
 		}
 		wy := fy - float64(int(fy))
+		rowOff := y * dst.Stride
 		for x := 0; x < dstW; x++ {
 			fx := float64(x) * float64(srcW-1) / float64(dstW-1)
 			x0 := bounds.Min.X + int(fx)
@@ -936,33 +1006,60 @@ func uploadKittyImage(imgID uint32, path string, cols, rows int) error {
 			}
 			wx := fx - float64(int(fx))
 
-			r00, g00, b00, a00 := srcImg.At(x0, y0).RGBA()
-			r10, g10, b10, a10 := srcImg.At(x1, y0).RGBA()
-			r01, g01, b01, a01 := srcImg.At(x0, y1).RGBA()
-			r11, g11, b11, a11 := srcImg.At(x1, y1).RGBA()
+			r00, g00, b00, a00 := pixAt(x0, y0)
+			r10, g10, b10, a10 := pixAt(x1, y0)
+			r01, g01, b01, a01 := pixAt(x0, y1)
+			r11, g11, b11, a11 := pixAt(x1, y1)
 
-			bilerp := func(c00, c10, c01, c11 uint32) uint8 {
-				top := float64(c00)*(1-wx) + float64(c10)*wx
-				bot := float64(c01)*(1-wx) + float64(c11)*wx
-				return uint8((top*(1-wy) + bot*wy) / 257.0)
-			}
-			dst.SetRGBA(x, y, color.RGBA{
-				R: bilerp(r00, r10, r01, r11),
-				G: bilerp(g00, g10, g01, g11),
-				B: bilerp(b00, b10, b01, b11),
-				A: bilerp(a00, a10, a01, a11),
-			})
+			w00 := (1 - wx) * (1 - wy)
+			w10 := wx * (1 - wy)
+			w01 := (1 - wx) * wy
+			w11 := wx * wy
+
+			off := rowOff + x*4
+			dst.Pix[off+0] = uint8(float64(r00)*w00 + float64(r10)*w10 + float64(r01)*w01 + float64(r11)*w11)
+			dst.Pix[off+1] = uint8(float64(g00)*w00 + float64(g10)*w10 + float64(g01)*w01 + float64(g11)*w11)
+			dst.Pix[off+2] = uint8(float64(b00)*w00 + float64(b10)*w10 + float64(b01)*w01 + float64(b11)*w11)
+			dst.Pix[off+3] = uint8(float64(a00)*w00 + float64(a10)*w10 + float64(a01)*w01 + float64(a11)*w11)
 		}
 	}
 
 	var pngBuf bytes.Buffer
-	if err := png.Encode(&pngBuf, dst); err != nil {
+	enc := png.Encoder{CompressionLevel: png.BestSpeed}
+	if err := enc.Encode(&pngBuf, dst); err != nil {
 		return err
 	}
 
 	return ensureKittyImageUploaded(imgID, false, func() error {
 		return transmitKittyPNG(imgID, pngBuf.Bytes(), cols, rows)
 	})
+}
+
+func fastPixelAccessor(img image.Image) func(x, y int) (r, g, b, a uint8) {
+	switch src := img.(type) {
+	case *image.YCbCr:
+		return func(x, y int) (uint8, uint8, uint8, uint8) {
+			yi := src.YOffset(x, y)
+			ci := src.COffset(x, y)
+			r, g, b := color.YCbCrToRGB(src.Y[yi], src.Cb[ci], src.Cr[ci])
+			return r, g, b, 255
+		}
+	case *image.RGBA:
+		return func(x, y int) (uint8, uint8, uint8, uint8) {
+			i := src.PixOffset(x, y)
+			return src.Pix[i+0], src.Pix[i+1], src.Pix[i+2], src.Pix[i+3]
+		}
+	case *image.NRGBA:
+		return func(x, y int) (uint8, uint8, uint8, uint8) {
+			i := src.PixOffset(x, y)
+			return src.Pix[i+0], src.Pix[i+1], src.Pix[i+2], src.Pix[i+3]
+		}
+	default:
+		return func(x, y int) (uint8, uint8, uint8, uint8) {
+			r, g, b, a := img.At(x, y).RGBA()
+			return uint8(r >> 8), uint8(g >> 8), uint8(b >> 8), uint8(a >> 8)
+		}
+	}
 }
 
 func transmitKittyPNG(imgID uint32, pngBytes []byte, cols, rows int) error {

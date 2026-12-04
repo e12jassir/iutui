@@ -380,35 +380,81 @@ func (s *State) openChannelVideo(v model.Video) (*State, tea.Cmd) {
 	if chName == "" {
 		return s, s.toastCmd(s.Catalog().App.ToastNoVisibleChannel)
 	}
-	cc, ok := s.Deps.Catalog.(channelCatalog)
-	if !ok {
+	_, hasTab := s.Deps.Catalog.(channelTabCatalog)
+	_, hasBasic := s.Deps.Catalog.(channelCatalog)
+	if !hasTab && !hasBasic {
 		return s, s.toastCmd(s.Catalog().App.ToastChannelViewUnavail)
 	}
+	if s.View != ViewChannel {
+		s.PrevView = s.View
+	}
+	s.View = ViewChannel
+	s.Focus = FocusMain
+	s.ChannelID = strings.TrimSpace(v.ChannelID)
+	s.ChannelTitle = chName
+	s.ChannelSubscribers = ""
+	s.ChannelBio = ""
+	s.ChannelTab = 0
+	s.ChannelContinuation = ""
+	s.ChannelMoreLoading = false
+	return s, s.fetchChannelTabCmd(v, catalog.ChannelTabVideos)
+}
+
+func (s *State) fetchChannelTabCmd(v model.Video, tab string) tea.Cmd {
 	if s.channelCancel != nil {
 		s.channelCancel()
 	}
 	s.channelSeq++
 	seq := s.channelSeq
 
-	if s.View != ViewChannel {
-		s.PrevView = s.View
+	chName := strings.TrimSpace(v.Channel)
+	if chName == "" {
+		chName = strings.TrimSpace(v.ChannelID)
 	}
-	s.View = ViewChannel
-	s.Focus = FocusMain
-	s.ChannelTitle = chName
 	s.ChannelVideos = nil
 	s.ChannelIdx = 0
 	s.ChannelScroll = 0
+	s.ChannelContinuation = ""
+	s.ChannelMoreLoading = false
 	s.ChannelPending = true
 
 	ctx, cancel := context.WithTimeout(s.appCtx, channelTimeout)
 	s.channelCancel = cancel
+	lang := s.Lang
 
-	cmd := func() tea.Msg {
-		videos, err := cc.ChannelVideos(ctx, v, 24)
-		return ChannelLoadedMsg{Channel: chName, Seq: seq, Videos: videos, Err: err}
+	if tc, ok := s.Deps.Catalog.(channelTabCatalog); ok {
+		cmd := func() tea.Msg {
+			defer cancel()
+			page, err := tc.ChannelTab(ctx, v, tab, lang)
+			title := strings.TrimSpace(page.Title)
+			if title == "" {
+				title = chName
+			}
+			return ChannelLoadedMsg{
+				Channel:      title,
+				ChannelID:    page.ChannelID,
+				Subscribers:  page.Subscribers,
+				Bio:          page.Description,
+				Continuation: page.Continuation,
+				Seq:          seq,
+				Videos:       page.Videos,
+				Err:          err,
+			}
+		}
+		return tea.Batch(cmd, s.ensureAnimTick())
 	}
-	return s, tea.Batch(cmd, s.ensureAnimTick())
+
+	cc, ok := s.Deps.Catalog.(channelCatalog)
+	if !ok {
+		s.ChannelPending = false
+		return nil
+	}
+	cmd := func() tea.Msg {
+		defer cancel()
+		videos, err := cc.ChannelVideos(ctx, v, 24)
+		return ChannelLoadedMsg{Channel: chName, ChannelID: v.ChannelID, Seq: seq, Videos: videos, Err: err}
+	}
+	return tea.Batch(cmd, s.ensureAnimTick())
 }
 
 func resolveVideoChannel(v model.Video) (subRef, label string) {
@@ -686,6 +732,7 @@ func (s *State) ToggleLyrics() (*State, tea.Cmd) {
 		return s, s.toastCmd(s.Catalog().App.ToastSelectTrackFirst)
 	}
 	s.ShowQueue = false
+	s.ShowDetails = false
 	s.ShowLyrics = true
 	if title == s.LyricsTrack && !s.LyricsLoading && (len(s.Lyrics.Synced) > 0 || len(s.Lyrics.Plain) > 0) {
 		return s, nil
@@ -925,6 +972,7 @@ func (s *State) applyEnrichedMetadata(meta map[string]catalog.VideoMeta) {
 	if len(meta) == 0 {
 		return
 	}
+	s.visibleKey = visibleCacheKey{}
 	for tab, list := range s.Feeds {
 		if applyMetaSlice(list, meta) {
 			s.Feeds[tab] = list
@@ -932,6 +980,7 @@ func (s *State) applyEnrichedMetadata(meta map[string]catalog.VideoMeta) {
 	}
 	applyMetaSlice(s.SearchResults, meta)
 	applyMetaSlice(s.ChannelVideos, meta)
+	applyMetaSlice(s.PlaylistVideos, meta)
 	applyMetaSlice(s.Queue, meta)
 	if m, ok := meta[s.CurrentPlaying.ID]; ok {
 		if s.CurrentPlaying.Views == "" && m.Views != "" {

@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/e12jassir/iutui/internal/innertube"
 	"github.com/e12jassir/iutui/internal/model"
 	"github.com/e12jassir/iutui/internal/platform"
 )
@@ -106,23 +107,28 @@ func (e *YTDLPError) Unwrap() error {
 }
 
 type searchCacheEntry struct {
-	videos    []model.Video
-	fetchedAt time.Time
+	videos       []model.Video
+	continuation string
+	fetchedAt    time.Time
 }
 
 // YTDLPCatalog implements Catalog by invoking yt-dlp with exec.CommandContext
 // and maintaining a stale-while-revalidate file cache in CacheDir.
 type YTDLPCatalog struct {
-	BinPath        string
-	CacheDir       string
-	CacheTTL       time.Duration
-	Quality        int
-	FeedSize       int
-	SearchSize     int
-	CookieJarPath  string
-	ExtraArgs      []string
-	OnCookiesStale func()
-	Meta           *MetadataEnricher
+	BinPath          string
+	CacheDir         string
+	CacheTTL         time.Duration
+	Quality          int
+	FeedSize         int
+	SearchSize       int
+	CookieJarPath    string
+	ExtraArgs        []string
+	OnCookiesStale   func()
+	Meta             *MetadataEnricher
+	InnerTubeEnabled bool
+	SearchEndpoint   string
+	BrowseEndpoint   string
+	HTTPClient       *http.Client
 
 	searchMu        sync.RWMutex
 	searchCache     map[string]searchCacheEntry
@@ -340,6 +346,33 @@ func NewYTDLPCatalog(cacheDir string, cacheTTL time.Duration, binPath string) *Y
 	}
 }
 
+// EnableInnerTube activates pure-Go InnerTube endpoints for fast search,
+// search filters, enriched channel tabs, and YouTube playlist inspection.
+func (c *YTDLPCatalog) EnableInnerTube() {
+	if c == nil {
+		return
+	}
+	c.cfgMu.Lock()
+	c.InnerTubeEnabled = true
+	if c.HTTPClient == nil {
+		c.HTTPClient = innertube.DefaultClient()
+	}
+	c.cfgMu.Unlock()
+}
+
+func (c *YTDLPCatalog) innerTubeConfig() (enabled bool, searchEP, browseEP string, client *http.Client) {
+	if c == nil {
+		return false, "", "", nil
+	}
+	c.cfgMu.RLock()
+	enabled = c.InnerTubeEnabled || strings.TrimSpace(c.SearchEndpoint) != "" || strings.TrimSpace(c.BrowseEndpoint) != ""
+	searchEP = c.SearchEndpoint
+	browseEP = c.BrowseEndpoint
+	client = c.HTTPClient
+	c.cfgMu.RUnlock()
+	return enabled, searchEP, browseEP, client
+}
+
 // Wait blocks until any background stale-while-revalidate refresh completes.
 func (c *YTDLPCatalog) Wait() {
 	c.wg.Wait()
@@ -440,8 +473,183 @@ func (c *YTDLPCatalog) RefreshFeed(ctx context.Context, tab model.Tab) ([]model.
 	return videos, nil
 }
 
-// Search queries YouTube via yt-dlp's ytsearch extractor with an in-memory TTL cache.
+// Search queries YouTube via pure-Go InnerTube (when enabled) or yt-dlp's ytsearch extractor.
 func (c *YTDLPCatalog) Search(ctx context.Context, query string) ([]model.Video, error) {
+	if enabled, _, _, _ := c.innerTubeConfig(); enabled {
+		page, err := c.SearchFiltered(ctx, query, SearchFilter{}, "es")
+		if err != nil {
+			return nil, err
+		}
+		return page.Videos, nil
+	}
+	return c.searchYTDLP(ctx, query)
+}
+
+// SearchFiltered queries YouTube with optional SearchFilter and returns paginated results.
+func (c *YTDLPCatalog) SearchFiltered(ctx context.Context, query string, filter SearchFilter, lang string) (SearchPage, error) {
+	if err := ctx.Err(); err != nil {
+		return SearchPage{}, err
+	}
+	query = strings.TrimSpace(query)
+	if query == "" {
+		return SearchPage{}, nil
+	}
+
+	enabled, searchEP, _, httpClient := c.innerTubeConfig()
+	if !enabled {
+		if !filter.IsDefault() {
+			return SearchPage{}, fmt.Errorf("search filters require InnerTube")
+		}
+		videos, err := c.searchYTDLP(ctx, query)
+		return SearchPage{Videos: videos}, err
+	}
+
+	sp := EncodeSearchParams(filter)
+	cacheKey := query + "|" + sp + "|" + normalizeInnerTubeLang(lang)
+	ttl, cacheDisabled := c.cacheTTLConfig()
+	if !cacheDisabled {
+		if ttl <= 0 {
+			ttl = 5 * time.Minute
+		}
+		c.searchMu.RLock()
+		if entry, ok := c.searchCache[cacheKey]; ok && time.Since(entry.fetchedAt) <= ttl {
+			videos := make([]model.Video, len(entry.videos))
+			copy(videos, entry.videos)
+			cont := entry.continuation
+			c.searchMu.RUnlock()
+			c.applyCachedMeta(videos)
+			return SearchPage{Videos: videos, Continuation: cont}, nil
+		}
+		c.searchMu.RUnlock()
+	}
+
+	page, err := InnerTubeSearch(ctx, httpClient, searchEP, query, filter, lang)
+	if err != nil {
+		if ctx.Err() != nil {
+			return SearchPage{}, ctx.Err()
+		}
+		if filter.IsDefault() {
+			videos, yErr := c.searchYTDLP(ctx, query)
+			if yErr == nil {
+				return SearchPage{Videos: videos}, nil
+			}
+		}
+		return SearchPage{}, err
+	}
+	c.applyCachedMeta(page.Videos)
+
+	if !cacheDisabled && len(page.Videos) > 0 {
+		now := time.Now()
+		c.searchMu.Lock()
+		if c.searchCache == nil {
+			c.searchCache = make(map[string]searchCacheEntry)
+		}
+		for k, entry := range c.searchCache {
+			if now.Sub(entry.fetchedAt) > ttl {
+				delete(c.searchCache, k)
+			}
+		}
+		copied := make([]model.Video, len(page.Videos))
+		copy(copied, page.Videos)
+		c.searchCache[cacheKey] = searchCacheEntry{videos: copied, continuation: page.Continuation, fetchedAt: now}
+		c.searchMu.Unlock()
+	}
+	return page, nil
+}
+
+// SearchContinue fetches the next page of filtered or standard InnerTube search results.
+func (c *YTDLPCatalog) SearchContinue(ctx context.Context, continuation, lang string) (SearchPage, error) {
+	_, searchEP, _, httpClient := c.innerTubeConfig()
+	page, err := InnerTubeSearchContinue(ctx, httpClient, searchEP, continuation, lang)
+	if err != nil {
+		return SearchPage{}, err
+	}
+	c.applyCachedMeta(page.Videos)
+	return page, nil
+}
+
+// ChannelTab fetches a specific channel tab ("videos", "popular", "live", "playlists")
+// plus subscriber count and bio, falling back to yt-dlp when unavailable.
+func (c *YTDLPCatalog) ChannelTab(ctx context.Context, v model.Video, tab, lang string) (ChannelPage, error) {
+	channelID := strings.TrimSpace(v.ChannelID)
+	channelName := strings.TrimSpace(v.Channel)
+	if channelID == "" {
+		channelID, channelName = inferChannelRef(channelName)
+	}
+	enabled, _, browseEP, httpClient := c.innerTubeConfig()
+	if enabled && isCanonicalYouTubeChannelID(channelID) {
+		page, err := FetchChannelTab(ctx, httpClient, browseEP, channelID, tab, lang)
+		if err == nil && (len(page.Videos) > 0 || tab != "" && tab != ChannelTabVideos) {
+			c.applyCachedMeta(page.Videos)
+			return page, nil
+		}
+		if ctx.Err() != nil {
+			return ChannelPage{}, ctx.Err()
+		}
+		if tab != "" && tab != ChannelTabVideos && err != nil {
+			return ChannelPage{}, err
+		}
+	}
+	videos, err := c.ChannelVideos(ctx, model.Video{ChannelID: channelID, Channel: channelName}, 24)
+	if err != nil {
+		return ChannelPage{}, err
+	}
+	return ChannelPage{
+		ChannelID: channelID,
+		Title:     channelName,
+		Tab:       ChannelTabVideos,
+		Videos:    videos,
+	}, nil
+}
+
+// ChannelContinue fetches the next page of items for an active channel tab.
+func (c *YTDLPCatalog) ChannelContinue(ctx context.Context, continuation, lang string) (ChannelPage, error) {
+	_, _, browseEP, httpClient := c.innerTubeConfig()
+	page, err := FetchChannelContinue(ctx, httpClient, browseEP, continuation, lang)
+	if err != nil {
+		return ChannelPage{}, err
+	}
+	c.applyCachedMeta(page.Videos)
+	return page, nil
+}
+
+// PlaylistVideos loads tracks for a YouTube playlist ID via InnerTube with yt-dlp fallback.
+func (c *YTDLPCatalog) PlaylistVideos(ctx context.Context, playlistID, lang string) (PlaylistPage, error) {
+	pid := strings.TrimSpace(playlistID)
+	if pid == "" {
+		return PlaylistPage{}, fmt.Errorf("empty playlist id")
+	}
+	enabled, _, browseEP, httpClient := c.innerTubeConfig()
+	if enabled {
+		page, err := FetchYouTubePlaylist(ctx, httpClient, browseEP, pid, lang)
+		if err == nil && len(page.Videos) > 0 {
+			c.applyCachedMeta(page.Videos)
+			return page, nil
+		}
+		if ctx.Err() != nil {
+			return PlaylistPage{}, ctx.Err()
+		}
+	}
+	videos, err := c.fetchTarget(ctx, "https://www.youtube.com/playlist?list="+pid)
+	if err != nil {
+		return PlaylistPage{}, err
+	}
+	c.applyCachedMeta(videos)
+	return PlaylistPage{ID: pid, Videos: videos}, nil
+}
+
+// PlaylistContinue fetches the next page of tracks for a YouTube playlist.
+func (c *YTDLPCatalog) PlaylistContinue(ctx context.Context, continuation, lang string) (PlaylistPage, error) {
+	_, _, browseEP, httpClient := c.innerTubeConfig()
+	page, err := FetchYouTubePlaylistContinue(ctx, httpClient, browseEP, continuation, lang)
+	if err != nil {
+		return PlaylistPage{}, err
+	}
+	c.applyCachedMeta(page.Videos)
+	return page, nil
+}
+
+func (c *YTDLPCatalog) searchYTDLP(ctx context.Context, query string) ([]model.Video, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -514,6 +722,11 @@ func (c *YTDLPCatalog) RefreshSearch(ctx context.Context, query string) ([]model
 	}
 	c.searchMu.Lock()
 	delete(c.searchCache, q)
+	for k := range c.searchCache {
+		if strings.HasPrefix(k, q+"|") {
+			delete(c.searchCache, k)
+		}
+	}
 	c.searchMu.Unlock()
 	return c.Search(ctx, q)
 }

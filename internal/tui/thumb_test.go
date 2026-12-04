@@ -68,6 +68,8 @@ func resetThumbTestState() {
 
 	fetchingMu.Lock()
 	clear(fetchingMap)
+	clear(knownLocalThumbs)
+	clear(localThumbPaths)
 	clear(failedFetchUntil)
 	fetchingMu.Unlock()
 
@@ -145,6 +147,10 @@ func TestCleanThumbIDVariants(t *testing.T) {
 		{name: "regular ID", in: "dQw4w9WgXcQ", want: "dQw4w9WgXcQ"},
 		{name: "whitespace trimmed", in: "  dQw4w9WgXcQ \t\n", want: "dQw4w9WgXcQ"},
 		{name: "RD mix prefix stripped", in: "RDOgeR2oqZGTs", want: "OgeR2oqZGTs"},
+		{name: "RDAMVM music mix prefix stripped", in: "RDAMVMdQw4w9WgXcQ", want: "dQw4w9WgXcQ"},
+		{name: "RDMM my mix prefix stripped", in: "RDMMdQw4w9WgXcQ", want: "dQw4w9WgXcQ"},
+		{name: "non-video RDCLAK playlist rejected", in: "RDCLAK5uy_abc12345", want: ""},
+		{name: "non-video PL playlist rejected", in: "PLrAXtmErZgOeiKm4", want: ""},
 		{name: "RD mix prefix with whitespace", in: "  RDabcde12345  ", want: "abcde12345"},
 		{name: "short RD preserved", in: "RD12345", want: "RD12345"},
 		{name: "empty whitespace", in: "   ", want: ""},
@@ -433,6 +439,8 @@ func TestRenderThumbnailANSIBlockModeAndLetterboxCrop(t *testing.T) {
 	writeThumbFixture(t, cacheDir, "jpg16x9v", "maxresdefault", jpg16x9)
 
 	out16x9 := RenderThumbnailANSI("jpg16x9v", 12, 6)
+	asyncWG.Wait()
+	out16x9 = RenderThumbnailANSI("jpg16x9v", 12, 6)
 	lines16x9 := strings.Split(out16x9, "\n")
 	if len(lines16x9) != 6 {
 		t.Fatalf("16:9 block lines = %d, want 6", len(lines16x9))
@@ -462,6 +470,8 @@ func TestRenderThumbnailANSIBlockModeAndLetterboxCrop(t *testing.T) {
 	writeThumbFixture(t, cacheDir, "png4x3vid", "hqdefault", png4x3)
 
 	out4x3 := RenderThumbnailANSI("png4x3vid", 12, 6)
+	asyncWG.Wait()
+	out4x3 = RenderThumbnailANSI("png4x3vid", 12, 6)
 	if strings.Contains(out4x3, "YouTube 16:9") {
 		t.Fatalf("expected rendered PNG block art, got empty placeholder")
 	}
@@ -494,6 +504,8 @@ func TestThumbCacheLRUEviction(t *testing.T) {
 	for i := 0; i < 130; i++ {
 		id := fmt.Sprintf("lruvid_%03d", i)
 		writeThumbFixture(t, cacheDir, id, "maxresdefault", jpg)
+		_ = RenderThumbnailANSI(id, 8, 4)
+		asyncWG.Wait()
 		out := RenderThumbnailANSI(id, 8, 4)
 		if strings.Contains(out, "YouTube 16:9") {
 			t.Fatalf("expected rendered thumbnail for %s", id)
@@ -517,6 +529,7 @@ func TestThumbCacheLRUEviction(t *testing.T) {
 
 	writeThumbFixture(t, cacheDir, "lruvid_130", "maxresdefault", jpg)
 	_ = RenderThumbnailANSI("lruvid_130", 8, 4)
+	asyncWG.Wait()
 
 	if _, ok := thumbCacheLRU.get("lruvid_002_8x4_k=false"); !ok {
 		t.Fatalf("expected recently touched lruvid_002 to remain cached")

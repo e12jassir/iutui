@@ -72,27 +72,31 @@ func (s *TSVStore) ToggleSaved(ctx context.Context, v model.Video) (bool, error)
 	defer s.mu.Unlock()
 
 	path := filepath.Join(s.StateDir, watchLaterFile)
-	existing, err := s.readVideos(path)
-	if err != nil {
-		return false, err
-	}
-
-	found := false
-	updated := make([]model.Video, 0, len(existing)+1)
-	for _, item := range existing {
-		if item.ID == v.ID {
-			found = true
-			continue
+	var saved bool
+	err := withFileLock(path+".lock", func() error {
+		existing, rErr := s.readVideos(path)
+		if rErr != nil {
+			return rErr
 		}
-		updated = append(updated, item)
-	}
 
-	saved := !found
-	if saved {
-		updated = append(updated, v)
-	}
+		found := false
+		updated := make([]model.Video, 0, len(existing)+1)
+		for _, item := range existing {
+			if item.ID == v.ID {
+				found = true
+				continue
+			}
+			updated = append(updated, item)
+		}
 
-	if err := writeVideosAtomic(path, updated); err != nil {
+		saved = !found
+		if saved {
+			updated = append(updated, v)
+		}
+
+		return writeVideosAtomic(path, updated)
+	})
+	if err != nil {
 		return false, err
 	}
 	return saved, nil
@@ -123,27 +127,31 @@ func (s *TSVStore) ToggleLiked(ctx context.Context, v model.Video) (bool, error)
 	defer s.mu.Unlock()
 
 	path := filepath.Join(s.StateDir, likedFile)
-	existing, err := s.readVideos(path)
-	if err != nil {
-		return false, err
-	}
-
-	found := false
-	updated := make([]model.Video, 0, len(existing)+1)
-	for _, item := range existing {
-		if item.ID == v.ID {
-			found = true
-			continue
+	var liked bool
+	err := withFileLock(path+".lock", func() error {
+		existing, rErr := s.readVideos(path)
+		if rErr != nil {
+			return rErr
 		}
-		updated = append(updated, item)
-	}
 
-	liked := !found
-	if liked {
-		updated = append([]model.Video{v}, updated...)
-	}
+		found := false
+		updated := make([]model.Video, 0, len(existing)+1)
+		for _, item := range existing {
+			if item.ID == v.ID {
+				found = true
+				continue
+			}
+			updated = append(updated, item)
+		}
 
-	if err := writeVideosAtomic(path, updated); err != nil {
+		liked = !found
+		if liked {
+			updated = append([]model.Video{v}, updated...)
+		}
+
+		return writeVideosAtomic(path, updated)
+	})
+	if err != nil {
 		return false, err
 	}
 	return liked, nil
@@ -175,24 +183,26 @@ func (s *TSVStore) RecordHistory(ctx context.Context, v model.Video) error {
 	defer s.mu.Unlock()
 
 	path := filepath.Join(s.StateDir, historyFile)
-	existing, err := s.readVideos(path)
-	if err != nil {
-		return err
-	}
-
-	updated := make([]model.Video, 0, len(existing)+1)
-	updated = append(updated, v)
-	for _, item := range existing {
-		if item.ID == v.ID {
-			continue
+	return withFileLock(path+".lock", func() error {
+		existing, err := s.readVideos(path)
+		if err != nil {
+			return err
 		}
-		updated = append(updated, item)
-	}
-	if len(updated) > MaxHistoryEntries {
-		updated = updated[:MaxHistoryEntries]
-	}
 
-	return writeVideosAtomic(path, updated)
+		updated := make([]model.Video, 0, len(existing)+1)
+		updated = append(updated, v)
+		for _, item := range existing {
+			if item.ID == v.ID {
+				continue
+			}
+			updated = append(updated, item)
+		}
+		if len(updated) > MaxHistoryEntries {
+			updated = updated[:MaxHistoryEntries]
+		}
+
+		return writeVideosAtomic(path, updated)
+	})
 }
 
 type subscriptionEntry struct {
@@ -262,27 +272,31 @@ func (s *TSVStore) ToggleSubscriptionLabeled(ctx context.Context, channelRef, la
 	defer s.mu.Unlock()
 
 	path := filepath.Join(s.StateDir, subscriptionsFile)
-	existing, err := s.readSubscriptionEntries(path)
-	if err != nil {
-		return false, err
-	}
-
-	found := false
-	updated := make([]subscriptionEntry, 0, len(existing)+1)
-	for _, sub := range existing {
-		if strings.EqualFold(strings.TrimSpace(sub.Ref), ref) {
-			found = true
-			continue
+	var subscribed bool
+	err := withFileLock(path+".lock", func() error {
+		existing, rErr := s.readSubscriptionEntries(path)
+		if rErr != nil {
+			return rErr
 		}
-		updated = append(updated, sub)
-	}
 
-	subscribed := !found
-	if subscribed {
-		updated = append(updated, subscriptionEntry{Ref: ref, Label: lbl})
-	}
+		found := false
+		updated := make([]subscriptionEntry, 0, len(existing)+1)
+		for _, sub := range existing {
+			if strings.EqualFold(strings.TrimSpace(sub.Ref), ref) {
+				found = true
+				continue
+			}
+			updated = append(updated, sub)
+		}
 
-	if err := writeSubscriptionEntries(path, updated); err != nil {
+		subscribed = !found
+		if subscribed {
+			updated = append(updated, subscriptionEntry{Ref: ref, Label: lbl})
+		}
+
+		return writeSubscriptionEntries(path, updated)
+	})
+	if err != nil {
 		return false, err
 	}
 	return subscribed, nil
@@ -304,23 +318,25 @@ func (s *TSVStore) SetSubscriptionLabel(ctx context.Context, channelRef, label s
 	defer s.mu.Unlock()
 
 	path := filepath.Join(s.StateDir, subscriptionsFile)
-	entries, err := s.readSubscriptionEntries(path)
-	if err != nil {
-		return err
-	}
-	changed := false
-	for i := range entries {
-		if strings.EqualFold(strings.TrimSpace(entries[i].Ref), ref) {
-			if entries[i].Label != lbl {
-				entries[i].Label = lbl
-				changed = true
+	return withFileLock(path+".lock", func() error {
+		entries, err := s.readSubscriptionEntries(path)
+		if err != nil {
+			return err
+		}
+		changed := false
+		for i := range entries {
+			if strings.EqualFold(strings.TrimSpace(entries[i].Ref), ref) {
+				if entries[i].Label != lbl {
+					entries[i].Label = lbl
+					changed = true
+				}
 			}
 		}
-	}
-	if !changed {
-		return nil
-	}
-	return writeSubscriptionEntries(path, entries)
+		if !changed {
+			return nil
+		}
+		return writeSubscriptionEntries(path, entries)
+	})
 }
 
 func writeSubscriptionEntries(path string, entries []subscriptionEntry) error {
@@ -399,6 +415,7 @@ func (s *TSVStore) readVideos(path string) ([]model.Video, error) {
 	defer f.Close()
 
 	var videos []model.Video
+	seenID := make(map[string]bool, 64)
 	scanner := bufio.NewScanner(f)
 	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 
@@ -408,7 +425,8 @@ func (s *TSVStore) readVideos(path string) ([]model.Video, error) {
 			continue
 		}
 		v, ok := parseVideoRow(line)
-		if ok {
+		if ok && v.ID != "" && !seenID[v.ID] {
+			seenID[v.ID] = true
 			videos = append(videos, v)
 		}
 	}

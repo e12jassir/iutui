@@ -27,6 +27,7 @@ type Config struct {
 	CookieTTL     int
 	AudioCacheMB  int
 	AudioVolume   int
+	AudioProfile  string
 	Quality       int
 	Speed         float64
 	Autoplay      bool
@@ -60,6 +61,7 @@ func Default() Config {
 		CookieTTL:     21600,
 		AudioCacheMB:  250,
 		AudioVolume:   75,
+		AudioProfile:  "studio",
 		Quality:       720, // Crisp HD with ~3x-12x lower data usage than 1080p60/4K60.
 		Speed:         1.0,
 		Autoplay:      true,
@@ -198,6 +200,7 @@ var knownKeys = []string{
 	"YT_COOKIE_TTL",
 	"YT_AUDIO_CACHE_MB",
 	"YT_AUDIO_VOLUME",
+	"YT_AUDIO_PROFILE",
 	"YT_QUALITY",
 	"YT_SPEED",
 	"YT_AUTOPLAY",
@@ -317,6 +320,7 @@ func buildConfig(raw map[string]string) Config {
 	cfg.Speed = asFloatRange(raw["YT_SPEED"], cfg.Speed, 0.5, 2.0)
 
 	cfg.DefaultMode = asEnum(raw["YT_DEFAULT_MODE"], cfg.DefaultMode, "window", "pip", "fs", "audio")
+	cfg.AudioProfile = asEnum(strings.ToLower(strings.TrimSpace(raw["YT_AUDIO_PROFILE"])), cfg.AudioProfile, "studio", "direct", "punch", "bass", "vocal", "acoustic")
 	cfg.Preview = asEnum(raw["YT_PREVIEW"], cfg.Preview, "auto", "kitty", "chafa", "none")
 	cfg.ThumbQuality = asEnum(raw["YT_THUMB_QUALITY"], cfg.ThumbQuality, "max", "hq", "mq")
 	cfg.Cookies = asEnum(raw["YT_COOKIES"], cfg.Cookies, "auto", "off")

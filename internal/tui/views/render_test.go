@@ -10,6 +10,7 @@ import (
 
 	"github.com/charmbracelet/lipgloss"
 	"github.com/e12jassir/iutui/internal/app"
+	"github.com/e12jassir/iutui/internal/catalog"
 	"github.com/e12jassir/iutui/internal/download"
 	"github.com/e12jassir/iutui/internal/i18n"
 	"github.com/e12jassir/iutui/internal/lyrics"
@@ -208,6 +209,19 @@ func TestRenderResponsiveSidebarRules(t *testing.T) {
 		assertBounds(t, out, 80, 24)
 		if strings.Contains(out, "SUSCRIPCIONES") {
 			t.Error("did not expect full sidebar under width 100")
+		}
+	})
+
+	t.Run("mini_guide_uses_rounded_frame_without_colon_chip_hint", func(t *testing.T) {
+		s := newTestState(app.ViewHome, 120, 36)
+		defer s.Close()
+		out := Render(s, th, tr)
+		assertBounds(t, out, 120, 36)
+		if !strings.Contains(out, "╰──────╯") || !strings.Contains(out, "╭─") {
+			t.Fatalf("expected rounded border frame around active mini-guide tab at width 120, got:\n%s", out)
+		}
+		if strings.Contains(out, "[:]") {
+			t.Fatalf("did not expect '[:]' hint clutter on chip bar, got:\n%s", out)
 		}
 	})
 }
@@ -980,6 +994,29 @@ func TestRenderDockedQueueSidePanelWithCoverArt(t *testing.T) {
 		if !strings.Contains(out, "󰲸 Cola · Mix (2)") || !strings.Contains(out, "Gustavo Cerati") || !strings.Contains(out, "03:56") {
 			t.Fatalf("expected docked Queue/Mix panel with cover metadata at %dx%d, got:\n%s", dims[0], dims[1], out)
 		}
+		if strings.Contains(out, "╭Cola") {
+			t.Fatalf("did not expect duplicate '╭Cola' border title above 'Cola · Mix', got:\n%s", out)
+		}
+	}
+
+	// Verify redundant artist prefix in title is stripped cleanly and scrollbar renders when list exceeds viewport.
+	sLong := newTestState(app.ViewHome, 140, 32)
+	defer sLong.Close()
+	sLong.ShowQueue = true
+	for i := 0; i < 12; i++ {
+		sLong.MPVPlaylist = append(sLong.MPVPlaylist, player.PlaylistItem{
+			Index:    i,
+			VideoID:  fmt.Sprintf("vallenato%02d", i),
+			Title:    fmt.Sprintf("Diomedes Díaz - Canción %02d", i+1),
+			Artist:   "Diomedes Díaz Oficial",
+			Duration: "04:20",
+			Current:  i == 0,
+		})
+	}
+	outLong := Render(sLong, th, tr)
+	assertBounds(t, outLong, 140, 32)
+	if !strings.Contains(outLong, "Canción 01") || !strings.Contains(outLong, "┃") {
+		t.Fatalf("expected stripped song title 'Canción 01' and scrollbar '┃' in Queue panel, got:\n%s", outLong)
 	}
 }
 
@@ -1292,6 +1329,135 @@ func TestRenderEnglishLocale(t *testing.T) {
 		wantDefault := Render(s, theme.DefaultTheme(), tr)
 		if gotFromCustom != wantDefault {
 			t.Errorf("switching ThemeName back to youtube-dark with custom initial theme did not restore DefaultTheme styles")
+		}
+	})
+}
+
+func TestRenderDetailsPanelAndModalBounds(t *testing.T) {
+	th := theme.DefaultTheme()
+	tr := thumbs.NewTextRenderer()
+
+	for _, tc := range []struct {
+		name string
+		w, h int
+		tab  int
+	}{
+		{"docked_info_156x45", 156, 45, 0},
+		{"docked_comments_156x45", 156, 45, 1},
+		{"docked_related_156x45", 156, 45, 2},
+		{"modal_info_80x24", 80, 24, 0},
+		{"modal_comments_80x24", 80, 24, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newTestState(app.ViewHome, tc.w, tc.h)
+			defer s.Close()
+			s.ShowDetails = true
+			s.DetailsTab = tc.tab
+			s.DetailsVideo = fixedVideos()[0]
+			s.Details = catalog.VideoDetails{
+				VideoID:     "vid001",
+				Title:       "Soda Stereo - De Música Ligera",
+				Channel:     "Soda Stereo Oficial",
+				Subscribers: "2M",
+				Views:       "142M vistas",
+				Likes:       "1.2M",
+				Published:   "2020-01-01",
+				Description: "00:00 Intro\n01:15 Riff principal\nDescripción completa del video.",
+				Timestamps: []catalog.VideoTimestamp{
+					{Seconds: 0, Label: "00:00", Title: "Intro"},
+					{Seconds: 75, Label: "01:15", Title: "Riff principal"},
+				},
+				Related: fixedVideos()[1:4],
+			}
+			s.CommentsTotal = "100 comentarios"
+			s.Comments = []catalog.Comment{
+				{ID: "c1", Author: "@fan", Text: "Clásico eterno", Published: "hace 1 día", Likes: "50", IsPinned: true, IsHearted: true},
+			}
+
+			out := Render(s, th, tr)
+			assertBounds(t, out, tc.w, tc.h)
+		})
+	}
+}
+
+func TestRenderSearchFiltersPlaylistChannelAndProPlaybackBounds(t *testing.T) {
+	th := theme.DefaultTheme()
+	tr := thumbs.NewTextRenderer()
+
+	t.Run("search_filters_modal", func(t *testing.T) {
+		s := newTestState(app.ViewSearch, 120, 36)
+		defer s.Close()
+		s.ShowSearchFilters = true
+		s.SearchFilter.Sort = "views"
+		s.SearchFilter.Duration = "medium"
+		out := Render(s, th, tr)
+		assertBounds(t, out, 120, 36)
+		if !strings.Contains(out, "Más vistas") {
+			t.Fatalf("expected active sort filter label in modal, got:\n%s", out)
+		}
+	})
+
+	t.Run("playlist_modal_and_view_playlist", func(t *testing.T) {
+		s := newTestState(app.ViewHome, 120, 36)
+		defer s.Close()
+		s.ShowPlaylistModal = true
+		s.PlaylistModalTarget = fixedVideos()[0]
+		outModal := Render(s, th, tr)
+		assertBounds(t, outModal, 120, 36)
+
+		s.ShowPlaylistModal = false
+		s.View = app.ViewPlaylist
+		s.PlaylistIsLocal = true
+		s.PlaylistTitle = "Mis Favoritas"
+		s.PlaylistVideos = fixedVideos()[:3]
+		outView := Render(s, th, tr)
+		assertBounds(t, outView, 120, 36)
+		if !strings.Contains(outView, "Mis Favoritas") {
+			t.Fatalf("expected playlist title in ViewPlaylist, got:\n%s", outView)
+		}
+	})
+
+	t.Run("channel_tabs_and_subscribers", func(t *testing.T) {
+		s := newTestState(app.ViewChannel, 120, 36)
+		defer s.Close()
+		s.ChannelTitle = "Channel Demo"
+		s.ChannelSubscribers = "1.5M"
+		s.ChannelTab = 1
+		s.ChannelVideos = fixedVideos()[:2]
+		out := Render(s, th, tr)
+		assertBounds(t, out, 120, 36)
+		if !strings.Contains(out, "1.5M") || !strings.Contains(out, "Populares") {
+			t.Fatalf("expected subscribers and Popular tab chip in ViewChannel, got:\n%s", out)
+		}
+	})
+
+	t.Run("player_bar_mute_ab_loop_and_sleep_badges", func(t *testing.T) {
+		s := newTestState(app.ViewHome, 120, 36)
+		defer s.Close()
+		s.PlayerStatus.IsRunning = true
+		s.PlayerStatus.Title = "Active Track"
+		s.PlayerStatus.Muted = true
+		s.ABLoopASet = true
+		s.ABLoopBSet = true
+		s.SleepTimerMode = "track"
+		out := Render(s, th, tr)
+		assertBounds(t, out, 120, 36)
+		for _, want := range []string{"󰖁", "A↔B", "󰒲 track"} {
+			if !strings.Contains(out, want) {
+				t.Fatalf("expected player bar badge %q, got:\n%s", want, out)
+			}
+		}
+	})
+
+	t.Run("command_palette_modal_bounds", func(t *testing.T) {
+		s := newTestState(app.ViewHome, 120, 36)
+		defer s.Close()
+		s.ShowPalette = true
+		s.PaletteQuery = "m3u"
+		out := Render(s, th, tr)
+		assertBounds(t, out, 120, 36)
+		if !strings.Contains(out, "M3U") {
+			t.Fatalf("expected matching M3U palette command in modal, got:\n%s", out)
 		}
 	})
 }
