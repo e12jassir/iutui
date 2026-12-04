@@ -9,18 +9,20 @@
 
   <a href="#quick-install">Quick Install</a>
   &nbsp;&nbsp;·&nbsp;&nbsp;
+  <a href="#highlights">Highlights</a>
+  &nbsp;&nbsp;·&nbsp;&nbsp;
+  <a href="#hi-fi-audio-engine">Hi-Fi Audio</a>
+  &nbsp;&nbsp;·&nbsp;&nbsp;
   <a href="#architecture">Architecture</a>
   &nbsp;&nbsp;·&nbsp;&nbsp;
   <a href="#capabilities">Capabilities</a>
   &nbsp;&nbsp;·&nbsp;&nbsp;
   <a href="#cli-commands">CLI Commands</a>
-  &nbsp;&nbsp;·&nbsp;&nbsp;
-  <a href="#requirements">Requirements</a>
 </div>
 
 <br />
 
-Search and play YouTube from your terminal. Use Linux media keys to control playback, or download a track and listen offline. `iutui` (`v0.5.4`) is a keyboard-first TUI and CLI built in Go around `mpv` and `yt-dlp`.
+**A native-speed YouTube & YouTube Music client in your terminal.** Browse a personalized Home feed, play Opus 48 kHz audio with live studio DSP profiles, view HD thumbnails, synced lyrics, comments, and live queues, control playback with hardware media keys, or download tracks for offline listening — all inside a single static Go binary around `mpv` and `yt-dlp`.
 
 ## Quick Install
 
@@ -53,13 +55,34 @@ Verify runtime dependencies, browser cookie status, and socket paths with:
 iutui doctor
 ```
 
+## Highlights
+
+- **Pure-Go InnerTube Engine**: Instant search, suggestions, channels, playlists, video details, and paginated comments without spawning Python for every browse action.
+- **2-Stage YouTube-Style Recommender**: Blends subscriptions, watch history, likes, saved lists, playlists, and search intent with creator diversity, silent Shorts filtering, and continuous infinite pagination (`N` or scroll).
+- **Hi-Fi Audio & Live DSP (`H`)**: Prioritizes Opus 48 kHz (`itag 251`) and hot-swaps 6 `mpv` `lavfi` mastering/EQ profiles in 0 ms over IPC without interrupting playback.
+- **HD Terminal Visuals & Responsive Layout**: Native Kitty/Ghostty pixel graphics and 24-bit ANSI quadrant thumbnails (including YouTube Mix covers), adaptive widescreen sidebar + framed Mini-Guide, redesigned interactive Live Queue (`u`), and full mouse support.
+- **Zero-Bloat Performance**: Single static Go binary, `24 MiB` bounded `mpv` demuxer cache, lookahead stream prefetching, file-locked TSV state, and deduplicated desktop notifications.
+
 ## Play your first track
 
-1. Run `iutui`, press `/`, enter a search, and press `Enter`.
-2. Highlight a result and press `Enter` to play it. To download a result for offline playback, highlight it and press `d`.
-3. If playback does not start, run `iutui doctor` to check dependencies and paths. A first online play can take longer than a cached track because YouTube stream URLs must be resolved before audio can start.
+1. Run `iutui`, press `/`, type a query (or paste any YouTube video, playlist, or `@channel` URL), and press `Enter`.
+2. Highlight a result and press `Enter` to play (`a` for audio-only, `m` for Mix Radio, `d` to download offline).
+3. Press `H` while listening to switch Hi-Fi audio profiles live (`Studio`, `Direct`, `Punch`, `Bass`, `Vocal`, `Acoustic`), `L` for synced lyrics, or `u` to manage the live queue.
 
-For audio-only playback of a known YouTube URL, use `iutui play -a '<youtube-url>'`.
+For direct audio-only playback from the shell, run `iutui play -a '<youtube-url>'`.
+
+## Hi-Fi Audio Engine
+
+`iutui` prioritizes **Opus 48 kHz** (`itag 251`) over equivalent-bitrate AAC in both InnerTube and `yt-dlp` resolution (`-S proto:https,acodec:opus,abr`), keeps `--audio-pitch-correction=yes` active across speed changes, and lets you switch DSP chains live with **`H`**, **Settings (`S`)**, or the **Command Palette (`Ctrl+P`)**.
+
+| Profile | Config Key (`YT_AUDIO_PROFILE`) | DSP Chain (`mpv lavfi`) | Best For |
+|---|---|---|---|
+| **Studio** *(default)* | `studio` | `dynaudnorm` (Sound Check) + `alimiter` | Consistent loudness across tracks with zero clipping |
+| **Direct** | `direct` | Bit-pure bypass (`af=""`) | Untouched Opus signal straight to your DAC |
+| **Punch** | `punch` | Gentle bass/air shelf + `dynaudnorm` + `alimiter` | Modern streaming warmth and clarity |
+| **Bass** | `bass` | Clean `65 Hz` / `140 Hz` lift + `alimiter` | Deep low-end without distorting drums |
+| **Vocal** | `vocal` | `80 Hz` high-pass + `3 kHz` presence + `dynaudnorm` | Podcasts, interviews, and vocal clarity |
+| **Acoustic** | `acoustic` | Warm mid-high balance + `dynaudnorm` + `alimiter` | Guitars, live sessions, and acoustic instruments |
 
 ## Architecture
 
@@ -79,21 +102,22 @@ Single-video playback resolves through a cookieless path (`player_skip=configs` 
 
 | Area | Behavior |
 |---|---|
-| **Playback & Prefetch** | Fast cookieless stream resolution (`player_skip=configs` for HD/4K, `player_client=android;player_skip=webpage,configs` for <=480p/audio) paired with coalesced priority lookups, live `mpv` playlist CDN hot-swapping on track transitions, bounded LRU disk caches, and smooth `volume-gain` audio fades. |
-| **Linux MPRIS2 D-Bus** | Exports track metadata, artist, cover art, position, playback rate, and transport controls over `org.mpris.MediaPlayer2.iutui` for `playerctl`, lock screens, and media keys. |
-| **Live Queue & Autocomplete** | Inspect and edit the active `mpv` queue with `u`; search via pure-Go InnerTube `/` (or paste any YouTube video/short/playlist/@channel URL to jump directly) with cursor editing, persisted search history, live suggestions (`Tab`), YouTube filters (`\`), and continuous pagination (`N`). |
-| **Video Details, Channels & Playlists** | Docked `Info \| Comments \| Related` panel (`i` / `I`) with full descriptions, likes, paginated comments (`top`/`newest`), related videos, and seekable timestamps; enriched channel tabs (`Videos`, `Popular`, `Live`, `Playlists` via `[` / `]`); plus multi-instance-locked local playlists (`E`), M3U export, and remote YouTube playlist inspection. |
-| **Command Palette & Controls** | Open the fuzzy Command Palette with `Ctrl+P` or `:` to search and run any action; adjust playback rate (`0.5x`–`2.0x`), mute (`M`), single-track loop (`R`), custom `A-B` loops (`K`), sleep timers (`e`), and cross-instance safe auto-resume (`resume.json`). |
-| **Offline Downloads & Feeds** | Background downloads (`d`) show percentage, speed, and ETA, and play directly from disk when opened offline. Sync the **Music** tab with authenticated YouTube Music (`FEmusic_home` via browser cookies) blended with smart local curation, and manage Watch Later (`w`), Liked (`W`), and local RSS subscriptions (`s`, including `@handles`) with no account. |
-| **SponsorBlock, Lyrics & Data Saver** | Skip sponsor segments via `B`, view 3-layer synced lyrics and YouTube captions (`L` — pure-Go YouTube InnerTube `captionTracks` + duration-aware `LRCLIB`, live sync adjustment `z`/`Z`/`Y`, source toggle `y`), toggle `mpv` subtitles (`C`) or Picture-in-Picture (`P`), jump chapters (`o`), cycle presets (`f` / `c`), or switch live between video and audio-only (`V` / `x`). |
-| **Themes, i18n, Settings & Diagnostics** | Bilingual `es`/`en` UI (`YT_LANG`), 18 live settings in Settings Studio (`S`), 6 built-in themes (`youtube-dark`, `catppuccin`, `tokyonight`, `gruvbox`, `kanagawa`, `terminal` via `t`), `NO_COLOR` support, and JSON `slog` traces via `--debug-log`. |
+| **Playback, Opus & Live DSP** | Cookieless stream resolution with Opus 48 kHz priority, coalesced lookahead prefetching, live `mpv` playlist CDN hot-swapping, bounded LRU disk caches, smooth `volume-gain` fades, and 6 hot-swappable `lavfi` DSP audio profiles (`H`). |
+| **Smart Home & Infinite Feeds** | 2-stage YouTube-style Home recommender driven by local listening signals, subscriptions, likes, playlists, and search intent, with automatic creator diversity, silent Shorts filtering, and continuous pagination (`N` or scroll). |
+| **Linux MPRIS2 & Notifications** | Exports track metadata, artist, cover art, position, playback rate, and transport controls over `org.mpris.MediaPlayer2.iutui` for `playerctl`, lock screens, and media keys, plus deduplicated synchronous desktop notifications. |
+| **Live Queue & Search** | Redesigned Live Queue overlay (`u`) with numbered tracks, instant mouse hover/click sync, and `mpv` playlist controls; pure-Go InnerTube search (`/`) with direct URL jumping, persisted history, live suggestions (`Tab`), YouTube filters (`\`), and pagination (`N`). |
+| **Details, Channels & Playlists** | Docked `Info \| Comments \| Related` panel (`i` / `I`) with full descriptions, likes, paginated comments (`top`/`newest`), related videos, and seekable timestamps; channel tabs (`Videos`, `Popular`, `Live`, `Playlists` via `[` / `]`); plus file-locked local playlists (`E`), M3U export, and remote playlist inspection. |
+| **Command Palette & Transport** | Fuzzy Command Palette (`Ctrl+P` / `:`) for every action; playback speed (`0.5x`–`2.0x`), mute (`M`), single-track loop (`R`), custom `A-B` loops (`K`), sleep timers (`e`), and cross-instance safe auto-resume (`resume.json`). |
+| **Offline Downloads & Music** | Background downloads (`d`) with progress, speed, and ETA that play directly from disk offline. Blends authenticated YouTube Music (`FEmusic_home`) with local curation, Watch Later (`w`), Liked (`W`), and local RSS subscriptions (`s`, including `@handles`) with concurrent file locking. |
+| **SponsorBlock, Lyrics & Video** | Skip sponsor segments (`B`), 3-layer synced lyrics and YouTube captions (`L` — InnerTube `captionTracks` + duration-aware `LRCLIB`, live offset `z`/`Z`/`Y`, source toggle `y`), `mpv` subtitles (`C`), Picture-in-Picture (`P`), chapters (`o`), quality presets (`f` / `c`), and live video/audio switching (`V` / `x`). |
+| **Themes, i18n & Settings** | Bilingual `es`/`en` UI (`YT_LANG`), 18 live settings in Settings Studio (`S`), 6 built-in themes (`youtube-dark`, `catppuccin`, `tokyonight`, `gruvbox`, `kanagawa`, `terminal` via `t`), `NO_COLOR` support, and JSON `slog` diagnostics (`--debug-log`). |
 
 ## Requirements
 
 | Dependency | Status | Purpose |
 |---|---|---|
-| [`mpv`](https://mpv.io/) | Required | Hardware-accelerated playback and JSON IPC transport |
-| [`yt-dlp`](https://github.com/yt-dlp/yt-dlp) | Required | Stream resolution, metadata, search, and background downloads (`yt-dlp -U` to update) |
+| [`mpv`](https://mpv.io/) | Required | Hardware-accelerated playback, `lavfi` audio DSP, and JSON IPC transport |
+| [`yt-dlp`](https://github.com/yt-dlp/yt-dlp) | Required | Stream resolution, metadata fallbacks, and background downloads (`yt-dlp -U` to update) |
 | `deno` / `node` / `bun` | Optional | JS runtime for `yt-dlp` web extractor fallbacks |
 | Kitty / Ghostty or truecolor terminal | Built-in | Native pure-Go thumbnails: HD Kitty pixel graphics in Kitty/Ghostty and 24-bit ANSI quadrant blocks elsewhere (no `chafa` required) |
 | `playerctl` / D-Bus | Optional | Linux hardware media keys and MPRIS2 integration |
@@ -105,7 +129,7 @@ Single-video playback resolves through a cookieless path (`player_skip=configs` 
 |---|---|
 | `iutui` | Launch the interactive TUI |
 | `iutui --debug-log` | Enable JSON `slog` diagnostics in `$XDG_STATE_HOME/iutui/debug.log` (`0600`) |
-| `iutui --version` | Print installed version (`iutui version 0.5.4`) |
+| `iutui --version` | Print installed version |
 | `iutui -q` (`--quick`) | Open the interactive quick selector |
 | `iutui play [-a\|-m\|--pip\|--fs] <id\|url>` | Play a video or URL directly (`-a` audio, `-m` Mix Radio, `--pip`, `--fs`) |
 | `iutui status [--json\|--waybar]` | Print live `mpv` playback state (`plain`, `--json`, or `--waybar`) |
@@ -122,7 +146,7 @@ Single-video playback resolves through a cookieless path (`player_skip=configs` 
 <details>
 <summary><strong>Keybindings</strong></summary>
 
-Mouse clicks and scrolling work across cards, sidebar tabs, overlays, and the player bar.
+Mouse clicks, hover highlighting, and wheel scrolling work across cards, sidebar tabs, overlays, Live Queue, and the player bar.
 
 | Key | Action | Key | Action |
 |---|---|---|---|
@@ -135,19 +159,20 @@ Mouse clicks and scrolling work across cards, sidebar tabs, overlays, and the pl
 | `n` / `p` | Next or previous item in queue | `d` | Download video in background |
 | `,` / `.` (`<` / `>`) | Seek `-10s` / `+10s` | `o` | Open interactive chapters overlay |
 | `-` / `+` (`=`) | Volume `-5%` / `+5%` | `C` / `P` | Toggle `mpv` CC subtitles / Picture-in-Picture |
-| `l` / `L` | Toggle synced lyrics / YouTube captions | `O` / `Ctrl+O` | Open video in default browser |
-| `z` / `Z` / `Y` | Shift lyrics sync `-0.5s` / `+0.5s` / reset | `y` | Copy video URL (or switch lyrics source when `L` open) |
-| `{` / `}` / `0` | Speed `-0.25x` / `+0.25x` / `1.0x` | `b` / `B` | Toggle SponsorBlock skipping |
-| `R` | Toggle single-track loop | `t` / `T` | Cycle color theme |
-| `M` / `K` / `e` | Mute / A–B loop / Sleep timer | `i` / `I` | Open video Info, Comments & Related panel |
-| `\` / `N` | Search filters modal / Load more items | `E` | Add to or create Local Playlist |
-| `Ctrl+P` / `:` | Open fuzzy Command Palette | `X` / `x` | Delete playlist (`TabPlaylists`) / remove track |
-| `/` (`Tab` / `↓` / `↑`) | Focus search, URL jump & suggestions | `f` / `F` | Open Quality & Audio-Only modal |
-| `[` / `]` | Cycle local filter chips (or Channel tabs) | `c` | Cycle quality (`MAX`/`1080p`/`720p`/`480p`/`360p`/Audio) |
-| `1`..`5` | Quick-switch main tabs | `A` | Toggle continuous Autoplay |
-| `Tab` | Switch focus between view and sidebar | `r` | Force refresh current view |
-| `S` | Toggle Settings Studio (18 live settings) | `?` | Open help overlay |
-| `Esc` | Close overlay or return focus | `Q` | Quit `iutui` |
+| `H` | Cycle Hi-Fi audio DSP profile live | `O` / `Ctrl+O` | Open video in default browser |
+| `l` / `L` | Toggle synced lyrics / YouTube captions | `y` | Copy video URL (or switch lyrics source when `L` open) |
+| `z` / `Z` / `Y` | Shift lyrics sync `-0.5s` / `+0.5s` / reset | `b` / `B` | Toggle SponsorBlock skipping |
+| `{` / `}` / `0` | Speed `-0.25x` / `+0.25x` / `1.0x` | `t` / `T` | Cycle color theme |
+| `R` | Toggle single-track loop | `i` / `I` | Open video Info, Comments & Related panel |
+| `M` / `K` / `e` | Mute / A–B loop / Sleep timer | `E` | Add to or create Local Playlist |
+| `\` / `N` | Search filters modal / Load more items | `X` / `x` | Delete playlist (`TabPlaylists`) / remove track |
+| `Ctrl+P` / `:` | Open fuzzy Command Palette | `f` / `F` | Open Quality & Audio-Only modal |
+| `/` (`Tab` / `↓` / `↑`) | Focus search, URL jump & suggestions | `c` | Cycle quality (`MAX`/`1080p`/`720p`/`480p`/`360p`/Audio) |
+| `[` / `]` | Cycle local filter chips (or Channel tabs) | `A` | Toggle continuous Autoplay |
+| `1`..`5` | Quick-switch main tabs | `r` | Force refresh current view |
+| `Tab` | Switch focus between view and sidebar | `?` | Open help overlay |
+| `S` | Toggle Settings Studio (18 live settings) | `Q` | Quit `iutui` |
+| `Esc` | Close overlay or return focus | | |
 
 </details>
 
@@ -160,7 +185,7 @@ Mouse clicks and scrolling work across cards, sidebar tabs, overlays, and the pl
 | `1080p` Full HD | `~2.5 GB/h` | High definition |
 | `720p` HD *(default)* | `~1.0–1.2 GB/h` | Default balance between clarity and bandwidth |
 | `360p` Data Saver | `~250–300 MB/h` | Low-bandwidth preset via `f` or `c` |
-| Audio-only (`a` / `V` / `x`) | `~50–55 MB/h` | Music, podcasts, and background listening |
+| Audio-only (`a` / `V` / `x`) | `~50–55 MB/h` | Opus 48 kHz music, podcasts, and background listening |
 
 </details>
 
@@ -185,6 +210,7 @@ On first launch, `iutui` performs a one-time copy of subscriptions, watch-later 
 
 ```ini
 YT_QUALITY=720
+YT_AUDIO_PROFILE=studio     # studio | direct | punch | bass | vocal | acoustic
 YT_SPONSORBLOCK=1
 YT_THEME=youtube-dark       # youtube-dark | catppuccin | tokyonight | gruvbox | kanagawa | terminal
 YT_DEFAULT_MODE=window      # window | pip | fs | audio
