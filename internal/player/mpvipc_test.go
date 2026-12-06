@@ -5083,3 +5083,177 @@ func TestIPCClient_ToggleMuteAndABLoop(t *testing.T) {
 	}
 	mu.Unlock()
 }
+
+func TestIPCClient_MixAppendWaitsForFileLoadedAndNeverAdvancesOnError(t *testing.T) {
+	tmpDir := t.TempDir()
+	binDir := filepath.Join(tmpDir, "bin")
+	ytdlp := writeStubBin(t, binDir, "yt-dlp", `
+case " $* " in
+  *" --flat-playlist "*)
+    printf '{"id":"chosenVid01"}\n{"id":"wrongAuto02"}\n{"id":"wrongAuto03"}\n'
+    ;;
+  *)
+    printf 'https://rr4---sn-0ox.googlevideo.com/videoplayback?c=IOS\n'
+    ;;
+esac
+`)
+
+	var (
+		mu          sync.Mutex
+		replaceURLs []string
+		appendURLs  []string
+		srv         *testMPVServer
+	)
+	srv = startTestMPVServer(t, func(conn net.Conn, cmd []any, reqID int64) {
+		if len(cmd) >= 3 && fmt.Sprint(cmd[0]) == "loadfile" {
+			mu.Lock()
+			switch fmt.Sprint(cmd[2]) {
+			case "replace":
+				replaceURLs = append(replaceURLs, fmt.Sprint(cmd[1]))
+			case "append":
+				appendURLs = append(appendURLs, fmt.Sprint(cmd[1]))
+			}
+			mu.Unlock()
+		}
+		_ = srv.SendJSON(conn, map[string]any{"data": nil, "error": "success", "request_id": reqID})
+	})
+
+	client := NewIPCClient(
+		WithSocketPath(srv.sockPath),
+		WithCommandTimeout(time.Second),
+		WithFadeDuration(0),
+		WithLaunchDefaults(LaunchOpts{
+			SocketPath:   srv.sockPath,
+			AudioOnly:    true,
+			Mode:         "audio",
+			YtdlpBin:     ytdlp,
+			FastPlayback: true,
+		}),
+	)
+	defer client.Close()
+	client.requireLoadedForMix = true
+	client.SetAutoplay(true)
+
+	var serverConn net.Conn
+	select {
+	case serverConn = <-srv.accepts:
+	case <-time.After(time.Second):
+		t.Fatal("server did not accept connection")
+	}
+
+	if err := client.Play(context.Background(), model.Video{ID: "chosenVid01", Title: "Song A"}, "audio"); err != nil {
+		t.Fatalf("Play failed: %v", err)
+	}
+
+	// Wait briefly and verify NO Mix append arrived while waiting for file-loaded.
+	time.Sleep(100 * time.Millisecond)
+	mu.Lock()
+	gotReplace := slices.Clone(replaceURLs)
+	gotAppend := slices.Clone(appendURLs)
+	mu.Unlock()
+	if len(gotReplace) != 1 || !strings.Contains(gotReplace[0], "googlevideo.com") {
+		t.Fatalf("expected 1 direct stream replace, got %v", gotReplace)
+	}
+	if len(gotAppend) != 0 {
+		t.Fatalf("expected 0 append commands before file-loaded, got %v", gotAppend)
+	}
+
+	// Simulate mpv failing on the direct stream URL (HTTP 403) -> fallback to watch?v=chosenVid01.
+	if err := srv.SendJSON(serverConn, map[string]any{"event": "end-file", "reason": "error"}); err != nil {
+		t.Fatalf("send end-file error: %v", err)
+	}
+	wantFallback := "https://www.youtube.com/watch?v=chosenVid01"
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		n := len(replaceURLs)
+		mu.Unlock()
+		if n >= 2 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	time.Sleep(80 * time.Millisecond)
+	mu.Lock()
+	gotReplace = slices.Clone(replaceURLs)
+	gotAppend = slices.Clone(appendURLs)
+	mu.Unlock()
+	if len(gotReplace) != 2 || gotReplace[1] != wantFallback {
+		t.Fatalf("expected fallback replace %q, got %v", wantFallback, gotReplace)
+	}
+	if len(gotAppend) != 0 {
+		t.Fatalf("expected still 0 append commands before fallback file-loaded, got %v", gotAppend)
+	}
+
+	// Now simulate mpv confirming the recovered track loaded -> Mix append must arrive.
+	if err := srv.SendJSON(serverConn, map[string]any{"event": "file-loaded"}); err != nil {
+		t.Fatalf("send file-loaded: %v", err)
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		n := len(appendURLs)
+		mu.Unlock()
+		if n >= 2 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	mu.Lock()
+	gotAppend = slices.Clone(appendURLs)
+	mu.Unlock()
+	if len(gotAppend) < 2 {
+		t.Fatalf("expected Mix append commands after file-loaded, got %v", gotAppend)
+	}
+}
+
+func TestIPCClient_WarmUpIncludesAudioProfile(t *testing.T) {
+	tmpDir := t.TempDir()
+	binDir := filepath.Join(tmpDir, "bin")
+	argsLog := filepath.Join(tmpDir, "mpv-args.log")
+	sockPath := filepath.Join(tmpDir, "warm.sock")
+
+	_ = writeStubBin(t, binDir, "mpv", fmt.Sprintf(`
+printf '%%s\n' "$@" > %q
+sleep 2
+`, argsLog))
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	client := NewIPCClient(
+		WithSocketPath(sockPath),
+		WithLaunchDefaults(LaunchOpts{
+			SocketPath:   sockPath,
+			Mode:         "audio",
+			AudioOnly:    true,
+			AudioProfile: AudioProfilePunch,
+			FastPlayback: true,
+		}),
+	)
+	defer client.Close()
+
+	client.WarmUp()
+
+	deadline := time.Now().Add(2 * time.Second)
+	var raw []byte
+	var err error
+	for time.Now().Before(deadline) {
+		raw, err = os.ReadFile(argsLog)
+		if err == nil && len(raw) > 0 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if err != nil || len(raw) == 0 {
+		t.Fatalf("expected WarmUp to invoke mpv and log args, err=%v", err)
+	}
+	got := string(raw)
+	wantAF := "--af=" + AudioProfileFilter(AudioProfilePunch)
+	if !strings.Contains(got, wantAF) {
+		t.Fatalf("expected WarmUp mpv args to contain %q, got:\n%s", wantAF, got)
+	}
+	if !strings.Contains(got, "--audio-pitch-correction=yes") {
+		t.Fatalf("expected WarmUp mpv args to contain --audio-pitch-correction=yes, got:\n%s", got)
+	}
+}

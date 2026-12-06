@@ -21,6 +21,7 @@ const (
 	streamCacheTTL            = 90 * time.Minute
 	maxStreamDiskEntries      = 200
 	streamResolveLimit        = 12 * time.Second
+	fastAndroidAttemptTimeout = 3500 * time.Millisecond
 	defaultPrefetchLimit      = 4
 	maxPrefetchLimit          = 8
 	defaultInnerTubePlayerURL = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false"
@@ -779,11 +780,14 @@ func (r *StreamResolver) resolveForMode(ctx context.Context, videoID string, aud
 	}
 
 	if audioOnly || (q > 0 && q <= 480) {
-		// Attempt 1: Fast cookieless android client skipping webpage + configs (~0.6s-4.5s, no JS/Deno).
-		if st, ok := normalizeResult(runResolve(ctx, bin, videoID, fmtStr, "", fastAndroidExtractorArgs, extraArgs)); ok {
+		// Attempt 1: Fast cookieless android client skipping webpage + configs (~0.6s-3.5s, no JS/Deno).
+		androidCtx, androidCancel := context.WithTimeout(ctx, fastAndroidAttemptTimeout)
+		st, ok := normalizeResult(runResolve(androidCtx, bin, videoID, fmtStr, "", fastAndroidExtractorArgs, extraArgs))
+		androidCancel()
+		if ok {
 			return st, true
 		}
-		// Attempt 2: Cookieless fallback skipping configs when android client rejects the video.
+		// Attempt 2: Cookieless fallback skipping configs when android client rejects or stalls.
 		if ctx.Err() == nil {
 			if st, ok := normalizeResult(runResolve(ctx, bin, videoID, fmtStr, "", fastHDExtractorArgs, extraArgs)); ok {
 				return st, true

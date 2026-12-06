@@ -1108,6 +1108,8 @@ func (s *State) HoverSelection(idx int) bool {
 		s.ResultIdx = idx
 	case ViewChannel:
 		s.ChannelIdx = idx
+	case ViewPlaylist:
+		s.PlaylistIdx = idx
 	default:
 		s.SelectedIdx = idx
 	}

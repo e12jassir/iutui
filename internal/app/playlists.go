@@ -207,29 +207,15 @@ func (s *State) PlayPlaylistTrack(mode string) (*State, tea.Cmd) {
 		idx = 0
 	}
 	selected := s.PlaylistVideos[idx]
-	next, playCmd := s.playVideo(selected, mode)
-	var cmds []tea.Cmd
-	if playCmd != nil {
-		cmds = append(cmds, playCmd)
-	}
+	var rest []model.Video
 	if s.Deps.Engine != nil && idx+1 < len(s.PlaylistVideos) {
-		rest := append([]model.Video(nil), s.PlaylistVideos[idx+1:min(len(s.PlaylistVideos), idx+16)]...)
-		for _, item := range rest {
-			next.Queue = append(next.Queue, item)
-		}
-		eng := s.Deps.Engine
-		ctx := s.appCtx
-		cmds = append(cmds, func() tea.Msg {
-			for _, item := range rest {
-				if ctx.Err() != nil {
-					break
-				}
-				_ = eng.Enqueue(ctx, item)
-			}
-			return nil
-		})
+		rest = append([]model.Video(nil), s.PlaylistVideos[idx+1:min(len(s.PlaylistVideos), idx+16)]...)
 	}
-	return next, tea.Batch(cmds...)
+	next, playCmd := s.playVideoWithFollowUp(selected, mode, rest)
+	for _, item := range rest {
+		next.Queue = append(next.Queue, item)
+	}
+	return next, playCmd
 }
 
 // OpenPlaylistModal opens the Add-to-Playlist modal for the selected or active video.

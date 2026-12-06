@@ -304,6 +304,10 @@ func (s *State) indexOfVisibleVideo(id string) int {
 }
 
 func (s *State) playVideo(v model.Video, mode string) (*State, tea.Cmd) {
+	return s.playVideoWithFollowUp(v, mode, nil)
+}
+
+func (s *State) playVideoWithFollowUp(v model.Video, mode string, followUp []model.Video) (*State, tea.Cmd) {
 	defer s.syncMouseSnapshot()
 	if s.Deps.Engine == nil {
 		return s, nil
@@ -423,6 +427,7 @@ func (s *State) playVideo(v model.Video, mode string) (*State, tea.Cmd) {
 	eng := s.Deps.Engine
 	st := s.Deps.Store
 	ctx := s.appCtx
+	followUpCopy := append([]model.Video(nil), followUp...)
 	playCmd := func() tea.Msg {
 		var err error
 		if resumePos > 0 && hasPlayFrom {
@@ -435,6 +440,12 @@ func (s *State) playVideo(v model.Video, mode string) (*State, tea.Cmd) {
 		}
 		if st != nil {
 			_ = st.RecordHistory(ctx, v)
+		}
+		for _, item := range followUpCopy {
+			if ctx.Err() != nil {
+				break
+			}
+			_ = eng.Enqueue(ctx, item)
 		}
 		return PlayStartedMsg{}
 	}

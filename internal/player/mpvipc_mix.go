@@ -400,6 +400,9 @@ func (c *IPCClient) appendMixTracks(mixCtx context.Context, seq uint64, targetUR
 	if !c.isConnected() && !c.tryConnectImmediateCtx(mixCtx, 2*time.Second) {
 		return
 	}
+	if !c.waitPlayLoadedForMix(mixCtx, seq, 15*time.Second) {
+		return
+	}
 
 	for _, tr := range curated {
 		if !c.isCurrentPlay(seq) || mixCtx.Err() != nil {

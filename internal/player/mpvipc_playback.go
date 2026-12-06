@@ -12,7 +12,7 @@ import (
 	"github.com/e12jassir/iutui/internal/platform"
 )
 
-const streamWaitTimeout = 4500 * time.Millisecond
+const streamWaitTimeout = 9000 * time.Millisecond
 
 type resolvedPlayTarget struct {
 	targetURL           string
@@ -231,6 +231,7 @@ func (c *IPCClient) spawnDirectStreamFallback(fb playFallbackState) {
 		_, _ = c.sendCommand(cmdCtx, "set_property", "audio-files", []string{})
 		_, _ = c.sendCommand(cmdCtx, "set_property", "force-media-title", "")
 		_, _ = c.sendCommand(cmdCtx, "playlist-clear")
+		c.resetPlayLoadedGate(fb.seq)
 
 		perFileOpts := map[string]any{
 			"start": "none",
@@ -294,6 +295,54 @@ func (c *IPCClient) isCurrentPlay(seq uint64) bool {
 	return c.playSeq.Load() == seq
 }
 
+func (c *IPCClient) resetPlayLoadedGate(seq uint64) {
+	c.playLoadedMu.Lock()
+	c.playLoadedSeq = seq
+	c.playLoadedCh = make(chan struct{})
+	c.playLoadedMu.Unlock()
+}
+
+func (c *IPCClient) markPlayLoaded() {
+	c.playLoadedMu.Lock()
+	if c.playLoadedCh != nil {
+		close(c.playLoadedCh)
+		c.playLoadedCh = nil
+	}
+	c.playLoadedMu.Unlock()
+}
+
+func (c *IPCClient) shouldWaitLoadedForMix() bool {
+	return c.requireLoadedForMix || c.hasManagedProc()
+}
+
+func (c *IPCClient) waitPlayLoadedForMix(ctx context.Context, seq uint64, maxWait time.Duration) bool {
+	if !c.shouldWaitLoadedForMix() {
+		return c.isCurrentPlay(seq)
+	}
+	c.playLoadedMu.Lock()
+	if c.playLoadedSeq != seq {
+		c.playLoadedMu.Unlock()
+		return false
+	}
+	ch := c.playLoadedCh
+	c.playLoadedMu.Unlock()
+	if ch == nil {
+		return c.isCurrentPlay(seq)
+	}
+	timer := time.NewTimer(maxWait)
+	defer timer.Stop()
+	select {
+	case <-ch:
+		return c.isCurrentPlay(seq)
+	case <-ctx.Done():
+		return false
+	case <-c.done:
+		return false
+	case <-timer.C:
+		return c.isCurrentPlay(seq)
+	}
+}
+
 // Play starts playback of v using the active socket or launches mpv directly.
 // The latest request cancels earlier preparation and replaces playback once its target is ready to load.
 func (c *IPCClient) Play(ctx context.Context, v model.Video, mode string) error {
@@ -331,6 +380,7 @@ func (c *IPCClient) playWithResume(ctx context.Context, v model.Video, mode stri
 		prevCancel()
 	}
 
+	c.resetPlayLoadedGate(seq)
 	c.clearSponsorBlockState(seq)
 	c.clearDirectStreamFallback(0)
 
@@ -619,6 +669,7 @@ func (c *IPCClient) WarmUp() {
 		Quality:      opts.Quality,
 		Volume:       opts.Volume,
 		Speed:        opts.Speed,
+		AudioProfile: opts.AudioProfile,
 		FastPlayback: opts.FastPlayback,
 		YtdlpBin:     opts.YtdlpBin,
 		YtdlpArgs:    opts.YtdlpArgs,

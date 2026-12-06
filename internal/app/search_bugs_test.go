@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"strings"
 	"sync"
 	"testing"
@@ -284,5 +285,104 @@ func TestAudioProfileHotkeyAndNoShortsInSettingsUI(t *testing.T) {
 	}
 	if !foundCall {
 		t.Fatalf("expected FakeEngine.SetAudioProfile(direct), calls=%+v", eng.Calls())
+	}
+}
+
+type orderedPlayEnqueueEngine struct {
+	*player.FakeEngine
+	mu     sync.Mutex
+	events []string
+}
+
+func (e *orderedPlayEnqueueEngine) Play(ctx context.Context, v model.Video, mode string) error {
+	time.Sleep(40 * time.Millisecond)
+	e.mu.Lock()
+	e.events = append(e.events, "Play:"+v.ID)
+	e.mu.Unlock()
+	return e.FakeEngine.Play(ctx, v, mode)
+}
+
+func (e *orderedPlayEnqueueEngine) Enqueue(ctx context.Context, v model.Video) error {
+	e.mu.Lock()
+	e.events = append(e.events, "Enqueue:"+v.ID)
+	e.mu.Unlock()
+	return e.FakeEngine.Enqueue(ctx, v)
+}
+
+func runTeaCmdRecursive(t *testing.T, cmd tea.Cmd) {
+	t.Helper()
+	if cmd == nil {
+		return
+	}
+	msg := cmd()
+	switch m := msg.(type) {
+	case tea.BatchMsg:
+		var wg sync.WaitGroup
+		for _, sub := range m {
+			if sub == nil {
+				continue
+			}
+			wg.Add(1)
+			go func(c tea.Cmd) {
+				defer wg.Done()
+				runTeaCmdRecursive(t, c)
+			}(sub)
+		}
+		wg.Wait()
+	}
+}
+
+func TestPlayPlaylistTrackSerializesPlayBeforeEnqueue(t *testing.T) {
+	eng := &orderedPlayEnqueueEngine{FakeEngine: player.NewFakeEngine()}
+	s := NewState(Dependencies{Engine: eng})
+	defer s.Close()
+
+	s.View = ViewPlaylist
+	s.PlaylistVideos = []model.Video{
+		{ID: "pl1", Title: "Track 1"},
+		{ID: "pl2", Title: "Track 2"},
+		{ID: "pl3", Title: "Track 3"},
+	}
+	s.PlaylistIdx = 0
+
+	var cmd tea.Cmd
+	s, cmd = s.PlayPlaylistTrack("auto")
+	runTeaCmdRecursive(t, cmd)
+
+	eng.mu.Lock()
+	got := append([]string(nil), eng.events...)
+	eng.mu.Unlock()
+	want := []string{"Play:pl1", "Enqueue:pl2", "Enqueue:pl3"}
+	if len(got) != len(want) {
+		t.Fatalf("call order = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("call order[%d] = %q, want %q (all=%v)", i, got[i], want[i], got)
+		}
+	}
+}
+
+func TestHoverSelectionUpdatesPlaylistIdxInViewPlaylist(t *testing.T) {
+	s := NewState(Dependencies{})
+	defer s.Close()
+
+	s.View = ViewPlaylist
+	s.PlaylistVideos = []model.Video{
+		{ID: "p1", Title: "Track 1"},
+		{ID: "p2", Title: "Track 2"},
+		{ID: "p3", Title: "Track 3"},
+	}
+	s.PlaylistIdx = 0
+	s.SelectedIdx = 0
+
+	if changed := s.HoverSelection(2); !changed {
+		t.Fatal("expected HoverSelection(2) to return true")
+	}
+	if s.PlaylistIdx != 2 {
+		t.Fatalf("PlaylistIdx = %d, want 2", s.PlaylistIdx)
+	}
+	if s.SelectedIdx != 0 {
+		t.Fatalf("SelectedIdx = %d, want 0 (unchanged)", s.SelectedIdx)
 	}
 }

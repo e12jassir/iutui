@@ -545,7 +545,6 @@ func TestBuildMPVArgs_PerFileOptionScoping(t *testing.T) {
 
 func TestBuildMPVArgs_FastPlaybackExtractorArgsAndYtdlpArgs(t *testing.T) {
 	const noPlaylistRaw = "--ytdl-raw-options=no-playlist="
-	const androidAppend = "--ytdl-raw-options-append=extractor-args=youtube:player_client=android;player_skip=webpage,configs"
 	const hdAppend = "--ytdl-raw-options-append=extractor-args=youtube:player_skip=configs"
 
 	cases := []struct {
@@ -554,19 +553,19 @@ func TestBuildMPVArgs_FastPlaybackExtractorArgsAndYtdlpArgs(t *testing.T) {
 		want string
 	}{
 		{
-			name: "audio mode uses android webpage,configs skip",
+			name: "audio mode uses player_skip=configs",
 			opts: LaunchOpts{Mode: "audio", FastPlayback: true, URL: "https://www.youtube.com/watch?v=abc"},
-			want: androidAppend,
+			want: hdAppend,
 		},
 		{
-			name: "AudioOnly flag uses android webpage,configs skip",
+			name: "AudioOnly flag uses player_skip=configs",
 			opts: LaunchOpts{Mode: "window", AudioOnly: true, FastPlayback: true, URL: "https://www.youtube.com/watch?v=abc"},
-			want: androidAppend,
+			want: hdAppend,
 		},
 		{
-			name: "480p video uses android webpage,configs skip",
+			name: "480p video uses player_skip=configs",
 			opts: LaunchOpts{Mode: "window", Quality: 480, FastPlayback: true, URL: "https://www.youtube.com/watch?v=abc"},
-			want: androidAppend,
+			want: hdAppend,
 		},
 		{
 			name: "720p video uses player_skip=configs",

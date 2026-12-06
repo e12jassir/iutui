@@ -220,6 +220,10 @@ type IPCClient struct {
 	playFallback         playFallbackState
 	currentPath          string
 	playlistRecoveredVID string
+	playLoadedMu         sync.Mutex
+	playLoadedSeq        uint64
+	playLoadedCh         chan struct{}
+	requireLoadedForMix  bool
 
 	autoplay            atomic.Bool
 	fallbackMu          sync.RWMutex
@@ -468,6 +472,7 @@ func (c *IPCClient) handleLine(line []byte) {
 	case "playback-restart", "file-loaded":
 		c.clearDirectStreamFallback(0)
 		c.clearPlaylistFallbackRecovery()
+		c.markPlayLoaded()
 		if c.fadeDuration > 0 && c.pendingFadeIn.Swap(false) {
 			fseq, fctx := c.beginFade()
 			c.spawnFadeIn(fctx, fseq, c.fadeInDuration())
@@ -680,6 +685,7 @@ func (c *IPCClient) applyPropertyChange(name string, data any) {
 	if timePosUpdated {
 		if st.TimePos > 0 {
 			c.clearDirectStreamFallback(0)
+			c.markPlayLoaded()
 		}
 		c.markSponsorTimeObserved()
 		if !st.Paused && c.SponsorBlockEnabled() {
