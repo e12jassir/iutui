@@ -144,3 +144,29 @@ func TestStreamResolver_DiskCachePersistsAndReloadsUnexpired(t *testing.T) {
 		t.Fatalf("expected persisted video URL reloaded for matching quality, got (%+v, %v)", st, ok)
 	}
 }
+
+func TestAudioDiskCache_RejectsHLSPlaylists(t *testing.T) {
+	m3u8Body := append([]byte("#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n"), bytes.Repeat([]byte("#EXTINF:5.0,\nhttps://cdn.example.com/seg.ts\n"), 60)...)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/octet" {
+			w.Header().Set("Content-Type", "application/octet-stream")
+		} else {
+			w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+		}
+		_, _ = w.Write(m3u8Body)
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	cache := NewAudioDiskCache(dir, 10)
+	defer cache.Close()
+	_ = cache.downloadAndStore(context.Background(), "hlsTrack001", srv.URL+"/index.m3u8")
+	_ = cache.downloadAndStore(context.Background(), "hlsTrack002", srv.URL+"/octet")
+
+	if p, ok := cache.Lookup("hlsTrack001"); ok {
+		t.Fatalf("AudioDiskCache must never persist HLS .m3u8 playlist as permanent audio file, got %q", p)
+	}
+	if p, ok := cache.Lookup("hlsTrack002"); ok {
+		t.Fatalf("AudioDiskCache must reject #EXTM3U payloads even with generic Content-Type, got %q", p)
+	}
+}

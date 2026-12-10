@@ -493,6 +493,7 @@ func runTUI(paths platform.Paths) error {
 	eng := player.NewIPCClient(
 		player.WithSocketPath(paths.SocketPath),
 		player.WithCacheDir(paths.CacheDir, cfg.AudioCacheMB),
+		player.WithInnerTubeResolver(true),
 		player.WithRadioClient(player.NewRadioClient(player.WithRadioCookiesPath(cookieJar))),
 		player.WithLaunchDefaults(player.LaunchOpts{
 			Mode:          cfg.DefaultMode,
@@ -869,6 +870,64 @@ func runTUI(paths platform.Paths) error {
 	return err
 }
 
+func stopExistingSocketMPV(socketPath string) {
+	sock := strings.TrimSpace(socketPath)
+	if sock == "" {
+		return
+	}
+	if _, err := os.Stat(sock); err != nil {
+		return
+	}
+	c := player.NewIPCClient(player.WithSocketPath(sock))
+	c.CleanupOrphanSocket()
+	_ = c.Close()
+	deadline := time.Now().Add(300 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(sock); os.IsNotExist(err) {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+}
+
+func resolveDirectCLIStream(cfg config.Config, paths platform.Paths, cookieJar, targetURL string, allowPlaylist bool, mode string) (playURL, audioFile, title string) {
+	playURL = targetURL
+	if allowPlaylist {
+		return playURL, "", ""
+	}
+	vid := player.ExtractYouTubeID(targetURL)
+	if vid == "" {
+		return playURL, "", ""
+	}
+	wantAudio := mode == "audio"
+	if wantAudio && paths.CacheDir != "" && cfg.AudioCacheMB > 0 {
+		ac := player.NewAudioDiskCache(filepath.Join(paths.CacheDir, "audio"), cfg.AudioCacheMB)
+		if localPath, ok := ac.Lookup(vid); ok {
+			ac.Close()
+			return localPath, "", ""
+		}
+		ac.Close()
+	}
+	r := player.NewStreamResolver(cfg.YtdlpBin, cfg.Quality)
+	r.SetCookieJar(cookieJar)
+	r.SetExtraArgs(cfg.YtdlpArgs)
+	if paths.CacheDir != "" {
+		r.SetDiskCachePath(filepath.Join(paths.CacheDir, "streams.json"))
+	}
+	r.EnableInnerTube()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if st, ok := r.WaitOrGetForMode(ctx, vid, wantAudio, 10*time.Second); ok {
+		if wantAudio && st.AudioURL != "" {
+			return st.AudioURL, "", st.Title
+		}
+		if !wantAudio && st.VideoURL != "" {
+			return st.VideoURL, st.AudioURL, st.Title
+		}
+	}
+	return playURL, "", ""
+}
+
 func runQuickSelector(paths platform.Paths) error {
 	if err := checkRequiredDeps("mpv", "yt-dlp"); err != nil {
 		return err
@@ -895,15 +954,24 @@ func runQuickSelector(paths platform.Paths) error {
 		return err
 	}
 	targetURL, allowPlaylist, _ := model.BuildTargetURL(chosen.ID, false)
+	playURL, audioFile, resolvedTitle := resolveDirectCLIStream(cfg, paths, cookieJar, targetURL, allowPlaylist, cfg.DefaultMode)
+	title := chosen.Title
+	if title == "" {
+		title = resolvedTitle
+	}
+	stopExistingSocketMPV(paths.SocketPath)
 	return player.LaunchMPV("mpv", player.LaunchOpts{
 		VideoID:       chosen.ID,
-		URL:           targetURL,
+		Title:         title,
+		URL:           playURL,
+		AudioFile:     audioFile,
 		AllowPlaylist: allowPlaylist,
 		Mode:          cfg.DefaultMode,
 		SocketPath:    paths.SocketPath,
 		Quality:       cfg.Quality,
 		Volume:        cfg.AudioVolume,
 		Speed:         cfg.Speed,
+		AudioProfile:  cfg.AudioProfile,
 		CookieJarPath: cookieJar,
 		YtdlpBin:      cfg.YtdlpBin,
 		YtdlpArgs:     cfg.YtdlpArgs,
@@ -936,15 +1004,20 @@ func newPlayCmd() *cobra.Command {
 			}
 
 			targetURL, allowPlaylist := resolvePlayTarget(args[0], mixMode)
+			playURL, audioFile, title := resolveDirectCLIStream(cfg, paths, cookieJar, targetURL, allowPlaylist, mode)
+			stopExistingSocketMPV(paths.SocketPath)
 
 			return player.LaunchMPV("mpv", player.LaunchOpts{
-				URL:           targetURL,
+				Title:         title,
+				URL:           playURL,
+				AudioFile:     audioFile,
 				AllowPlaylist: allowPlaylist,
 				Mode:          mode,
 				SocketPath:    paths.SocketPath,
 				Quality:       cfg.Quality,
 				Volume:        cfg.AudioVolume,
 				Speed:         cfg.Speed,
+				AudioProfile:  cfg.AudioProfile,
 				CookieJarPath: cookieJar,
 				YtdlpBin:      cfg.YtdlpBin,
 				YtdlpArgs:     cfg.YtdlpArgs,

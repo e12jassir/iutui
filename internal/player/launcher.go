@@ -5,6 +5,7 @@ import (
 	"math"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -39,7 +40,8 @@ type LaunchOpts struct {
 func BuildMPVArgs(opts LaunchOpts) []string {
 	var args []string
 	if opts.FastPlayback {
-		// Cap forward/backward demuxer buffers so mpv does not pre-fetch 150+ MiB ahead per track.
+		// Cap forward/backward demuxer buffers so mpv does not pre-fetch 150+ MiB ahead per track,
+		// and enable persistent HTTP + file/https protocol whitelist for local cached VOD .m3u8 playlists.
 		args = append(args,
 			"--hwdec=auto-safe",
 			"--really-quiet",
@@ -48,6 +50,7 @@ func BuildMPVArgs(opts LaunchOpts) []string {
 			"--demuxer-readahead-secs=3",
 			"--demuxer-max-bytes=24MiB",
 			"--demuxer-max-back-bytes=8MiB",
+			"--demuxer-lavf-o-append=http_persistent=1,protocol_whitelist=[file,http,https,tcp,tls,crypto]",
 		)
 	}
 
@@ -118,7 +121,7 @@ func BuildMPVArgs(opts LaunchOpts) []string {
 	if opts.FastPlayback && !opts.AllowPlaylist {
 		args = append(args,
 			"--ytdl-raw-options=no-playlist=",
-			"--ytdl-raw-options-append=extractor-args="+fastHDExtractorArgs,
+			"--ytdl-raw-options-append=extractor-args="+fastVisionOSExtractorArgs,
 		)
 	} else if opts.CookieJarPath != "" {
 		args = append(args, "--ytdl-raw-options=cookies="+opts.CookieJarPath+","+playlistOpt)
@@ -190,6 +193,9 @@ func appendYtdlpRawArgs(args []string, ytdlpArgs []string) []string {
 func StartMPVProcess(mpvBin string, opts LaunchOpts) (*os.Process, error) {
 	if mpvBin == "" {
 		mpvBin = "mpv"
+	}
+	if strings.TrimSpace(opts.SocketPath) != "" {
+		_ = os.MkdirAll(filepath.Dir(opts.SocketPath), 0o700)
 	}
 
 	cmd := exec.Command(mpvBin, BuildMPVArgs(opts)...)

@@ -187,6 +187,24 @@ func (c *IPCClient) spawnEndOfTrackFade(fctx context.Context, seq uint64, startD
 	}()
 }
 
+func (c *IPCClient) ensureAudibleGain() {
+	if c.fadeDuration <= 0 {
+		return
+	}
+	if c.pendingFadeIn.Swap(false) {
+		fseq, fctx := c.beginFade()
+		c.spawnFadeIn(fctx, fseq, c.fadeInDuration())
+		return
+	}
+	c.fadeMu.Lock()
+	needRestore := !c.fadingIn && c.endFadeTrack == "" && c.fadeGain < -0.5
+	c.fadeMu.Unlock()
+	if needRestore {
+		fseq, fctx := c.beginFade()
+		c.spawnFadeIn(fctx, fseq, c.fadeInDuration())
+	}
+}
+
 func (c *IPCClient) scheduleFadeInSafety(seq uint64, wait time.Duration) {
 	if wait <= 0 {
 		return

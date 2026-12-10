@@ -5257,3 +5257,75 @@ sleep 2
 		t.Fatalf("expected WarmUp mpv args to contain --audio-pitch-correction=yes, got:\n%s", got)
 	}
 }
+
+func TestIPCClient_DirectStreamFallbackRestoresVolumeGainAfterSafetyTimer(t *testing.T) {
+	var (
+		mu       sync.Mutex
+		lastGain float64
+		loadCnt  int
+	)
+	var srv *testMPVServer
+	srv = startTestMPVServer(t, func(conn net.Conn, cmd []any, reqID int64) {
+		if len(cmd) >= 3 && cmd[0] == "set_property" && cmd[1] == "volume-gain" {
+			if g, ok := toFloat64(cmd[2]); ok {
+				mu.Lock()
+				lastGain = g
+				mu.Unlock()
+			}
+		}
+		_ = srv.SendJSON(conn, map[string]any{"error": "success", "request_id": reqID})
+		if len(cmd) >= 2 && cmd[0] == "loadfile" {
+			mu.Lock()
+			loadCnt++
+			n := loadCnt
+			mu.Unlock()
+			if n == 2 {
+				// Fallback watch URL loaded AFTER safety timer already consumed pendingFadeIn.
+				go func() {
+					time.Sleep(30 * time.Millisecond)
+					_ = srv.SendJSON(conn, map[string]any{"event": "file-loaded"})
+					_ = srv.SendJSON(conn, map[string]any{"event": "playback-restart"})
+				}()
+			}
+		}
+	})
+
+	bin := writeFakeYTDLP(t, "printf 'https://cdn.example.com/stale-403.webm\\n'")
+	client := NewIPCClient(
+		WithSocketPath(srv.sockPath),
+		WithFadeDuration(20*time.Millisecond),
+		WithLaunchDefaults(LaunchOpts{
+			Mode:         "audio",
+			AudioOnly:    true,
+			FastPlayback: true,
+			YtdlpBin:     bin,
+		}),
+	)
+	defer client.Close()
+
+	conn := <-srv.accepts
+	if err := client.Play(context.Background(), model.Video{ID: "SxbabW-t66I", Title: "Adios"}, "audio"); err != nil {
+		t.Fatalf("Play failed: %v", err)
+	}
+
+	// Wait past scheduleFadeInSafety (200ms) BEFORE the primary stream fails with end-file reason=error,
+	// then lower lastGain via an interrupted fade / -42dB floor and emit end-file error to trigger fallback.
+	time.Sleep(240 * time.Millisecond)
+	client.setGainBestEffort(context.Background(), fadeFloorDB)
+	_ = srv.SendJSON(conn, map[string]any{"event": "end-file", "reason": "error"})
+
+	deadline := time.Now().Add(1500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		g := lastGain
+		cnt := loadCnt
+		mu.Unlock()
+		if cnt >= 2 && math.Abs(g) < 0.05 {
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	mu.Lock()
+	t.Fatalf("expected fallback playback to restore volume-gain to 0.0 dB (not stuck muted), loadCnt=%d lastGain=%.2f", loadCnt, lastGain)
+	mu.Unlock()
+}

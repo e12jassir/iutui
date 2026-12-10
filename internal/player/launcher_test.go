@@ -187,7 +187,7 @@ func TestBuildMPVArgs_OptionsAndFlagInjection(t *testing.T) {
 			},
 		},
 		{
-			name: "fast playback adds warm flags, no-playlist, and skip configs extractor args",
+			name: "fast playback adds warm flags, no-playlist, and visionos extractor args",
 			opts: LaunchOpts{
 				URL:          "https://www.youtube.com/watch?v=abc123",
 				Mode:         "window",
@@ -202,13 +202,14 @@ func TestBuildMPVArgs_OptionsAndFlagInjection(t *testing.T) {
 				"--demuxer-readahead-secs=3",
 				"--demuxer-max-bytes=24MiB",
 				"--demuxer-max-back-bytes=8MiB",
+				"--demuxer-lavf-o-append=http_persistent=1,protocol_whitelist=[file,http,https,tcp,tls,crypto]",
 				"--input-ipc-server=/tmp/yt-1000/mpv.sock",
 				"--idle=yes",
 				"--keep-open=no",
 				"--force-window=immediate",
 				"--ytdl-format=bestvideo+bestaudio/best",
 				"--ytdl-raw-options=no-playlist=",
-				"--ytdl-raw-options-append=extractor-args=youtube:player_skip=configs",
+				"--ytdl-raw-options-append=extractor-args=youtube:player_client=visionos,web_embedded",
 				"--",
 				"https://www.youtube.com/watch?v=abc123",
 			},
@@ -229,10 +230,11 @@ func TestBuildMPVArgs_OptionsAndFlagInjection(t *testing.T) {
 				"--demuxer-readahead-secs=3",
 				"--demuxer-max-bytes=24MiB",
 				"--demuxer-max-back-bytes=8MiB",
+				"--demuxer-lavf-o-append=http_persistent=1,protocol_whitelist=[file,http,https,tcp,tls,crypto]",
 				"--force-window=immediate",
 				"--ytdl-format=bestvideo+bestaudio/best",
 				"--ytdl-raw-options=no-playlist=",
-				"--ytdl-raw-options-append=extractor-args=youtube:player_skip=configs",
+				"--ytdl-raw-options-append=extractor-args=youtube:player_client=visionos,web_embedded",
 				"--",
 				"https://www.youtube.com/watch?v=abc123",
 			},
@@ -254,6 +256,7 @@ func TestBuildMPVArgs_OptionsAndFlagInjection(t *testing.T) {
 				"--demuxer-readahead-secs=3",
 				"--demuxer-max-bytes=24MiB",
 				"--demuxer-max-back-bytes=8MiB",
+				"--demuxer-lavf-o-append=http_persistent=1,protocol_whitelist=[file,http,https,tcp,tls,crypto]",
 				"--force-window=immediate",
 				"--ytdl-format=bestvideo+bestaudio/best",
 				"--ytdl-raw-options=cookies=/tmp/cookies.txt,yes-playlist=",
@@ -277,6 +280,7 @@ func TestBuildMPVArgs_OptionsAndFlagInjection(t *testing.T) {
 				"--demuxer-readahead-secs=3",
 				"--demuxer-max-bytes=24MiB",
 				"--demuxer-max-back-bytes=8MiB",
+				"--demuxer-lavf-o-append=http_persistent=1,protocol_whitelist=[file,http,https,tcp,tls,crypto]",
 				"--force-window=immediate",
 				"--ytdl-format=bestvideo+bestaudio/best",
 				"--ytdl-raw-options=yes-playlist=",
@@ -545,7 +549,7 @@ func TestBuildMPVArgs_PerFileOptionScoping(t *testing.T) {
 
 func TestBuildMPVArgs_FastPlaybackExtractorArgsAndYtdlpArgs(t *testing.T) {
 	const noPlaylistRaw = "--ytdl-raw-options=no-playlist="
-	const hdAppend = "--ytdl-raw-options-append=extractor-args=youtube:player_skip=configs"
+	const visionosAppend = "--ytdl-raw-options-append=extractor-args=youtube:player_client=visionos,web_embedded"
 
 	cases := []struct {
 		name string
@@ -553,29 +557,29 @@ func TestBuildMPVArgs_FastPlaybackExtractorArgsAndYtdlpArgs(t *testing.T) {
 		want string
 	}{
 		{
-			name: "audio mode uses player_skip=configs",
+			name: "audio mode uses visionos,web_embedded without player_skip=configs",
 			opts: LaunchOpts{Mode: "audio", FastPlayback: true, URL: "https://www.youtube.com/watch?v=abc"},
-			want: hdAppend,
+			want: visionosAppend,
 		},
 		{
-			name: "AudioOnly flag uses player_skip=configs",
+			name: "AudioOnly flag uses visionos,web_embedded without player_skip=configs",
 			opts: LaunchOpts{Mode: "window", AudioOnly: true, FastPlayback: true, URL: "https://www.youtube.com/watch?v=abc"},
-			want: hdAppend,
+			want: visionosAppend,
 		},
 		{
-			name: "480p video uses player_skip=configs",
+			name: "480p video uses visionos,web_embedded without player_skip=configs",
 			opts: LaunchOpts{Mode: "window", Quality: 480, FastPlayback: true, URL: "https://www.youtube.com/watch?v=abc"},
-			want: hdAppend,
+			want: visionosAppend,
 		},
 		{
-			name: "720p video uses player_skip=configs",
+			name: "720p video uses visionos,web_embedded without player_skip=configs",
 			opts: LaunchOpts{Mode: "window", Quality: 720, FastPlayback: true, URL: "https://www.youtube.com/watch?v=abc"},
-			want: hdAppend,
+			want: visionosAppend,
 		},
 		{
-			name: "1080p video uses player_skip=configs",
+			name: "1080p video uses visionos,web_embedded without player_skip=configs",
 			opts: LaunchOpts{Mode: "window", Quality: 1080, FastPlayback: true, URL: "https://www.youtube.com/watch?v=abc"},
-			want: hdAppend,
+			want: visionosAppend,
 		},
 	}
 
@@ -587,6 +591,11 @@ func TestBuildMPVArgs_FastPlaybackExtractorArgsAndYtdlpArgs(t *testing.T) {
 			}
 			if !slices.Contains(got, tc.want) {
 				t.Fatalf("BuildMPVArgs() = %v, want %q", got, tc.want)
+			}
+			for _, arg := range got {
+				if strings.Contains(arg, "player_skip=configs") {
+					t.Fatalf("BuildMPVArgs() emitted broken yt-dlp 2026.12+ player_skip=configs flag: %v", got)
+				}
 			}
 		})
 	}

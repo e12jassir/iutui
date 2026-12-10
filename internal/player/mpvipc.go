@@ -27,6 +27,18 @@ var (
 	ErrClientClosed = errors.New("mpv ipc client closed")
 )
 
+func isRawStreamMediaTitle(s string) bool {
+	lower := strings.ToLower(strings.TrimSpace(s))
+	return lower == "" ||
+		strings.HasPrefix(lower, "videoplayback") ||
+		strings.HasPrefix(lower, "http://") ||
+		strings.HasPrefix(lower, "https://") ||
+		strings.Contains(lower, "&sparams=") ||
+		strings.Contains(lower, "&sig=") ||
+		strings.Contains(lower, "rqh=1&") ||
+		strings.HasSuffix(lower, ".m3u8")
+}
+
 var observedProperties = []string{
 	"time-pos",
 	"duration",
@@ -160,6 +172,14 @@ func WithCacheDir(cacheDir string, audioCacheMB int) IPCOption {
 	}
 }
 
+// WithInnerTubeResolver enables or disables the sub-second pure-Go VISIONOS HLS
+// stream resolver fast path (bypassing Python/Deno subprocess startup).
+func WithInnerTubeResolver(enabled bool) IPCOption {
+	return func(c *IPCClient) {
+		c.enableInnerTubeResolver = enabled
+	}
+}
+
 // Chapter represents a single playback chapter marker reported by mpv.
 type Chapter struct {
 	Title string  `json:"title"`
@@ -183,20 +203,21 @@ type ipcMessage struct {
 
 // IPCClient implements Engine over a persistent mpv JSON IPC UNIX domain socket.
 type IPCClient struct {
-	socketFinder     func() string
-	initialBackoff   time.Duration
-	maxBackoff       time.Duration
-	cmdTimeout       time.Duration
-	launchMu         sync.RWMutex
-	launchDefaults   LaunchOpts
-	lastVideo        model.Video
-	lastMode         string
-	resolver         *StreamResolver
-	streamCachePath  string
-	audioCache       *AudioDiskCache
-	playlistCache    *PlaylistDiskCache
-	prefetchLimitSet bool
-	prefetchLimit    int
+	socketFinder            func() string
+	initialBackoff          time.Duration
+	maxBackoff              time.Duration
+	cmdTimeout              time.Duration
+	launchMu                sync.RWMutex
+	launchDefaults          LaunchOpts
+	lastVideo               model.Video
+	lastMode                string
+	resolver                *StreamResolver
+	enableInnerTubeResolver bool
+	streamCachePath         string
+	audioCache              *AudioDiskCache
+	playlistCache           *PlaylistDiskCache
+	prefetchLimitSet        bool
+	prefetchLimit           int
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -291,7 +312,7 @@ func NewIPCClient(opts ...IPCOption) *IPCClient {
 		initialBackoff:  100 * time.Millisecond,
 		maxBackoff:      5 * time.Second,
 		cmdTimeout:      2 * time.Second,
-		fadeDuration:    180 * time.Millisecond,
+		fadeDuration:    90 * time.Millisecond,
 		sbClient:        NewSponsorBlockClient(),
 		nowFn:           time.Now,
 		ctx:             ctx,
@@ -316,6 +337,9 @@ func NewIPCClient(opts ...IPCOption) *IPCClient {
 	}
 	if c.streamCachePath != "" && c.resolver != nil {
 		c.resolver.SetDiskCachePath(c.streamCachePath)
+	}
+	if c.enableInnerTubeResolver && c.resolver != nil {
+		c.resolver.EnableInnerTube()
 	}
 	if c.radioClient != nil && strings.TrimSpace(c.launchDefaults.CookieJarPath) != "" {
 		c.radioClient.SetCookiesPath(c.launchDefaults.CookieJarPath)
@@ -473,10 +497,7 @@ func (c *IPCClient) handleLine(line []byte) {
 		c.clearDirectStreamFallback(0)
 		c.clearPlaylistFallbackRecovery()
 		c.markPlayLoaded()
-		if c.fadeDuration > 0 && c.pendingFadeIn.Swap(false) {
-			fseq, fctx := c.beginFade()
-			c.spawnFadeIn(fctx, fseq, c.fadeInDuration())
-		}
+		c.ensureAudibleGain()
 	case "end-file":
 		c.fadeMu.Lock()
 		c.endFadeTrack = ""
@@ -492,11 +513,19 @@ func (c *IPCClient) handleLine(line []byte) {
 				c.spawnDirectStreamFallback(fb)
 			} else if vid := c.takePlaylistDirectStreamFallback(st.VideoID); vid != "" {
 				c.spawnPlaylistDirectStreamFallback(vid)
+			} else if c.fadeDuration > 0 && !c.pendingFadeIn.Load() && !st.Paused && gain < -0.5 {
+				fseq, fctx := c.beginFade()
+				c.spawnFadeIn(fctx, fseq, c.fadeInDuration())
 			}
 		} else if msg.Reason == "eof" {
 			c.clearSponsorBlockState(0)
 			c.spawnClearForcedTitle()
-		} else if c.fadeDuration > 0 && !c.pendingFadeIn.Load() && !st.Paused && gain < -1.0 {
+			if c.fadeDuration > 0 && !c.pendingFadeIn.Load() && !st.Paused && gain < -0.5 {
+				c.pendingFadeIn.Store(true)
+				fseq, _ := c.beginFade()
+				c.scheduleFadeInSafety(fseq, max(200*time.Millisecond, 6*c.fadeDuration))
+			}
+		} else if c.fadeDuration > 0 && !c.pendingFadeIn.Load() && !st.Paused && gain < -0.5 {
 			fseq, fctx := c.beginFade()
 			c.spawnFadeIn(fctx, fseq, c.fadeInDuration())
 		}
@@ -563,7 +592,7 @@ func (c *IPCClient) applyPropertyChange(name string, data any) {
 	case "media-title":
 		if s, ok := data.(string); ok {
 			trimmed := strings.TrimSpace(s)
-			if trimmed != "" && !strings.HasPrefix(trimmed, "videoplayback") && !strings.HasPrefix(trimmed, "http") {
+			if !isRawStreamMediaTitle(trimmed) {
 				if display, okMeta := c.lookupDisplayTitle(c.status.VideoID); okMeta && display != "" {
 					if c.status.Title != display {
 						c.status.Title = display
@@ -692,10 +721,7 @@ func (c *IPCClient) applyPropertyChange(name string, data any) {
 			c.checkAndSkipSponsorSegment(st.TimePos)
 		}
 		if st.TimePos > 0 && !st.Paused && c.fadeDuration > 0 {
-			if c.pendingFadeIn.Swap(false) {
-				fseq, fctx := c.beginFade()
-				c.spawnFadeIn(fctx, fseq, c.fadeInDuration())
-			}
+			c.ensureAudibleGain()
 			if !st.LoopFile && st.Duration > 15 && st.PlaylistCount > 1 {
 				rem := st.Duration - st.TimePos
 				if rem > 0.15 && rem <= 2.0 {

@@ -1,6 +1,8 @@
 package player
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -64,6 +66,36 @@ func NewAudioDiskCache(dir string, maxMB int) *AudioDiskCache {
 	}
 }
 
+func isHLSPlaylistURL(rawURL string) bool {
+	lower := strings.ToLower(strings.TrimSpace(rawURL))
+	if lower == "" {
+		return false
+	}
+	if strings.Contains(lower, "/hls_playlist/") || strings.Contains(lower, "/hls_variant/") {
+		return true
+	}
+	if u, err := url.Parse(lower); err == nil {
+		if strings.HasSuffix(u.Path, ".m3u8") || strings.HasSuffix(u.Path, ".m3u") {
+			return true
+		}
+		mime := u.Query().Get("mime")
+		if strings.Contains(mime, "mpegurl") {
+			return true
+		}
+	}
+	return strings.HasSuffix(lower, ".m3u8") || strings.HasSuffix(lower, ".m3u")
+}
+
+func isHLSContentType(contentType string) bool {
+	ct := strings.ToLower(strings.TrimSpace(contentType))
+	return strings.Contains(ct, "mpegurl") || strings.Contains(ct, "x-mpegurl")
+}
+
+func hasHLSHeader(prefix []byte) bool {
+	trimmed := bytes.TrimSpace(prefix)
+	return bytes.HasPrefix(trimmed, []byte("#EXTM3U"))
+}
+
 // Lookup returns the cached local audio file path for videoID if present and valid,
 // updating its modification time to keep frequently played tracks fresh in the LRU.
 func (c *AudioDiskCache) Lookup(videoID string) (string, bool) {
@@ -80,6 +112,15 @@ func (c *AudioDiskCache) Lookup(videoID string) (string, bool) {
 		if err != nil || info.IsDir() || info.Size() < minAudioCacheFileBytes {
 			continue
 		}
+		if f, ferr := os.Open(p); ferr == nil {
+			var hdr [16]byte
+			n, _ := f.Read(hdr[:])
+			_ = f.Close()
+			if hasHLSHeader(hdr[:n]) {
+				_ = os.Remove(p)
+				continue
+			}
+		}
 		now := time.Now()
 		_ = os.Chtimes(p, now, now)
 		return p, true
@@ -95,7 +136,7 @@ func (c *AudioDiskCache) CacheAsync(parentCtx context.Context, videoID, streamUR
 	}
 	vid := sanitizeCacheVideoID(videoID)
 	rawURL := strings.TrimSpace(streamURL)
-	if vid == "" || (!strings.HasPrefix(rawURL, "http://") && !strings.HasPrefix(rawURL, "https://")) {
+	if vid == "" || (!strings.HasPrefix(rawURL, "http://") && !strings.HasPrefix(rawURL, "https://")) || isHLSPlaylistURL(rawURL) {
 		return
 	}
 	if _, ok := c.Lookup(vid); ok {
@@ -155,6 +196,9 @@ func (c *AudioDiskCache) Close() {
 }
 
 func (c *AudioDiskCache) downloadAndStore(ctx context.Context, vid, rawURL string) error {
+	if isHLSPlaylistURL(rawURL) {
+		return nil
+	}
 	if err := os.MkdirAll(c.dir, 0o700); err != nil {
 		return err
 	}
@@ -172,7 +216,15 @@ func (c *AudioDiskCache) downloadAndStore(ctx context.Context, vid, rawURL strin
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
 		return io.ErrUnexpectedEOF
 	}
+	if isHLSContentType(resp.Header.Get("Content-Type")) {
+		return nil
+	}
 	if c.maxFileBytes > 0 && resp.ContentLength > c.maxFileBytes {
+		return nil
+	}
+
+	br := bufio.NewReaderSize(resp.Body, 32*1024)
+	if peek, _ := br.Peek(16); hasHLSHeader(peek) {
 		return nil
 	}
 
@@ -189,9 +241,9 @@ func (c *AudioDiskCache) downloadAndStore(ctx context.Context, vid, rawURL strin
 		}
 	}()
 
-	var r io.Reader = resp.Body
+	var r io.Reader = br
 	if c.maxFileBytes > 0 {
-		r = io.LimitReader(resp.Body, c.maxFileBytes+1)
+		r = io.LimitReader(br, c.maxFileBytes+1)
 	}
 	n, copyErr := io.Copy(tmpFile, r)
 	if copyErr != nil || n < minAudioCacheFileBytes || (c.maxFileBytes > 0 && n > c.maxFileBytes) {
@@ -276,7 +328,7 @@ func detectAudioCacheExt(contentType, rawURL string) string {
 		return ".opus"
 	case strings.Contains(ct, "ogg"):
 		return ".ogg"
-	case strings.Contains(ct, "mpeg"), strings.Contains(ct, "mp3"):
+	case strings.Contains(ct, "audio/mpeg"), strings.Contains(ct, "mp3"):
 		return ".mp3"
 	case strings.Contains(ct, "video/mp4"):
 		return ".mp4"

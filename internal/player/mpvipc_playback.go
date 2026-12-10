@@ -12,7 +12,7 @@ import (
 	"github.com/e12jassir/iutui/internal/platform"
 )
 
-const streamWaitTimeout = 9000 * time.Millisecond
+const streamWaitTimeout = 11000 * time.Millisecond
 
 type resolvedPlayTarget struct {
 	targetURL           string
@@ -162,6 +162,11 @@ func (c *IPCClient) spawnPlaylistDirectStreamFallback(vid string) {
 			_, _ = c.sendCommand(cmdCtx, "set_property", "playlist-pos", failedIdx)
 			_, _ = c.sendCommand(cmdCtx, "set_property", "pause", false)
 			c.playlistOpMu.Unlock()
+			if c.fadeDuration > 0 {
+				c.pendingFadeIn.Store(true)
+				fseq, _ := c.beginFade()
+				c.scheduleFadeInSafety(fseq, max(200*time.Millisecond, 6*c.fadeDuration))
+			}
 			return
 		}
 		c.playlistOpMu.Unlock()
@@ -172,6 +177,11 @@ func (c *IPCClient) spawnPlaylistDirectStreamFallback(vid string) {
 		}
 		if err == nil && c.ctx.Err() == nil && c.isConnected() {
 			_, _ = c.sendCommand(cmdCtx, "set_property", "pause", false)
+			if c.fadeDuration > 0 {
+				c.pendingFadeIn.Store(true)
+				fseq, _ := c.beginFade()
+				c.scheduleFadeInSafety(fseq, max(200*time.Millisecond, 6*c.fadeDuration))
+			}
 		}
 	}()
 }
@@ -245,6 +255,11 @@ func (c *IPCClient) spawnDirectStreamFallback(fb playFallbackState) {
 		}
 		if err == nil && c.isCurrentPlay(fb.seq) {
 			_, _ = c.sendCommand(cmdCtx, "set_property", "pause", false)
+			if c.fadeDuration > 0 {
+				c.pendingFadeIn.Store(true)
+				fseq, _ := c.beginFade()
+				c.scheduleFadeInSafety(fseq, max(200*time.Millisecond, 6*c.fadeDuration))
+			}
 		}
 		cancel()
 		c.step3Mu.Unlock()
@@ -663,16 +678,17 @@ func (c *IPCClient) WarmUp() {
 	_ = os.MkdirAll(filepath.Dir(opts.SocketPath), 0o700)
 	_ = os.Remove(opts.SocketPath)
 	warmOpts := LaunchOpts{
-		SocketPath:   opts.SocketPath,
-		AudioOnly:    true,
-		Mode:         "audio",
-		Quality:      opts.Quality,
-		Volume:       opts.Volume,
-		Speed:        opts.Speed,
-		AudioProfile: opts.AudioProfile,
-		FastPlayback: opts.FastPlayback,
-		YtdlpBin:     opts.YtdlpBin,
-		YtdlpArgs:    opts.YtdlpArgs,
+		SocketPath:    opts.SocketPath,
+		AudioOnly:     true,
+		Mode:          "audio",
+		Quality:       opts.Quality,
+		Volume:        opts.Volume,
+		Speed:         opts.Speed,
+		AudioProfile:  opts.AudioProfile,
+		CookieJarPath: opts.CookieJarPath,
+		FastPlayback:  opts.FastPlayback,
+		YtdlpBin:      opts.YtdlpBin,
+		YtdlpArgs:     opts.YtdlpArgs,
 	}
 	proc, err := StartMPVProcess("mpv", warmOpts)
 	if err != nil {

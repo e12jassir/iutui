@@ -96,7 +96,7 @@ For direct audio-only playback from the shell, run `iutui play -a '<youtube-url>
 
 <br />
 
-Single-video playback resolves through a cookieless path (`player_skip=configs` for HD/4K and `player_client=android;player_skip=webpage,configs` for <=480p/audio) paired with asynchronous lookahead prefetching and bounded LRU disk caches. The UI runs inside a single static Go binary built with Bubble Tea and Lip Gloss, keeping the `mpv` demuxer cache bounded to `24 MiB` and leaving zero Python or Node runtime processes behind.
+Single-video playback resolves through a pure-Go HTTP/2 `VISIONOS` InnerTube HLS fast path (with JS-less `visionos,web_embedded` `yt-dlp` fallback) paired with asynchronous lookahead prefetching and bounded LRU disk caches. The UI runs inside a single static Go binary built with Bubble Tea and Lip Gloss, keeping the `mpv` demuxer cache bounded to `24 MiB` and leaving zero Python or Node runtime processes behind.
 
 ## Capabilities
 

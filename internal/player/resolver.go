@@ -7,41 +7,54 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/e12jassir/iutui/internal/innertube"
 	"github.com/e12jassir/iutui/internal/model"
 	"github.com/e12jassir/iutui/internal/platform"
 )
 
 const (
-	streamCacheTTL            = 90 * time.Minute
-	maxStreamDiskEntries      = 200
-	streamResolveLimit        = 12 * time.Second
-	fastAndroidAttemptTimeout = 3500 * time.Millisecond
-	defaultPrefetchLimit      = 4
-	maxPrefetchLimit          = 8
-	defaultInnerTubePlayerURL = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false"
-	androidVRUserAgent        = "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
-	iosPlayerUserAgent        = "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
-	fastAndroidExtractorArgs  = "youtube:player_client=android;player_skip=webpage,configs"
-	fastHDExtractorArgs       = "youtube:player_skip=configs"
+	streamCacheTTL             = 90 * time.Minute
+	streamCacheVersion         = 2
+	maxStreamDiskEntries       = 200
+	streamResolveLimit         = 16 * time.Second
+	fastVisionOSAttemptTimeout = 6500 * time.Millisecond
+	visitorDataTTL             = 2 * time.Hour
+	defaultPrefetchLimit       = 4
+	maxPrefetchLimit           = 8
+	defaultInnerTubePlayerURL  = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false"
+	defaultInnerTubeGuideURL   = "https://www.youtube.com/youtubei/v1/guide?prettyPrint=false"
+	visionOSUserAgent          = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15"
+	androidVRUserAgent         = "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
+	iosPlayerUserAgent         = "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
+	fastVisionOSExtractorArgs  = "youtube:player_client=visionos,web_embedded"
 )
 
-// ResolvedStream holds pre-resolved direct CDN stream URLs from yt-dlp or InnerTube.
+// ResolvedStream holds pre-resolved direct CDN or HLS stream URLs from InnerTube or yt-dlp.
 type ResolvedStream struct {
 	VideoURL  string    `json:"video_url,omitempty"`
 	AudioURL  string    `json:"audio_url,omitempty"`
+	Title     string    `json:"title,omitempty"`
 	ExpiresAt time.Time `json:"expires_at"`
 }
 
 type persistedStreamCache struct {
-	Quality int                       `json:"quality"`
-	Video   map[string]ResolvedStream `json:"video,omitempty"`
-	Audio   map[string]ResolvedStream `json:"audio,omitempty"`
+	Version     int                       `json:"version"`
+	Quality     int                       `json:"quality"`
+	VisitorData string                    `json:"visitor_data,omitempty"`
+	VisitorExp  time.Time                 `json:"visitor_exp,omitempty"`
+	Video       map[string]ResolvedStream `json:"video,omitempty"`
+	Audio       map[string]ResolvedStream `json:"audio,omitempty"`
 }
 
 // StreamResolver asynchronously pre-resolves direct stream URLs for selected
@@ -54,12 +67,19 @@ type StreamResolver struct {
 	audioOnly       bool
 	prefetchLimit   int
 	diskCachePath   string
+	hlsCacheDir     string
 	generation      uint64
 	genCtx          context.Context
 	genCancel       context.CancelFunc
 	enableInnerTube bool
 	innerTubeURL    string
+	guideURL        string
 	httpClient      *http.Client
+
+	visitorMu      sync.Mutex
+	visitorData    string
+	visitorExp     time.Time
+	visitorRetryAt time.Time
 
 	mu               sync.RWMutex
 	cache            map[string]ResolvedStream
@@ -74,10 +94,9 @@ type StreamResolver struct {
 	sem              chan struct{}
 }
 
-// NewStreamResolver constructs a StreamResolver bounded to 4 concurrent background yt-dlp lookups.
-// Unauthenticated InnerTube stream resolution is disabled by default because YouTube returns
-// LOGIN_REQUIRED for ANDROID_VR and PO-Token-gated HTTP 403 CDN URLs for IOS; callers may
-// explicitly opt in via SetInnerTubeEndpoint (e.g. in tests).
+// NewStreamResolver constructs a StreamResolver bounded to 4 concurrent background lookups.
+// Call EnableInnerTube (or SetInnerTubeEndpoint in tests) to activate the sub-second pure-Go
+// VISIONOS HLS fast path over pooled HTTP/2 connections.
 func NewStreamResolver(ytdlpBin string, quality int) *StreamResolver {
 	if ytdlpBin == "" {
 		ytdlpBin = "yt-dlp"
@@ -91,7 +110,8 @@ func NewStreamResolver(ytdlpBin string, quality int) *StreamResolver {
 		genCancel:       genCancel,
 		enableInnerTube: false,
 		innerTubeURL:    defaultInnerTubePlayerURL,
-		httpClient:      &http.Client{Timeout: 5 * time.Second},
+		guideURL:        defaultInnerTubeGuideURL,
+		httpClient:      innertube.DefaultClient(),
 		cache:           make(map[string]ResolvedStream),
 		audioCache:      make(map[string]ResolvedStream),
 		inFlight:        make(map[string]bool),
@@ -103,6 +123,34 @@ func NewStreamResolver(ytdlpBin string, quality int) *StreamResolver {
 	}
 }
 
+func isUsableStreamTarget(target string) bool {
+	trimmed := strings.TrimSpace(target)
+	if trimmed == "" {
+		return false
+	}
+	if strings.HasPrefix(trimmed, "http://") || strings.HasPrefix(trimmed, "https://") {
+		return true
+	}
+	info, err := os.Stat(trimmed)
+	return err == nil && !info.IsDir() && info.Size() > 0
+}
+
+func isUsableResolvedStream(st ResolvedStream, now time.Time) bool {
+	if !now.Before(st.ExpiresAt) {
+		return false
+	}
+	if st.VideoURL == "" && st.AudioURL == "" {
+		return false
+	}
+	if st.VideoURL != "" && !isUsableStreamTarget(st.VideoURL) {
+		return false
+	}
+	if st.AudioURL != "" && !isUsableStreamTarget(st.AudioURL) {
+		return false
+	}
+	return true
+}
+
 // SetDiskCachePath enables lightweight JSON persistence of resolved stream URLs
 // across restarts, loading any unexpired entries from path immediately.
 func (r *StreamResolver) SetDiskCachePath(path string) {
@@ -110,8 +158,13 @@ func (r *StreamResolver) SetDiskCachePath(path string) {
 		return
 	}
 	trimmed := strings.TrimSpace(path)
+	hlsDir := ""
+	if trimmed != "" {
+		hlsDir = filepath.Join(filepath.Dir(trimmed), "hls")
+	}
 	r.mu.Lock()
 	r.diskCachePath = trimmed
+	r.hlsCacheDir = hlsDir
 	q := r.quality
 	r.mu.Unlock()
 	if trimmed == "" {
@@ -122,13 +175,21 @@ func (r *StreamResolver) SetDiskCachePath(path string) {
 		return
 	}
 	var loaded persistedStreamCache
-	if err := json.Unmarshal(raw, &loaded); err != nil {
+	if err := json.Unmarshal(raw, &loaded); err != nil || loaded.Version != streamCacheVersion {
 		return
 	}
 	now := time.Now()
+	if loaded.VisitorData != "" && now.Before(loaded.VisitorExp) {
+		r.visitorMu.Lock()
+		if r.visitorData == "" {
+			r.visitorData = loaded.VisitorData
+			r.visitorExp = loaded.VisitorExp
+		}
+		r.visitorMu.Unlock()
+	}
 	r.mu.Lock()
 	for id, st := range loaded.Audio {
-		if now.Before(st.ExpiresAt) && (st.AudioURL != "" || st.VideoURL != "") {
+		if isUsableResolvedStream(st, now) {
 			if _, exists := r.audioCache[id]; !exists {
 				r.audioCache[id] = st
 			}
@@ -136,7 +197,7 @@ func (r *StreamResolver) SetDiskCachePath(path string) {
 	}
 	if loaded.Quality == q {
 		for id, st := range loaded.Video {
-			if now.Before(st.ExpiresAt) && st.VideoURL != "" {
+			if st.VideoURL != "" && isUsableResolvedStream(st, now) {
 				if _, exists := r.cache[id]; !exists {
 					r.cache[id] = st
 				}
@@ -150,6 +211,11 @@ func (r *StreamResolver) persistDiskCache() {
 	if r == nil {
 		return
 	}
+	r.visitorMu.Lock()
+	vd := r.visitorData
+	vdExp := r.visitorExp
+	r.visitorMu.Unlock()
+
 	r.mu.RLock()
 	path := r.diskCachePath
 	if path == "" {
@@ -158,9 +224,14 @@ func (r *StreamResolver) persistDiskCache() {
 	}
 	now := time.Now()
 	snap := persistedStreamCache{
+		Version: streamCacheVersion,
 		Quality: r.quality,
 		Video:   make(map[string]ResolvedStream),
 		Audio:   make(map[string]ResolvedStream),
+	}
+	if vd != "" && now.Before(vdExp) {
+		snap.VisitorData = vd
+		snap.VisitorExp = vdExp
 	}
 	for id, st := range r.audioCache {
 		if now.Before(st.ExpiresAt) && len(snap.Audio) < maxStreamDiskEntries {
@@ -177,14 +248,50 @@ func (r *StreamResolver) persistDiskCache() {
 	_ = writeJSONAtomic(path, snap)
 }
 
-// SetInnerTubeEndpoint overrides the InnerTube player endpoint (for tests) and enables InnerTube fast path.
-func (r *StreamResolver) SetInnerTubeEndpoint(url string) {
+// EnableInnerTube activates the sub-second pure-Go VISIONOS InnerTube HLS fast path
+// and warms up a session visitorData token in the background.
+func (r *StreamResolver) EnableInnerTube() {
 	if r == nil {
 		return
 	}
 	r.mu.Lock()
-	r.innerTubeURL = strings.TrimSpace(url)
-	r.enableInnerTube = r.innerTubeURL != ""
+	if r.innerTubeURL == "" {
+		r.innerTubeURL = defaultInnerTubePlayerURL
+	}
+	if r.guideURL == "" {
+		r.guideURL = defaultInnerTubeGuideURL
+	}
+	r.enableInnerTube = true
+	genCtx := r.genCtx
+	r.mu.Unlock()
+
+	go func() {
+		ctx := genCtx
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		warmCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+		defer cancel()
+		_ = r.getVisitorData(warmCtx, false)
+	}()
+}
+
+// SetInnerTubeEndpoint overrides the InnerTube player endpoint (for tests) and enables InnerTube fast path.
+func (r *StreamResolver) SetInnerTubeEndpoint(rawURL string) {
+	if r == nil {
+		return
+	}
+	trimmed := strings.TrimSpace(rawURL)
+	guide := defaultInnerTubeGuideURL
+	if trimmed != "" && !strings.Contains(trimmed, "youtube.com") {
+		base := strings.TrimSuffix(trimmed, "/")
+		base = strings.TrimSuffix(base, "/player")
+		guide = base + "/guide"
+	}
+	r.mu.Lock()
+	r.innerTubeURL = trimmed
+	r.guideURL = guide
+	r.enableInnerTube = trimmed != ""
 	r.mu.Unlock()
 }
 
@@ -317,7 +424,7 @@ func (r *StreamResolver) GetCachedForMode(videoID string, audioOnly bool) (Resol
 	}
 	st, ok := m[videoID]
 	r.mu.RUnlock()
-	if !ok || time.Now().After(st.ExpiresAt) {
+	if !ok || !isUsableResolvedStream(st, time.Now()) {
 		return ResolvedStream{}, false
 	}
 	return st, true
@@ -340,7 +447,17 @@ func (r *StreamResolver) Invalidate(videoID string) {
 	delete(r.cache, videoID)
 	delete(r.audioCache, videoID)
 	hasDisk := r.diskCachePath != ""
+	hlsDir := r.hlsCacheDir
 	r.mu.Unlock()
+	if hlsDir != "" {
+		if safeID := sanitizeCacheVideoID(videoID); safeID != "" {
+			if matches, err := filepath.Glob(filepath.Join(hlsDir, safeID+"-*.m3u8")); err == nil {
+				for _, m := range matches {
+					_ = os.Remove(m)
+				}
+			}
+		}
+	}
 	if hasDisk {
 		r.persistDiskCache()
 	}
@@ -377,7 +494,7 @@ func (r *StreamResolver) WaitOrGetForMode(ctx context.Context, videoID string, a
 	if audioOnly {
 		targetMap = r.audioCache
 	}
-	if cached, ok := targetMap[videoID]; ok && !time.Now().After(cached.ExpiresAt) {
+	if cached, ok := targetMap[videoID]; ok && isUsableResolvedStream(cached, time.Now()) {
 		r.mu.Unlock()
 		return cached, true
 	}
@@ -581,7 +698,7 @@ func (r *StreamResolver) prefetchInternal(ctx context.Context, v model.Video, mo
 	if wantAudio {
 		targetMap = r.audioCache
 	}
-	if cached, ok := targetMap[v.ID]; ok && !time.Now().After(cached.ExpiresAt) {
+	if cached, ok := targetMap[v.ID]; ok && isUsableResolvedStream(cached, time.Now()) {
 		r.mu.Unlock()
 		return
 	}
@@ -766,41 +883,29 @@ func (r *StreamResolver) resolveForMode(ctx context.Context, videoID string, aud
 			}
 			return ResolvedStream{
 				AudioURL:  audioURL,
+				Title:     st.Title,
 				ExpiresAt: st.ExpiresAt,
 			}, true
 		}
 		return st, true
 	}
 
-	// Attempt 0: Pure Go InnerTube ANDROID_VR -> IOS (~580ms vs ~9.4s visionos subprocess).
+	// Attempt 0: Sub-second pure Go InnerTube VISIONOS HLS fast path (~350-800ms, zero Python/Deno).
 	if useInnerTube && endpoint != "" {
-		if st, ok := normalizeResult(resolveViaInnerTube(ctx, hc, endpoint, videoID, audioOnly, q)); ok {
+		if st, ok := normalizeResult(r.resolveViaInnerTube(ctx, hc, endpoint, videoID, audioOnly, q)); ok {
 			return st, true
 		}
 	}
 
-	if audioOnly || (q > 0 && q <= 480) {
-		// Attempt 1: Fast cookieless android client skipping webpage + configs (~0.6s-3.5s, no JS/Deno).
-		androidCtx, androidCancel := context.WithTimeout(ctx, fastAndroidAttemptTimeout)
-		st, ok := normalizeResult(runResolve(androidCtx, bin, videoID, fmtStr, "", fastAndroidExtractorArgs, extraArgs))
-		androidCancel()
-		if ok {
-			return st, true
-		}
-		// Attempt 2: Cookieless fallback skipping configs when android client rejects or stalls.
-		if ctx.Err() == nil {
-			if st, ok := normalizeResult(runResolve(ctx, bin, videoID, fmtStr, "", fastHDExtractorArgs, extraArgs)); ok {
-				return st, true
-			}
-		}
-	} else {
-		// Attempt 1 (HD/4K): Cookieless lookup skipping redundant config roundtrips while preserving >=720p.
-		if st, ok := normalizeResult(runResolve(ctx, bin, videoID, fmtStr, "", fastHDExtractorArgs, extraArgs)); ok {
-			return st, true
-		}
+	// Attempt 1: Cookieless JS-less yt-dlp visionos,web_embedded fast path (avoids broken player_skip=configs and PO-Token 403 tv_samsung).
+	visionCtx, visionCancel := context.WithTimeout(ctx, fastVisionOSAttemptTimeout)
+	st, ok := normalizeResult(runResolve(visionCtx, bin, videoID, fmtStr, "", fastVisionOSExtractorArgs, extraArgs))
+	visionCancel()
+	if ok {
+		return st, true
 	}
 
-	// Final attempt: Retry with cookies only for restricted/private videos when valid.
+	// Final attempt: Retry with cookies only for age-restricted/private videos when valid.
 	if ctx.Err() == nil && isValidCookieJar(cookieJar) {
 		return normalizeResult(runResolve(ctx, bin, videoID, fmtStr, cookieJar, "", extraArgs))
 	}
@@ -808,10 +913,18 @@ func (r *StreamResolver) resolveForMode(ctx context.Context, videoID string, aud
 }
 
 type innerTubePlayerResp struct {
+	ResponseContext struct {
+		VisitorData string `json:"visitorData"`
+	} `json:"responseContext"`
 	PlayabilityStatus struct {
 		Status string `json:"status"`
 	} `json:"playabilityStatus"`
+	VideoDetails struct {
+		Title  string `json:"title"`
+		Author string `json:"author"`
+	} `json:"videoDetails"`
 	StreamingData struct {
+		HLSManifestURL  string            `json:"hlsManifestUrl"`
 		Formats         []innerTubeFormat `json:"formats"`
 		AdaptiveFormats []innerTubeFormat `json:"adaptiveFormats"`
 	} `json:"streamingData"`
@@ -827,6 +940,7 @@ type innerTubeFormat struct {
 
 type innerTubeClientSpec struct {
 	name      string
+	clientID  string
 	version   string
 	userAgent string
 	extra     map[string]any
@@ -834,7 +948,21 @@ type innerTubeClientSpec struct {
 
 var innerTubeStreamClients = []innerTubeClientSpec{
 	{
+		name:      "VISIONOS",
+		clientID:  "101",
+		version:   "1.02",
+		userAgent: visionOSUserAgent,
+		extra: map[string]any{
+			"deviceMake":  "Apple",
+			"deviceModel": "RealityDevice17,1",
+			"userAgent":   visionOSUserAgent,
+			"osName":      "visionOS",
+			"osVersion":   "26.5.23O471",
+		},
+	},
+	{
 		name:      "ANDROID_VR",
+		clientID:  "28",
 		version:   "1.60.19",
 		userAgent: androidVRUserAgent,
 		extra: map[string]any{
@@ -847,6 +975,7 @@ var innerTubeStreamClients = []innerTubeClientSpec{
 	},
 	{
 		name:      "IOS",
+		clientID:  "5",
 		version:   "20.10.4",
 		userAgent: iosPlayerUserAgent,
 		extra: map[string]any{
@@ -858,9 +987,114 @@ var innerTubeStreamClients = []innerTubeClientSpec{
 	},
 }
 
-func resolveViaInnerTube(ctx context.Context, hc *http.Client, endpoint, videoID string, audioOnly bool, maxHeight int) (ResolvedStream, bool) {
+func (r *StreamResolver) peekVisitorData() string {
+	if r == nil {
+		return ""
+	}
+	r.visitorMu.Lock()
+	defer r.visitorMu.Unlock()
+	if r.visitorData != "" && time.Now().Before(r.visitorExp) {
+		return r.visitorData
+	}
+	return ""
+}
+
+func (r *StreamResolver) getVisitorData(ctx context.Context, forceRefresh bool) string {
+	if r == nil {
+		return ""
+	}
+	r.visitorMu.Lock()
+	defer r.visitorMu.Unlock()
+
+	now := time.Now()
+	if !forceRefresh {
+		if r.visitorData != "" && now.Before(r.visitorExp) {
+			return r.visitorData
+		}
+		if !r.visitorRetryAt.IsZero() && now.Before(r.visitorRetryAt) {
+			return r.visitorData
+		}
+	}
+
+	r.mu.RLock()
+	guideEndpoint := r.guideURL
+	hc := r.httpClient
+	r.mu.RUnlock()
+	if guideEndpoint == "" {
+		return r.visitorData
+	}
 	if hc == nil {
-		hc = &http.Client{Timeout: 5 * time.Second}
+		hc = innertube.DefaultClient()
+	}
+
+	body, err := json.Marshal(map[string]any{
+		"context": map[string]any{
+			"client": map[string]any{
+				"clientName":    "WEB",
+				"clientVersion": "2.20260708.01.00",
+				"hl":            "en",
+				"gl":            "US",
+			},
+		},
+	})
+	if err != nil {
+		return r.visitorData
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, 3500*time.Millisecond)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, guideEndpoint, bytes.NewReader(body))
+	if err != nil {
+		return r.visitorData
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", innertube.UserAgent)
+	req.Header.Set("Origin", "https://www.youtube.com")
+
+	resp, err := hc.Do(req)
+	if err != nil {
+		r.visitorRetryAt = now.Add(15 * time.Second)
+		return r.visitorData
+	}
+	raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	_ = resp.Body.Close()
+	if readErr != nil || resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		r.visitorRetryAt = now.Add(15 * time.Second)
+		return r.visitorData
+	}
+
+	var parsed struct {
+		ResponseContext struct {
+			VisitorData string `json:"visitorData"`
+		} `json:"responseContext"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		r.visitorRetryAt = now.Add(15 * time.Second)
+		return r.visitorData
+	}
+	vd := strings.TrimSpace(parsed.ResponseContext.VisitorData)
+	if vd != "" {
+		r.visitorData = vd
+		r.visitorExp = now.Add(visitorDataTTL)
+		r.visitorRetryAt = time.Time{}
+	} else {
+		r.visitorRetryAt = now.Add(15 * time.Second)
+	}
+	return r.visitorData
+}
+
+func shouldEagerFetchVisitorData(endpoint string) bool {
+	u, err := url.Parse(endpoint)
+	if err != nil {
+		return false
+	}
+	return strings.HasSuffix(strings.TrimSuffix(u.Path, "/"), "/player")
+}
+
+func (r *StreamResolver) resolveViaInnerTube(ctx context.Context, hc *http.Client, endpoint, videoID string, audioOnly bool, maxHeight int) (ResolvedStream, bool) {
+	if hc == nil {
+		hc = innertube.DefaultClient()
 	}
 	id := ExtractYouTubeID(videoID)
 	if id == "" {
@@ -870,59 +1104,427 @@ func resolveViaInnerTube(ctx context.Context, hc *http.Client, endpoint, videoID
 		return ResolvedStream{}, false
 	}
 
+	visitorData := r.peekVisitorData()
+	if visitorData == "" && shouldEagerFetchVisitorData(endpoint) {
+		visitorData = r.getVisitorData(ctx, false)
+	}
+	refreshedVisitor := false
+
 	for _, cl := range innerTubeStreamClients {
-		if ctx.Err() != nil {
-			return ResolvedStream{}, false
-		}
-		clientObj := map[string]any{
-			"clientName":    cl.name,
-			"clientVersion": cl.version,
-			"hl":            "en",
-			"gl":            "US",
-		}
-		for k, v := range cl.extra {
-			clientObj[k] = v
-		}
-		payload := map[string]any{
-			"context":        map[string]any{"client": clientObj},
-			"videoId":        id,
-			"contentCheckOk": true,
-			"racyCheckOk":    true,
-		}
-		body, err := json.Marshal(payload)
-		if err != nil {
-			continue
-		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
-		if err != nil {
-			continue
-		}
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Accept", "application/json")
-		req.Header.Set("User-Agent", cl.userAgent)
+		for attempt := 0; attempt < 2; attempt++ {
+			if ctx.Err() != nil {
+				return ResolvedStream{}, false
+			}
+			clientObj := map[string]any{
+				"clientName":    cl.name,
+				"clientVersion": cl.version,
+				"hl":            "en",
+				"gl":            "US",
+			}
+			for k, v := range cl.extra {
+				clientObj[k] = v
+			}
+			payload := map[string]any{
+				"context": map[string]any{"client": clientObj},
+				"videoId": id,
+				"playbackContext": map[string]any{
+					"contentPlaybackContext": map[string]any{
+						"html5Preference": "HTML5_PREF_WANTS",
+					},
+				},
+				"contentCheckOk": true,
+				"racyCheckOk":    true,
+			}
+			body, err := json.Marshal(payload)
+			if err != nil {
+				break
+			}
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+			if err != nil {
+				break
+			}
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Accept", "application/json")
+			req.Header.Set("User-Agent", cl.userAgent)
+			req.Header.Set("Origin", "https://www.youtube.com")
+			if cl.clientID != "" {
+				req.Header.Set("X-YouTube-Client-Name", cl.clientID)
+			}
+			req.Header.Set("X-YouTube-Client-Version", cl.version)
+			if visitorData != "" {
+				req.Header.Set("X-Goog-Visitor-Id", visitorData)
+			}
 
-		resp, err := hc.Do(req)
-		if err != nil {
-			continue
-		}
-		raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-		_ = resp.Body.Close()
-		if readErr != nil || resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			continue
-		}
+			resp, err := hc.Do(req)
+			if err != nil {
+				break
+			}
+			raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+			_ = resp.Body.Close()
+			if readErr != nil || resp.StatusCode < 200 || resp.StatusCode >= 300 {
+				break
+			}
 
-		var parsed innerTubePlayerResp
-		if err := json.Unmarshal(raw, &parsed); err != nil {
-			continue
-		}
-		if parsed.PlayabilityStatus.Status != "" && parsed.PlayabilityStatus.Status != "OK" {
-			continue
-		}
-		if st, ok := pickInnerTubeStreams(parsed, audioOnly, maxHeight); ok {
-			return st, true
+			var parsed innerTubePlayerResp
+			if err := json.Unmarshal(raw, &parsed); err != nil {
+				break
+			}
+			if parsed.PlayabilityStatus.Status != "" && parsed.PlayabilityStatus.Status != "OK" {
+				if parsed.PlayabilityStatus.Status == "LOGIN_REQUIRED" && !refreshedVisitor && cl.name == "VISIONOS" {
+					refreshedVisitor = true
+					nextVD := r.getVisitorData(ctx, true)
+					if nextVD != "" && nextVD != visitorData {
+						visitorData = nextVD
+						continue
+					}
+				}
+				break
+			}
+			trackTitle := strings.TrimSpace(parsed.VideoDetails.Title)
+			if st, ok := pickInnerTubeStreams(parsed, audioOnly, maxHeight); ok {
+				st.Title = trackTitle
+				if st.AudioURL != "" {
+					st.ExpiresAt = extractStreamExpiry(st.AudioURL)
+				} else if st.VideoURL != "" {
+					st.ExpiresAt = extractStreamExpiry(st.VideoURL)
+				}
+				return st, true
+			}
+			if strings.TrimSpace(parsed.StreamingData.HLSManifestURL) != "" {
+				if st, ok := r.resolveInnerTubeHLS(ctx, hc, id, parsed.StreamingData.HLSManifestURL, audioOnly, maxHeight); ok {
+					st.Title = trackTitle
+					return st, true
+				}
+			}
+			break
 		}
 	}
 	return ResolvedStream{}, false
+}
+
+var (
+	m3u8AttrRe    = regexp.MustCompile(`([A-Z0-9-]+)=("[^"]*"|[^,]*)`)
+	urlPathExpRe  = regexp.MustCompile(`/expire/(\d{9,12})(?:/|$)`)
+	maxHLSFiles   = 200
+	maxHLSFileAge = 3 * time.Hour
+)
+
+func parseM3U8Attrs(attrLine string) map[string]string {
+	out := make(map[string]string, 8)
+	for _, m := range m3u8AttrRe.FindAllStringSubmatch(attrLine, -1) {
+		val := strings.TrimSpace(m[2])
+		val = strings.Trim(val, `"`)
+		out[m[1]] = val
+	}
+	return out
+}
+
+func extractStreamExpiry(raw string) time.Time {
+	now := time.Now()
+	defaultExp := now.Add(streamCacheTTL)
+	var unixSec int64
+	if m := urlPathExpRe.FindStringSubmatch(raw); len(m) == 2 {
+		unixSec, _ = strconv.ParseInt(m[1], 10, 64)
+	}
+	if unixSec <= 0 {
+		if u, err := url.Parse(raw); err == nil {
+			if qExp := u.Query().Get("expire"); qExp != "" {
+				unixSec, _ = strconv.ParseInt(qExp, 10, 64)
+			}
+		}
+	}
+	if unixSec <= 0 {
+		return defaultExp
+	}
+	exp := time.Unix(unixSec, 0).Add(-5 * time.Minute)
+	if !exp.After(now.Add(time.Minute)) {
+		return now.Add(5 * time.Minute)
+	}
+	return exp
+}
+
+func (r *StreamResolver) resolveInnerTubeHLS(ctx context.Context, hc *http.Client, videoID, masterURL string, audioOnly bool, maxHeight int) (ResolvedStream, bool) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, masterURL, nil)
+	if err != nil {
+		return ResolvedStream{}, false
+	}
+	req.Header.Set("User-Agent", visionOSUserAgent)
+	resp, err := hc.Do(req)
+	if err != nil {
+		return ResolvedStream{}, false
+	}
+	raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	_ = resp.Body.Close()
+	if readErr != nil || resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return ResolvedStream{}, false
+	}
+
+	masterText := string(raw)
+	audioByGroup := make(map[string]string)
+	bestAudioURI := ""
+	bestAudioScore := -1
+
+	type hlsVideoVariant struct {
+		uri        string
+		audioGroup string
+		shortEdge  int
+		bandwidth  int
+		isAVC      bool
+	}
+	var variants []hlsVideoVariant
+
+	lines := strings.Split(masterText, "\n")
+	for i := 0; i < len(lines); i++ {
+		line := strings.TrimSpace(lines[i])
+		if strings.HasPrefix(line, "#EXT-X-MEDIA:") {
+			attrs := parseM3U8Attrs(strings.TrimPrefix(line, "#EXT-X-MEDIA:"))
+			if !strings.EqualFold(attrs["TYPE"], "AUDIO") || attrs["URI"] == "" {
+				continue
+			}
+			uri := resolveRelativeM3U8URL(masterURL, attrs["URI"])
+			gid := attrs["GROUP-ID"]
+			if gid != "" {
+				audioByGroup[gid] = uri
+			}
+			score := 100
+			if n, err := strconv.Atoi(gid); err == nil {
+				score = n * 10
+			}
+			if strings.EqualFold(attrs["DEFAULT"], "YES") {
+				score += 5
+			}
+			if score > bestAudioScore {
+				bestAudioScore = score
+				bestAudioURI = uri
+			}
+			continue
+		}
+		if strings.HasPrefix(line, "#EXT-X-STREAM-INF:") {
+			attrs := parseM3U8Attrs(strings.TrimPrefix(line, "#EXT-X-STREAM-INF:"))
+			var nextURI string
+			for j := i + 1; j < len(lines); j++ {
+				cand := strings.TrimSpace(lines[j])
+				if cand == "" {
+					continue
+				}
+				if !strings.HasPrefix(cand, "#") {
+					nextURI = resolveRelativeM3U8URL(masterURL, cand)
+					i = j
+				}
+				break
+			}
+			if nextURI == "" {
+				continue
+			}
+			bw, _ := strconv.Atoi(attrs["BANDWIDTH"])
+			shortEdge := 0
+			if res := attrs["RESOLUTION"]; res != "" {
+				if wStr, hStr, ok := strings.Cut(res, "x"); ok {
+					w, _ := strconv.Atoi(wStr)
+					h, _ := strconv.Atoi(hStr)
+					if w > 0 && h > 0 {
+						shortEdge = min(w, h)
+					}
+				}
+			}
+			variants = append(variants, hlsVideoVariant{
+				uri:        nextURI,
+				audioGroup: attrs["AUDIO"],
+				shortEdge:  shortEdge,
+				bandwidth:  bw,
+				isAVC:      strings.Contains(strings.ToLower(attrs["CODECS"]), "avc1"),
+			})
+		}
+	}
+
+	if audioOnly {
+		targetAudio := bestAudioURI
+		if targetAudio == "" {
+			targetAudio = masterURL
+		}
+		localOrRemote, exp := r.cacheVODMediaM3U8(ctx, hc, videoID, "a", targetAudio)
+		return ResolvedStream{
+			AudioURL:  localOrRemote,
+			ExpiresAt: exp,
+		}, true
+	}
+
+	if len(variants) == 0 {
+		return ResolvedStream{
+			VideoURL:  masterURL,
+			ExpiresAt: extractStreamExpiry(masterURL),
+		}, true
+	}
+
+	var chosen *hlsVideoVariant
+	for idx := range variants {
+		v := &variants[idx]
+		if maxHeight > 0 && v.shortEdge > maxHeight {
+			continue
+		}
+		if chosen == nil ||
+			v.shortEdge > chosen.shortEdge ||
+			(v.shortEdge == chosen.shortEdge && v.isAVC && !chosen.isAVC) ||
+			(v.shortEdge == chosen.shortEdge && v.isAVC == chosen.isAVC && v.bandwidth > chosen.bandwidth) {
+			chosen = v
+		}
+	}
+	if chosen == nil {
+		// All variants exceed maxHeight; pick lowest resolution variant so playback still works.
+		chosen = &variants[0]
+		for idx := 1; idx < len(variants); idx++ {
+			if variants[idx].shortEdge > 0 && (chosen.shortEdge == 0 || variants[idx].shortEdge < chosen.shortEdge) {
+				chosen = &variants[idx]
+			}
+		}
+	}
+
+	vTag := fmt.Sprintf("v%d", maxHeight)
+	videoTarget, vExp := r.cacheVODMediaM3U8(ctx, hc, videoID, vTag, chosen.uri)
+	audioTarget := ""
+	if chosen.audioGroup != "" && audioByGroup[chosen.audioGroup] != "" {
+		audioTarget, _ = r.cacheVODMediaM3U8(ctx, hc, videoID, "a", audioByGroup[chosen.audioGroup])
+	} else if bestAudioURI != "" && chosen.audioGroup != "" {
+		audioTarget, _ = r.cacheVODMediaM3U8(ctx, hc, videoID, "a", bestAudioURI)
+	}
+	return ResolvedStream{
+		VideoURL:  videoTarget,
+		AudioURL:  audioTarget,
+		ExpiresAt: vExp,
+	}, true
+}
+
+func resolveRelativeM3U8URL(baseURL, ref string) string {
+	ref = strings.TrimSpace(ref)
+	if ref == "" || strings.HasPrefix(ref, "http://") || strings.HasPrefix(ref, "https://") {
+		return ref
+	}
+	base, err := url.Parse(baseURL)
+	if err != nil {
+		return ref
+	}
+	rel, err := url.Parse(ref)
+	if err != nil {
+		return ref
+	}
+	return base.ResolveReference(rel).String()
+}
+
+func (r *StreamResolver) cacheVODMediaM3U8(ctx context.Context, hc *http.Client, videoID, kindTag, mediaURL string) (string, time.Time) {
+	fallbackExp := extractStreamExpiry(mediaURL)
+	r.mu.RLock()
+	hlsDir := r.hlsCacheDir
+	r.mu.RUnlock()
+	safeID := sanitizeCacheVideoID(videoID)
+	if hlsDir == "" || safeID == "" {
+		return mediaURL, fallbackExp
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, mediaURL, nil)
+	if err != nil {
+		return mediaURL, fallbackExp
+	}
+	req.Header.Set("User-Agent", visionOSUserAgent)
+	resp, err := hc.Do(req)
+	if err != nil {
+		return mediaURL, fallbackExp
+	}
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	_ = resp.Body.Close()
+	if readErr != nil || resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return mediaURL, fallbackExp
+	}
+
+	text := string(body)
+	if !strings.HasPrefix(strings.TrimSpace(text), "#EXTM3U") || !strings.Contains(text, "#EXT-X-ENDLIST") {
+		// Live or non-VOD playlist: return remote URL so mpv polls live segment updates.
+		return mediaURL, fallbackExp
+	}
+
+	// Resolve any relative segment URLs against mediaURL and inspect expiry from the first segment URL.
+	exp := fallbackExp
+	var rewritten strings.Builder
+	rewritten.Grow(len(text) + 128)
+	foundSeg := false
+	for _, rawLine := range strings.Split(text, "\n") {
+		trimmed := strings.TrimSpace(rawLine)
+		if trimmed != "" && !strings.HasPrefix(trimmed, "#") {
+			absSeg := resolveRelativeM3U8URL(mediaURL, trimmed)
+			if !foundSeg {
+				foundSeg = true
+				exp = extractStreamExpiry(absSeg)
+			}
+			rewritten.WriteString(absSeg)
+			rewritten.WriteByte('\n')
+			continue
+		}
+		rewritten.WriteString(trimmed)
+		rewritten.WriteByte('\n')
+	}
+	if !foundSeg {
+		return mediaURL, fallbackExp
+	}
+
+	if err := os.MkdirAll(hlsDir, 0o700); err != nil {
+		return mediaURL, exp
+	}
+	destPath := filepath.Join(hlsDir, fmt.Sprintf("%s-%s.m3u8", safeID, kindTag))
+	tmpFile, err := os.CreateTemp(hlsDir, ".tmp-hls-*")
+	if err != nil {
+		return mediaURL, exp
+	}
+	tmpPath := tmpFile.Name()
+	if _, err := tmpFile.WriteString(rewritten.String()); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
+		return mediaURL, exp
+	}
+	if err := tmpFile.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return mediaURL, exp
+	}
+	_ = os.Chmod(tmpPath, 0o600)
+	if err := os.Rename(tmpPath, destPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return mediaURL, exp
+	}
+	r.pruneHLSCacheDir(hlsDir)
+	return destPath, exp
+}
+
+func (r *StreamResolver) pruneHLSCacheDir(hlsDir string) {
+	entries, err := os.ReadDir(hlsDir)
+	if err != nil {
+		return
+	}
+	now := time.Now()
+	type fileInfo struct {
+		path    string
+		modTime time.Time
+	}
+	var kept []fileInfo
+	for _, e := range entries {
+		if e.IsDir() || strings.HasPrefix(e.Name(), ".tmp-") {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil {
+			continue
+		}
+		full := filepath.Join(hlsDir, e.Name())
+		if now.Sub(info.ModTime()) > maxHLSFileAge {
+			_ = os.Remove(full)
+			continue
+		}
+		kept = append(kept, fileInfo{path: full, modTime: info.ModTime()})
+	}
+	if len(kept) <= maxHLSFiles {
+		return
+	}
+	sort.Slice(kept, func(i, j int) bool { return kept[i].modTime.Before(kept[j].modTime) })
+	for _, f := range kept[:len(kept)-maxHLSFiles] {
+		_ = os.Remove(f.path)
+	}
 }
 
 func pickInnerTubeStreams(resp innerTubePlayerResp, audioOnly bool, maxHeight int) (ResolvedStream, bool) {
@@ -1011,7 +1613,7 @@ func runResolve(ctx context.Context, bin, videoID, fmtStr, cookieJar, extractorA
 	if len(extraArgs) > 0 {
 		args = append(args, extraArgs...)
 	}
-	args = append(args, "-S", "proto:https,acodec:opus,abr", "-f", fmtStr, "-g", target)
+	args = append(args, "-S", "acodec:opus,abr", "-f", fmtStr, "-g", target)
 
 	cmd := exec.CommandContext(ctx, bin, args...)
 	platform.SetProcessGroup(cmd)

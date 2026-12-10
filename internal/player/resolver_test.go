@@ -743,8 +743,101 @@ func TestStreamResolver_InnerTubeFastPathAndFallback(t *testing.T) {
 		if _, err := os.Stat(markerFile); !os.IsNotExist(err) {
 			t.Fatalf("expected InnerTube fast path to skip yt-dlp binary completely")
 		}
-		if len(gotClients) == 0 || gotClients[0] != "ANDROID_VR" {
-			t.Fatalf("expected ANDROID_VR primary InnerTube client, got %v", gotClients)
+		if len(gotClients) == 0 || gotClients[0] != "VISIONOS" {
+			t.Fatalf("expected VISIONOS primary InnerTube client, got %v", gotClients)
+		}
+	})
+
+	t.Run("resolves VISIONOS HLS master M3U8 with visitorData, local VOD M3U8 cache, and quality selection", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		markerFile := filepath.Join(tmpDir, "ytdlp-called.txt")
+		bin := writeFakeYTDLP(t, fmt.Sprintf("touch %q\nexit 1\n", markerFile))
+
+		var (
+			mu         sync.Mutex
+			guideCalls int
+			gotVisitor []string
+		)
+		var srv *httptest.Server
+		srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/guide":
+				mu.Lock()
+				guideCalls++
+				n := guideCalls
+				mu.Unlock()
+				vd := fmt.Sprintf("CgtFreshVisitor_%d", n)
+				_, _ = fmt.Fprintf(w, `{"responseContext":{"visitorData":%q}}`, vd)
+			case "/hls/master.m3u8":
+				_, _ = fmt.Fprintf(w, "#EXTM3U\n"+
+					"#EXT-X-INDEPENDENT-SEGMENTS\n"+
+					"#EXT-X-MEDIA:URI=%q,TYPE=AUDIO,GROUP-ID=\"233\",NAME=\"Default\",DEFAULT=YES\n"+
+					"#EXT-X-MEDIA:URI=%q,TYPE=AUDIO,GROUP-ID=\"234\",NAME=\"Default\",DEFAULT=YES\n"+
+					"#EXT-X-STREAM-INF:BANDWIDTH=764722,CODECS=\"avc1.4D401E,mp4a.40.2\",RESOLUTION=640x340,AUDIO=\"234\"\n"+
+					"%s/hls/v360.m3u8\n"+
+					"#EXT-X-STREAM-INF:BANDWIDTH=1512264,CODECS=\"avc1.4D401F,mp4a.40.2\",RESOLUTION=1280x682,AUDIO=\"234\"\n"+
+					"%s/hls/v720.m3u8\n"+
+					"#EXT-X-STREAM-INF:BANDWIDTH=4443658,CODECS=\"avc1.640028,mp4a.40.2\",RESOLUTION=1920x1022,AUDIO=\"234\"\n"+
+					"%s/hls/v1080.m3u8\n",
+					srv.URL+"/hls/audio233.m3u8",
+					srv.URL+"/hls/audio234.m3u8",
+					srv.URL, srv.URL, srv.URL,
+				)
+			case "/hls/audio233.m3u8":
+				_, _ = fmt.Fprintf(w, "#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:4.0,\n%s/seg233.ts\n#EXT-X-ENDLIST\n", srv.URL)
+			case "/hls/audio234.m3u8":
+				exp := time.Now().Add(4 * time.Hour).Unix()
+				_, _ = fmt.Fprintf(w, "#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:4.0,\n%s/videoplayback/expire/%d/itag/234/seg0.ts\n#EXT-X-ENDLIST\n", srv.URL, exp)
+			case "/hls/v360.m3u8", "/hls/v720.m3u8", "/hls/v1080.m3u8":
+				_, _ = fmt.Fprintf(w, "#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:4.0,\n%s/vseg0.ts\n#EXT-X-ENDLIST\n", srv.URL)
+			default:
+				vd := strings.TrimSpace(r.Header.Get("X-Goog-Visitor-Id"))
+				mu.Lock()
+				gotVisitor = append(gotVisitor, vd)
+				mu.Unlock()
+				if vd == "" || vd == "stale-visitor" {
+					_, _ = w.Write([]byte(`{"playabilityStatus":{"status":"LOGIN_REQUIRED","reason":"Sign in to confirm"}}`))
+					return
+				}
+				_, _ = fmt.Fprintf(w, `{"playabilityStatus":{"status":"OK"},"streamingData":{"hlsManifestUrl":%q}}`, srv.URL+"/hls/master.m3u8")
+			}
+		}))
+		defer srv.Close()
+
+		r := NewStreamResolver(bin, 360)
+		r.SetDiskCachePath(filepath.Join(tmpDir, "streams.json"))
+		r.SetInnerTubeEndpoint(srv.URL + "/player")
+
+		// 1. Audio-only prefers GROUP-ID 234 (AAC-LC) over 233 and writes a local VOD .m3u8 file for 0ms mpv demux open.
+		stAudio, ok := r.WaitOrGetForMode(context.Background(), "SxbabW-t66I", true, 2*time.Second)
+		if !ok || stAudio.AudioURL == "" || stAudio.VideoURL != "" {
+			t.Fatalf("expected VISIONOS HLS audio resolution, got ok=%v st=%+v", ok, stAudio)
+		}
+		rawM3U8, err := os.ReadFile(stAudio.AudioURL)
+		if err != nil {
+			t.Fatalf("expected AudioURL %q to be a local cached VOD .m3u8 file: %v", stAudio.AudioURL, err)
+		}
+		if !strings.Contains(string(rawM3U8), "/itag/234/") {
+			t.Fatalf("expected GROUP-ID 234 high-bitrate audio playlist, got:\n%s", string(rawM3U8))
+		}
+
+		// 2. Video mode (360p) picks 640x340 (shortEdge=340<=360) video stream paired with audio234.
+		stVideo, ok := r.WaitOrGetForMode(context.Background(), "aSugSGCC12I", false, 2*time.Second)
+		if !ok || !strings.Contains(stVideo.VideoURL, "v360") && !strings.HasSuffix(stVideo.VideoURL, ".m3u8") {
+			t.Fatalf("expected 360p VISIONOS HLS video resolution, got ok=%v st=%+v", ok, stVideo)
+		}
+		if stVideo.AudioURL == "" {
+			t.Fatalf("expected paired audio track for separated HLS video rendition, got %+v", stVideo)
+		}
+		if _, err := os.Stat(markerFile); !os.IsNotExist(err) {
+			t.Fatal("expected VISIONOS HLS fast path not to invoke yt-dlp")
+		}
+		mu.Lock()
+		gCalls := guideCalls
+		visitors := append([]string(nil), gotVisitor...)
+		mu.Unlock()
+		if gCalls != 1 {
+			t.Fatalf("expected visitorData to be fetched once and cached across calls, guideCalls=%d visitors=%v", gCalls, visitors)
 		}
 	})
 
@@ -839,15 +932,16 @@ wait "$child"
 }
 
 func TestStreamResolver_ExtractorArgsFastPathAndFallbacks(t *testing.T) {
-	t.Run("audio-only and <=480p try android webpage,configs skip first, then configs skip, then cookies", func(t *testing.T) {
+	t.Run("never passes broken player_skip=configs or proto:https; tries visionos,web_embedded first then default then cookies", func(t *testing.T) {
 		for _, tc := range []struct {
 			name      string
 			audioOnly bool
 			quality   int
 		}{
 			{name: "audio-only", audioOnly: true, quality: 720},
-			{name: "480p video", audioOnly: false, quality: 480},
 			{name: "360p video", audioOnly: false, quality: 360},
+			{name: "1080p video", audioOnly: false, quality: 1080},
+			{name: "best video", audioOnly: false, quality: 0},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				tmpDir := t.TempDir()
@@ -856,12 +950,12 @@ func TestStreamResolver_ExtractorArgsFastPathAndFallbacks(t *testing.T) {
 					t.Fatalf("write cookies: %v", err)
 				}
 
-				// Subcase 1: Attempt 1 (android fast-path) succeeds immediately.
+				// Subcase 1: Attempt 1 (cookieless visionos,web_embedded) succeeds immediately.
 				calls1 := filepath.Join(tmpDir, "calls1.log")
 				bin1 := writeFakeYTDLP(t, fmt.Sprintf(`
 printf -- '---CALL---\n' >> %q
 printf '%%s\n' "$@" >> %q
-printf 'https://cdn.example.com/fast-android.m4a\n'
+printf 'https://manifest.googlevideo.com/api/manifest/hls_playlist/id/1/file/index.m3u8\n'
 `, calls1, calls1))
 				r1 := NewStreamResolver(bin1, tc.quality)
 				r1.SetCookieJar(cookieFile)
@@ -869,16 +963,20 @@ printf 'https://cdn.example.com/fast-android.m4a\n'
 					t.Fatal("expected attempt 1 to succeed")
 				}
 				raw1, _ := os.ReadFile(calls1)
-				if strings.Count(string(raw1), "---CALL---") != 1 {
-					t.Fatalf("expected 1 call, got:\n%s", string(raw1))
+				s1 := string(raw1)
+				if strings.Count(s1, "---CALL---") != 1 {
+					t.Fatalf("expected 1 call, got:\n%s", s1)
 				}
-				if !strings.Contains(string(raw1), "--extractor-args\nyoutube:player_client=android;player_skip=webpage,configs\n") {
-					t.Fatalf("expected android fast-path extractor-args on attempt 1, got:\n%s", string(raw1))
+				if strings.Contains(s1, "player_skip=configs") || strings.Contains(s1, "proto:https") {
+					t.Fatalf("attempt 1 must not pass broken player_skip=configs or proto:https:\n%s", s1)
+				}
+				if !strings.Contains(s1, "--extractor-args\nyoutube:player_client=visionos,web_embedded\n") {
+					t.Fatalf("expected visionos,web_embedded fast-path on attempt 1, got:\n%s", s1)
 				}
 
-				// Subcase 2: Attempt 1 fails -> Attempt 2 (cookieless player_skip=configs) -> Attempt 3 (--cookies).
-				calls3 := filepath.Join(tmpDir, "calls3.log")
-				bin3 := writeFakeYTDLP(t, fmt.Sprintf(`
+				// Subcase 2: Attempt 1 fails -> Attempt 2 (--cookies).
+				calls2 := filepath.Join(tmpDir, "calls2.log")
+				bin2 := writeFakeYTDLP(t, fmt.Sprintf(`
 printf -- '---CALL---\n' >> %q
 printf '%%s\n' "$@" >> %q
 for a in "$@"; do
@@ -888,50 +986,29 @@ for a in "$@"; do
   fi
 done
 exit 1
-`, calls3, calls3))
-				r3 := NewStreamResolver(bin3, tc.quality)
-				r3.SetCookieJar(cookieFile)
-				st, ok := r3.resolveForMode(context.Background(), "restricted01", tc.audioOnly)
+`, calls2, calls2))
+				r2 := NewStreamResolver(bin2, tc.quality)
+				r2.SetCookieJar(cookieFile)
+				st, ok := r2.resolveForMode(context.Background(), "restricted01", tc.audioOnly)
 				if !ok {
-					t.Fatalf("expected 3rd attempt with cookies to succeed, got st=%+v", st)
+					t.Fatalf("expected 2nd attempt with cookies to succeed, got st=%+v", st)
 				}
-				raw3, _ := os.ReadFile(calls3)
-				parts := strings.Split(strings.TrimPrefix(string(raw3), "---CALL---\n"), "---CALL---\n")
-				if len(parts) != 3 {
-					t.Fatalf("expected 3 attempts (android -> configs -> cookies), got %d:\n%s", len(parts), string(raw3))
+				raw2, _ := os.ReadFile(calls2)
+				s2 := string(raw2)
+				if strings.Contains(s2, "player_skip=configs") || strings.Contains(s2, "proto:https") {
+					t.Fatalf("must never pass player_skip=configs or proto:https:\n%s", s2)
 				}
-				if !strings.Contains(parts[0], "youtube:player_client=android;player_skip=webpage,configs") || strings.Contains(parts[0], "--cookies") {
+				parts := strings.Split(strings.TrimPrefix(s2, "---CALL---\n"), "---CALL---\n")
+				if len(parts) != 2 {
+					t.Fatalf("expected 2 attempts (visionos,web_embedded -> cookies), got %d:\n%s", len(parts), s2)
+				}
+				if !strings.Contains(parts[0], "youtube:player_client=visionos,web_embedded") || strings.Contains(parts[0], "--cookies") {
 					t.Errorf("attempt 1 mismatch:\n%s", parts[0])
 				}
-				if !strings.Contains(parts[1], "--extractor-args\nyoutube:player_skip=configs\n") || strings.Contains(parts[1], "player_client=android") || strings.Contains(parts[1], "--cookies") {
+				if !strings.Contains(parts[1], "--cookies\n"+cookieFile+"\n") {
 					t.Errorf("attempt 2 mismatch:\n%s", parts[1])
 				}
-				if !strings.Contains(parts[2], "--cookies\n"+cookieFile+"\n") {
-					t.Errorf("attempt 3 mismatch:\n%s", parts[2])
-				}
 			})
-		}
-	})
-
-	t.Run("HD/4K video uses player_skip=configs cookieless then cookies", func(t *testing.T) {
-		for _, q := range []int{720, 1080, 0} {
-			tmpDir := t.TempDir()
-			callsFile := filepath.Join(tmpDir, "calls.log")
-			bin := writeFakeYTDLP(t, fmt.Sprintf(`
-printf '%%s\n' "$@" > %q
-printf 'https://cdn.example.com/hd.mp4\nhttps://cdn.example.com/hd.m4a\n'
-`, callsFile))
-			r := NewStreamResolver(bin, q)
-			if _, ok := r.resolveForMode(context.Background(), "hdVid000001", false); !ok {
-				t.Fatalf("resolveForMode(q=%d) failed", q)
-			}
-			raw, _ := os.ReadFile(callsFile)
-			if !strings.Contains(string(raw), "--extractor-args\nyoutube:player_skip=configs\n") {
-				t.Fatalf("expected youtube:player_skip=configs for q=%d, got:\n%s", q, string(raw))
-			}
-			if strings.Contains(string(raw), "player_client=android") {
-				t.Fatalf("must not use android client for HD q=%d:\n%s", q, string(raw))
-			}
 		}
 	})
 }

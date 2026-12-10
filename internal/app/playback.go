@@ -119,7 +119,11 @@ func isTransientStreamTitle(title string) bool {
 		strings.HasPrefix(lower, "http://") ||
 		strings.HasPrefix(lower, "https://") ||
 		strings.HasPrefix(lower, "videoplayback") ||
-		strings.HasPrefix(lower, "watch?v=")
+		strings.HasPrefix(lower, "watch?v=") ||
+		strings.Contains(lower, "&sparams=") ||
+		strings.Contains(lower, "&sig=") ||
+		strings.Contains(lower, "rqh=1&") ||
+		strings.HasSuffix(lower, ".m3u8")
 }
 
 func queueNeedsMetadataRefresh(items []player.PlaylistItem, playlistPos int) bool {
