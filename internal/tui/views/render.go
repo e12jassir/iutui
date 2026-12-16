@@ -791,21 +791,30 @@ func renderChips(s *app.State, th theme.Theme, width int, pal renderPalette) str
 		}
 	}
 	if !s.HasPlayerBar() && s.Toast != "" {
-		leftW := lipgloss.Width(line)
-		avail := width - leftW - 2
-		if avail >= 8 {
-			toastTxt := truncatePlain(s.Toast, avail)
-			toastStyled := pal.stAccentBold.Render(toastTxt)
-			spacer := max(1, width-leftW-lipgloss.Width(toastStyled)-1)
+		maxToast := min(runewidth.StringWidth(s.Toast), max(12, width/3))
+		toastTxt := truncatePlain(s.Toast, maxToast)
+		toastStyled := pal.stAccentBold.Render(toastTxt)
+		toastW := lipgloss.Width(toastStyled)
+		maxLeft := max(0, width-toastW-2)
+		if maxLeft >= 8 {
+			if lipgloss.Width(line) > maxLeft {
+				line = truncateStyledLine(line, maxLeft)
+			}
+			leftW := lipgloss.Width(line)
+			spacer := max(1, width-leftW-toastW-1)
 			line = line + strings.Repeat(" ", spacer) + toastStyled
 		}
 	}
 	if s.LibraryFilterActive || strings.TrimSpace(s.LibraryFilter) != "" {
-		leftW := lipgloss.Width(line)
-		avail := width - leftW - 2
-		if avail >= 4 {
-			pill := renderLibraryFilterPill(s, avail, pal)
-			spacer := max(1, width-leftW-lipgloss.Width(pill)-1)
+		pill := renderLibraryFilterPill(s, max(8, width/3), pal)
+		pillW := lipgloss.Width(pill)
+		maxLeft := max(0, width-pillW-2)
+		if maxLeft >= 8 && pillW > 0 {
+			if lipgloss.Width(line) > maxLeft {
+				line = truncateStyledLine(line, maxLeft)
+			}
+			leftW := lipgloss.Width(line)
+			spacer := max(1, width-leftW-pillW-1)
 			line = line + strings.Repeat(" ", spacer) + pill
 		}
 	}

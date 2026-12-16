@@ -4718,3 +4718,95 @@ func TestInstantLocalFuzzyFilter(t *testing.T) {
 		t.Fatalf("expected Esc while active to clear & deactivate, got active=%v filter=%q len=%d", s.LibraryFilterActive, s.LibraryFilter, len(s.VisibleItems()))
 	}
 }
+
+type fakeHomeChipsCatalog struct {
+	*catalog.FakeCatalog
+	chips         []catalog.HomeChip
+	chipFeeds     map[string][]model.Video
+	searchResults []model.Video
+	searchCalled  []string
+}
+
+func (f *fakeHomeChipsCatalog) HomeChips() []catalog.HomeChip { return f.chips }
+func (f *fakeHomeChipsCatalog) FeedByChip(_ context.Context, token string) ([]model.Video, error) {
+	return f.chipFeeds[token], nil
+}
+func (f *fakeHomeChipsCatalog) Search(_ context.Context, query string) ([]model.Video, error) {
+	f.searchCalled = append(f.searchCalled, query)
+	return f.searchResults, nil
+}
+
+func TestCuratedHomeChipsRemoteMatchFallbackAndConfig(t *testing.T) {
+	baseCat := catalog.NewFakeCatalog()
+	hc := &fakeHomeChipsCatalog{
+		FakeCatalog:   baseCat,
+		searchResults: []model.Video{{ID: "linuxVid01", Title: "Arch Linux Neovim", Channel: "Dev"}},
+		chips: []catalog.HomeChip{
+			{Label: "Noticias", Token: "tok-news-garbage"},
+			{Label: "Software Development", Token: "tok-software"},
+			{Label: "Podcasts", Token: "tok-podcasts-garbage"},
+			{Label: "Gaming", Token: "tok-gaming"},
+		},
+		chipFeeds: map[string][]model.Video{
+			"tok-software": {{ID: "swVid01", Title: "Clean Go Architecture", Channel: "Senior"}},
+		},
+	}
+
+	s := NewState(Dependencies{Catalog: hc})
+	defer s.Close()
+	s.RemoteHomeChips = hc.chips
+
+	chips := s.ActiveHomeChips()
+	if len(chips) != 3+len(DefaultCuratedHomeTopics) {
+		t.Fatalf("len(ActiveHomeChips) = %d, want %d", len(chips), 3+len(DefaultCuratedHomeTopics))
+	}
+	for _, c := range chips {
+		if c.Label == "Noticias" || c.Label == "Podcasts" {
+			t.Fatalf("noisy remote chip %q leaked into curated Home chips", c.Label)
+		}
+	}
+	// Software (index 3) binds to real YouTube token; Linux (index 5) falls back to curated Search query.
+	if chips[3].Label != "Software" || chips[3].Token != "tok-software" {
+		t.Fatalf("chip[3] = %+v, want Software bound to tok-software", chips[3])
+	}
+	if chips[5].Label != "Linux" || chips[5].Token != "" || chips[5].Query == "" {
+		t.Fatalf("chip[5] = %+v, want Linux with curated fallback Query", chips[5])
+	}
+
+	// Clicking Software uses real YouTube FeedByChip token.
+	s.HomeChip = 3
+	cmd := s.maybeFetchLiveChip()
+	if cmd == nil {
+		t.Fatal("expected cmd for Software chip")
+	}
+	for _, m := range collectNonTickMsgs(cmd, 80*time.Millisecond) {
+		s, _ = s.Update(m)
+	}
+	if vis := s.VisibleItems(); len(vis) != 1 || vis[0].ID != "swVid01" {
+		t.Fatalf("Software chip VisibleItems = %+v, want [swVid01]", vis)
+	}
+
+	// Clicking Linux falls back to curated Search query when YT didn't supply a native chip.
+	s.HomeChip = 5
+	cmd = s.maybeFetchLiveChip()
+	if cmd == nil {
+		t.Fatal("expected fallback search cmd for Linux chip")
+	}
+	for _, m := range collectNonTickMsgs(cmd, 80*time.Millisecond) {
+		s, _ = s.Update(m)
+	}
+	if vis := s.VisibleItems(); len(vis) != 1 || vis[0].ID != "linuxVid01" {
+		t.Fatalf("Linux chip VisibleItems = %+v, want [linuxVid01]", vis)
+	}
+	if len(hc.searchCalled) != 1 || !strings.Contains(hc.searchCalled[0], "linux") {
+		t.Fatalf("expected curated linux query, got %v", hc.searchCalled)
+	}
+
+	// Custom InitialHomeChips (YT_HOME_CHIPS) overrides default curated list cleanly.
+	sCustom := NewState(Dependencies{InitialHomeChips: []string{"Rust", "Linux"}})
+	defer sCustom.Close()
+	customChips := sCustom.ActiveHomeChips()
+	if len(customChips) != 5 || customChips[3].Label != "Rust" || customChips[4].Label != "Linux" {
+		t.Fatalf("custom ActiveHomeChips = %+v, want [Todo En vivo No vistos Rust Linux]", customChips)
+	}
+}

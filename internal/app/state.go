@@ -72,24 +72,151 @@ const (
 type Chip struct {
 	Label string
 	Token string
+	Query string
 	Match func(v model.Video, s *State) bool
 }
 
+// CacheKey returns the cache/loading key for a remote or curated topic chip,
+// or "" for local in-memory filter chips (Todo, En vivo, No vistos, etc.).
+func (c Chip) CacheKey() string {
+	if c.Token != "" {
+		return c.Token
+	}
+	if c.Query != "" {
+		return "topic:" + c.Query
+	}
+	return ""
+}
+
+// CuratedTopic defines a clean, high-signal Home topic pill that binds to a
+// matching native YouTube Home chip token when available and falls back to a
+// focused InnerTube search query otherwise.
+type CuratedTopic struct {
+	Label   string
+	Aliases []string
+	Query   string
+}
+
+// DefaultCuratedHomeTopics are the default zero-clutter Home topic chips.
+var DefaultCuratedHomeTopics = []CuratedTopic{
+	{
+		Label:   "Software",
+		Aliases: []string{"software", "programming", "programación", "programacion", "coding", "developer", "development", "computer programming", "web development"},
+		Query:   "software engineering architecture programming",
+	},
+	{
+		Label:   "IA",
+		Aliases: []string{"ai", "ia", "artificial intelligence", "inteligencia artificial", "machine learning", "llm", "agents", "deep learning"},
+		Query:   "artificial intelligence llm agents engineering",
+	},
+	{
+		Label:   "Linux",
+		Aliases: []string{"linux", "arch", "neovim", "terminal", "open source", "unix", "devops"},
+		Query:   "linux arch neovim terminal setup",
+	},
+	{
+		Label:   "Sistemas",
+		Aliases: []string{"operating systems", "sistemas", "computer science", "ciencias de la computación", "kernel", "networking", "systems", "hardware"},
+		Query:   "operating systems kernel computer science",
+	},
+	{
+		Label:   "Gaming",
+		Aliases: []string{"gaming", "videojuegos", "video games", "games", "game dev", "gamedev"},
+		Query:   "gaming video games gameplay review",
+	},
+	{
+		Label:   "Ciencia",
+		Aliases: []string{"science", "ciencia", "physics", "física", "fisica", "space", "astronomy", "cosmos", "engineering"},
+		Query:   "astrophysics cosmos science engineering",
+	},
+	{
+		Label:   "Audio",
+		Aliases: []string{"guitar", "guitarra", "audio", "music production", "synthesizers", "acoustics", "hi-fi"},
+		Query:   "guitar audio engineering sound design",
+	},
+}
+
+var homeUnwatchedChip = Chip{
+	Label: "No vistos",
+	Match: func(v model.Video, s *State) bool { return !s.HistoryIDs[v.ID] },
+}
+
+func matchRemoteChipToken(remote []catalog.HomeChip, aliases []string) string {
+	for _, rc := range remote {
+		low := strings.ToLower(strings.TrimSpace(rc.Label))
+		if low == "" || rc.Token == "" {
+			continue
+		}
+		for _, alias := range aliases {
+			a := strings.ToLower(strings.TrimSpace(alias))
+			if a == "" {
+				continue
+			}
+			if low == a || (len(a) >= 3 && strings.Contains(low, a)) {
+				return rc.Token
+			}
+		}
+	}
+	return ""
+}
+
+func curatedTopicByLabel(label string) (CuratedTopic, bool) {
+	low := strings.ToLower(strings.TrimSpace(label))
+	for _, t := range DefaultCuratedHomeTopics {
+		if strings.ToLower(t.Label) == low {
+			return t, true
+		}
+		for _, a := range t.Aliases {
+			if strings.ToLower(a) == low {
+				return t, true
+			}
+		}
+	}
+	return CuratedTopic{}, false
+}
+
 // ActiveHomeChips returns the filter pills for the current Home/Music tab.
-// On TabHome with authenticated remote chips loaded, YouTube's real topic chips
-// (e.g. Gaming, Software Development, AI) appear alongside Todo / En vivo / Guardados / Vistos.
+// On TabHome, it exposes Todo / En vivo / No vistos followed by clean curated
+// topic chips (binding to matching authenticated YouTube Home tokens when
+// present and falling back to focused topic queries, filtering out noisy
+// random YouTube chips).
 func (s *State) ActiveHomeChips() []Chip {
-	if s.ActiveTab != model.TabHome || len(s.RemoteHomeChips) == 0 {
+	if s.ActiveTab != model.TabHome {
 		return HomeChips
 	}
-	maxRemote := min(6, len(s.RemoteHomeChips))
-	out := make([]Chip, 0, len(HomeChips)+maxRemote)
-	out = append(out, HomeChips[0], HomeChips[1])
-	for i := 0; i < maxRemote; i++ {
-		rc := s.RemoteHomeChips[i]
-		out = append(out, Chip{Label: rc.Label, Token: rc.Token})
+	topics := DefaultCuratedHomeTopics
+	if len(s.CuratedHomeChips) > 0 {
+		custom := make([]CuratedTopic, 0, len(s.CuratedHomeChips))
+		for _, raw := range s.CuratedHomeChips {
+			lbl := strings.TrimSpace(raw)
+			if lbl == "" {
+				continue
+			}
+			if preset, ok := curatedTopicByLabel(lbl); ok {
+				preset.Label = lbl
+				custom = append(custom, preset)
+			} else {
+				custom = append(custom, CuratedTopic{
+					Label:   lbl,
+					Aliases: []string{strings.ToLower(lbl)},
+					Query:   lbl,
+				})
+			}
+		}
+		if len(custom) > 0 {
+			topics = custom
+		}
 	}
-	out = append(out, HomeChips[2:]...)
+	out := make([]Chip, 0, 3+len(topics))
+	out = append(out, HomeChips[0], HomeChips[1], homeUnwatchedChip)
+	for _, t := range topics {
+		tok := matchRemoteChipToken(s.RemoteHomeChips, t.Aliases)
+		out = append(out, Chip{
+			Label: t.Label,
+			Token: tok,
+			Query: t.Query,
+		})
+	}
 	return out
 }
 
@@ -165,6 +292,7 @@ type Dependencies struct {
 	ListeningStats       *store.ListeningStats
 	System               SystemIntegration
 	InitialHome          string
+	InitialHomeChips     []string
 	InitialNotify        *bool
 	InitialQuality       int
 	InitialAudioOnly     bool
@@ -362,6 +490,7 @@ type State struct {
 
 	LiveLoading       map[model.Tab]bool
 	FeedMoreLoading   map[model.Tab]bool
+	CuratedHomeChips  []string
 	RemoteHomeChips   []catalog.HomeChip
 	RemoteChipVideos  map[string][]model.Video
 	RemoteChipLoading string
@@ -526,6 +655,7 @@ func NewState(deps Dependencies) *State {
 		SubscriptionLabels: make(map[string]string),
 		LiveLoading:        make(map[model.Tab]bool),
 		FeedMoreLoading:    make(map[model.Tab]bool),
+		CuratedHomeChips:   append([]string(nil), deps.InitialHomeChips...),
 		DownloadProgress:   make(map[string]download.Item),
 		SuggestIdx:         -1,
 		LyricsCursor:       -1,
@@ -770,9 +900,10 @@ func (s *State) VisibleItems() []model.Video {
 	}
 	src := s.Feeds[s.ActiveTab]
 	activeChip := s.ActiveHomeChip()
-	isRemoteChip := s.ActiveTab == model.TabHome && activeChip.Token != ""
+	chipKey := activeChip.CacheKey()
+	isRemoteChip := s.ActiveTab == model.TabHome && chipKey != ""
 	if isRemoteChip {
-		src = s.RemoteChipVideos[activeChip.Token]
+		src = s.RemoteChipVideos[chipKey]
 	}
 	var firstID, lastID string
 	var srcPtr uintptr

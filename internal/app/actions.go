@@ -227,28 +227,40 @@ func (s *State) maybeFetchLiveChip() tea.Cmd {
 	}
 	if s.ActiveTab == model.TabHome {
 		chip := s.ActiveHomeChip()
-		if chip.Token != "" {
-			if cached, ok := s.RemoteChipVideos[chip.Token]; ok && len(cached) > 0 {
+		if chipKey := chip.CacheKey(); chipKey != "" {
+			if cached, ok := s.RemoteChipVideos[chipKey]; ok && len(cached) > 0 {
 				return nil
 			}
-			if s.RemoteChipLoading == chip.Token {
-				return nil
-			}
-			hp, ok := s.Deps.Catalog.(homeChipsProvider)
-			if !ok {
+			if s.RemoteChipLoading == chipKey {
 				return nil
 			}
 			s.remoteChipSeq++
 			seq := s.remoteChipSeq
-			tok := chip.Token
-			s.RemoteChipLoading = tok
-			chipCmd := func() tea.Msg {
-				ctx, cancel := context.WithTimeout(s.appCtx, feedTimeout)
-				defer cancel()
-				videos, err := hp.FeedByChip(ctx, tok)
-				return RemoteHomeChipMsg{Seq: seq, Token: tok, Videos: videos, Err: err}
+			s.RemoteChipLoading = chipKey
+			if chip.Token != "" {
+				if hp, ok := s.Deps.Catalog.(homeChipsProvider); ok {
+					tok := chip.Token
+					chipCmd := func() tea.Msg {
+						ctx, cancel := context.WithTimeout(s.appCtx, feedTimeout)
+						defer cancel()
+						videos, err := hp.FeedByChip(ctx, tok)
+						return RemoteHomeChipMsg{Seq: seq, Token: chipKey, Videos: videos, Err: err}
+					}
+					return tea.Batch(chipCmd, s.ensureAnimTick())
+				}
 			}
-			return tea.Batch(chipCmd, s.ensureAnimTick())
+			if chip.Query != "" {
+				q := chip.Query
+				cat := s.Deps.Catalog
+				chipCmd := func() tea.Msg {
+					ctx, cancel := context.WithTimeout(s.appCtx, feedTimeout)
+					defer cancel()
+					videos, err := cat.Search(ctx, q)
+					return RemoteHomeChipMsg{Seq: seq, Token: chipKey, Videos: videos, Err: err}
+				}
+				return tea.Batch(chipCmd, s.ensureAnimTick())
+			}
+			s.RemoteChipLoading = ""
 		}
 	}
 	if s.HomeChip != 1 {

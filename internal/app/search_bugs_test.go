@@ -137,7 +137,8 @@ func TestVisibleItemsInvalidatesOnSameLengthSavedSwap(t *testing.T) {
 
 	v1 := model.Video{ID: "id1", Title: "Uno"}
 	v2 := model.Video{ID: "id2", Title: "Dos"}
-	s.Feeds[model.TabHome] = []model.Video{v1, v2}
+	s.ActiveTab = model.TabMusic
+	s.Feeds[model.TabMusic] = []model.Video{v1, v2}
 	s.HomeChip = 2 // Guardados
 	s.SavedIDs = map[string]bool{"id1": true}
 

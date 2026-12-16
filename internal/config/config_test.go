@@ -628,3 +628,24 @@ func TestSaveValPreservesSymlink(t *testing.T) {
 		t.Fatalf("targetFile content = %q, want %q", string(got), "YT_QUALITY=\"1080\"\n")
 	}
 }
+
+func TestLoadHomeChipsCSV(t *testing.T) {
+	clearYTEnv(t)
+	path := filepath.Join(t.TempDir(), "config")
+	if err := os.WriteFile(path, []byte("YT_HOME_CHIPS=\"Software, IA, Linux , , Gaming\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	want := []string{"Software", "IA", "Linux", "Gaming"}
+	if len(cfg.HomeChips) != len(want) {
+		t.Fatalf("HomeChips = %v, want %v", cfg.HomeChips, want)
+	}
+	for i := range want {
+		if cfg.HomeChips[i] != want[i] {
+			t.Fatalf("HomeChips[%d] = %q, want %q", i, cfg.HomeChips[i], want[i])
+		}
+	}
+}

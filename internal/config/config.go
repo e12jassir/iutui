@@ -35,6 +35,7 @@ type Config struct {
 	Prefetch      int
 	DefaultMode   string
 	Home          string
+	HomeChips     []string
 	Lang          string
 	Preview       string
 	ThumbQuality  string
@@ -219,6 +220,7 @@ var knownKeys = []string{
 	"YT_PREFETCH",
 	"YT_DEFAULT_MODE",
 	"YT_HOME",
+	"YT_HOME_CHIPS",
 	"YT_LANG",
 	"YT_PREVIEW",
 	"YT_THUMB_QUALITY",
@@ -356,6 +358,15 @@ func buildConfig(raw map[string]string) Config {
 
 	if v := raw["YT_HOME"]; v != "" {
 		cfg.Home = v
+	}
+	if v := raw["YT_HOME_CHIPS"]; v != "" {
+		var chips []string
+		for _, part := range strings.Split(v, ",") {
+			if trimmed := strings.TrimSpace(part); trimmed != "" {
+				chips = append(chips, trimmed)
+			}
+		}
+		cfg.HomeChips = chips
 	}
 	cfg.Lang = asEnum(raw["YT_LANG"], cfg.Lang, "auto", "es", "en")
 	if v, ok := raw["YT_COOKIES_FILE"]; ok {

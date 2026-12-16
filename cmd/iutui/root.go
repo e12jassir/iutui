@@ -592,6 +592,7 @@ func runTUI(paths platform.Paths) error {
 		ListeningStats:       musicStats,
 		System:               systemAdapter{sys: platform.NewSystem()},
 		InitialHome:          cfg.Home,
+		InitialHomeChips:     cfg.HomeChips,
 		InitialNotify:        &notifyEnabled,
 		InitialQuality:       cfg.Quality,
 		InitialAudioOnly:     cfg.DefaultMode == "audio",
