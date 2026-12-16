@@ -220,8 +220,11 @@ func newRootCmd() *cobra.Command {
 		newTransportCmd("prev", "Return to previous item in queue", player.Prev),
 		newSubscribeCmd(),
 		newChannelsCmd(),
+		newFeedCmd(),
 		newQueueCmd(),
 		newPlaylistsCmd(),
+		newBackupCmd(),
+		newCompletionCmd(),
 		newDoctorCmd(),
 	)
 
@@ -1322,6 +1325,409 @@ func newDoctorCmd() *cobra.Command {
 				homeDir, _ := os.UserHomeDir()
 				specs := cookies.BrowserSpecs(homeDir, os.Getenv("XDG_CONFIG_HOME"), cfg.Browser, cfg.Browsers, exec.LookPath)
 				_, _ = fmt.Fprintf(out, "cookies  none (browsers: %s)\n", strings.Join(specs, ", "))
+			}
+		},
+	}
+}
+
+var newFeedRSSFetcher = func(cacheDir string) *catalog.RSSFetcher {
+	f := catalog.NewRSSFetcher()
+	f.CacheDir = cacheDir
+	return f
+}
+
+func parseFeedSince(raw string) (time.Duration, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, nil
+	}
+	if strings.HasSuffix(s, "d") || strings.HasSuffix(s, "D") {
+		days, err := strconv.Atoi(strings.TrimSpace(s[:len(s)-1]))
+		if err != nil || days < 0 {
+			return 0, fmt.Errorf("invalid --since duration %q", raw)
+		}
+		return time.Duration(days) * 24 * time.Hour, nil
+	}
+	d, err := time.ParseDuration(s)
+	if err != nil || d < 0 {
+		return 0, fmt.Errorf("invalid --since duration %q", raw)
+	}
+	return d, nil
+}
+
+func newFeedCmd() *cobra.Command {
+	var (
+		sinceRaw string
+		limit    int
+		asJSON   bool
+	)
+	cmd := &cobra.Command{
+		Use:   "feed",
+		Short: "Fetch latest videos from subscribed channels via RSS",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			since, err := parseFeedSince(sinceRaw)
+			if err != nil {
+				return err
+			}
+			ctx := cmd.Context()
+			if ctx == nil {
+				ctx = context.Background()
+			}
+			paths := platform.ResolvePaths()
+			st := store.NewTSVStore(paths.StateDir)
+			subs, err := st.Subscriptions(ctx)
+			if err != nil {
+				return err
+			}
+
+			videos := []model.Video{}
+			if len(subs) > 0 {
+				fetcher := newFeedRSSFetcher(paths.CacheDir)
+				fetched, err := fetcher.FetchSubscriptions(ctx, subs)
+				if err != nil {
+					return err
+				}
+				videos = fetched
+			}
+
+			if since > 0 && len(videos) > 0 {
+				cutoff := time.Now().Add(-since)
+				filtered := make([]model.Video, 0, len(videos))
+				for _, v := range videos {
+					if pub, ok := catalog.ParsePublishedTime(v.Published); ok && !pub.Before(cutoff) {
+						filtered = append(filtered, v)
+					}
+				}
+				videos = filtered
+			}
+
+			if limit > 0 && len(videos) > limit {
+				videos = videos[:limit]
+			}
+
+			if asJSON {
+				if videos == nil {
+					videos = []model.Video{}
+				}
+				data, err := json.MarshalIndent(videos, "", "  ")
+				if err != nil {
+					return err
+				}
+				_, err = fmt.Fprintln(cmd.OutOrStdout(), string(data))
+				return err
+			}
+
+			for _, v := range videos {
+				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "%s\t%s\t%s\n", v.ID, v.Channel, v.Title)
+			}
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&sinceRaw, "since", "", "Only include videos published within duration (e.g. 24h, 7d)")
+	cmd.Flags().IntVar(&limit, "limit", 20, "Maximum number of videos to display")
+	cmd.Flags().BoolVar(&asJSON, "json", false, "Output JSON array")
+	return cmd
+}
+
+type backupPayload struct {
+	Version       int                  `json:"version"`
+	ExportedAt    time.Time            `json:"exported_at"`
+	History       []model.Video        `json:"history"`
+	Liked         []model.Video        `json:"liked"`
+	WatchLater    []model.Video        `json:"watch_later"`
+	Subscriptions []string             `json:"subscriptions"`
+	Playlists     []store.UserPlaylist `json:"playlists"`
+}
+
+func newBackupCmd() *cobra.Command {
+	root := &cobra.Command{
+		Use:   "backup",
+		Short: "Export or import iutui local state as JSON",
+	}
+
+	exportCmd := &cobra.Command{
+		Use:   "export [file]",
+		Short: "Export history, liked, watch-later, subscriptions, and playlists to JSON",
+		Args:  cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx := cmd.Context()
+			if ctx == nil {
+				ctx = context.Background()
+			}
+			paths := platform.ResolvePaths()
+			st := store.NewTSVStore(paths.StateDir)
+			ps := store.NewPlaylistStore(paths.StateDir)
+
+			history, err := st.History(ctx)
+			if err != nil {
+				return err
+			}
+			liked, err := st.Liked(ctx)
+			if err != nil {
+				return err
+			}
+			saved, err := st.Saved(ctx)
+			if err != nil {
+				return err
+			}
+			subs, err := st.Subscriptions(ctx)
+			if err != nil {
+				return err
+			}
+			playlists, err := ps.List()
+			if err != nil {
+				return err
+			}
+
+			if history == nil {
+				history = []model.Video{}
+			}
+			if liked == nil {
+				liked = []model.Video{}
+			}
+			if saved == nil {
+				saved = []model.Video{}
+			}
+			if subs == nil {
+				subs = []string{}
+			}
+			if playlists == nil {
+				playlists = []store.UserPlaylist{}
+			}
+
+			payload := backupPayload{
+				Version:       1,
+				ExportedAt:    time.Now().UTC(),
+				History:       history,
+				Liked:         liked,
+				WatchLater:    saved,
+				Subscriptions: subs,
+				Playlists:     playlists,
+			}
+
+			data, err := json.MarshalIndent(payload, "", "  ")
+			if err != nil {
+				return err
+			}
+			data = append(data, '\n')
+
+			if len(args) == 0 || strings.TrimSpace(args[0]) == "" || args[0] == "-" {
+				_, err = cmd.OutOrStdout().Write(data)
+				return err
+			}
+
+			dest := strings.TrimSpace(args[0])
+			if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
+				return err
+			}
+			if err := os.WriteFile(dest, data, 0o600); err != nil {
+				return err
+			}
+			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "exported backup -> %s\n", dest)
+			return nil
+		},
+	}
+
+	importCmd := &cobra.Command{
+		Use:   "import <file>",
+		Short: "Merge a JSON backup non-destructively into local state",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx := cmd.Context()
+			if ctx == nil {
+				ctx = context.Background()
+			}
+			raw, err := os.ReadFile(strings.TrimSpace(args[0]))
+			if err != nil {
+				return err
+			}
+			var payload backupPayload
+			if err := json.Unmarshal(raw, &payload); err != nil {
+				return fmt.Errorf("invalid backup json: %w", err)
+			}
+			if payload.Version != 1 {
+				return fmt.Errorf("unsupported backup version %d", payload.Version)
+			}
+
+			paths := platform.ResolvePaths()
+			st := store.NewTSVStore(paths.StateDir)
+			ps := store.NewPlaylistStore(paths.StateDir)
+
+			existingHist, err := st.History(ctx)
+			if err != nil {
+				return err
+			}
+			seenHist := make(map[string]struct{}, len(existingHist))
+			for _, v := range existingHist {
+				seenHist[v.ID] = struct{}{}
+			}
+			addedHist := 0
+			for i := len(payload.History) - 1; i >= 0; i-- {
+				v := payload.History[i]
+				if strings.TrimSpace(v.ID) == "" {
+					continue
+				}
+				if _, dup := seenHist[v.ID]; dup {
+					continue
+				}
+				if err := st.RecordHistory(ctx, v); err != nil {
+					return err
+				}
+				seenHist[v.ID] = struct{}{}
+				addedHist++
+			}
+
+			existingLiked, err := st.Liked(ctx)
+			if err != nil {
+				return err
+			}
+			seenLiked := make(map[string]struct{}, len(existingLiked))
+			for _, v := range existingLiked {
+				seenLiked[v.ID] = struct{}{}
+			}
+			addedLiked := 0
+			for _, v := range payload.Liked {
+				if strings.TrimSpace(v.ID) == "" {
+					continue
+				}
+				if _, dup := seenLiked[v.ID]; dup {
+					continue
+				}
+				if _, err := st.ToggleLiked(ctx, v); err != nil {
+					return err
+				}
+				seenLiked[v.ID] = struct{}{}
+				addedLiked++
+			}
+
+			existingSaved, err := st.Saved(ctx)
+			if err != nil {
+				return err
+			}
+			seenSaved := make(map[string]struct{}, len(existingSaved))
+			for _, v := range existingSaved {
+				seenSaved[v.ID] = struct{}{}
+			}
+			addedSaved := 0
+			for _, v := range payload.WatchLater {
+				if strings.TrimSpace(v.ID) == "" {
+					continue
+				}
+				if _, dup := seenSaved[v.ID]; dup {
+					continue
+				}
+				if _, err := st.ToggleSaved(ctx, v); err != nil {
+					return err
+				}
+				seenSaved[v.ID] = struct{}{}
+				addedSaved++
+			}
+
+			existingSubs, err := st.Subscriptions(ctx)
+			if err != nil {
+				return err
+			}
+			seenSubs := make(map[string]struct{}, len(existingSubs))
+			for _, ref := range existingSubs {
+				seenSubs[strings.ToLower(strings.TrimSpace(ref))] = struct{}{}
+			}
+			addedSubs := 0
+			for _, ref := range payload.Subscriptions {
+				trimmed := strings.TrimSpace(ref)
+				if trimmed == "" {
+					continue
+				}
+				key := strings.ToLower(trimmed)
+				if _, dup := seenSubs[key]; dup {
+					continue
+				}
+				if _, err := st.ToggleSubscription(ctx, trimmed); err != nil {
+					return err
+				}
+				seenSubs[key] = struct{}{}
+				addedSubs++
+			}
+
+			existingPls, err := ps.List()
+			if err != nil {
+				return err
+			}
+			byID := make(map[string]store.UserPlaylist, len(existingPls))
+			byName := make(map[string]store.UserPlaylist, len(existingPls))
+			for _, pl := range existingPls {
+				byID[pl.ID] = pl
+				byName[strings.ToLower(strings.TrimSpace(pl.Name))] = pl
+			}
+			addedPlaylists := 0
+			for _, pl := range payload.Playlists {
+				name := strings.TrimSpace(pl.Name)
+				if name == "" {
+					continue
+				}
+				target, ok := byID[pl.ID]
+				if !ok {
+					target, ok = byName[strings.ToLower(name)]
+				}
+				if !ok {
+					created, err := ps.Create(name)
+					if err != nil {
+						return err
+					}
+					target = created
+					byID[target.ID] = target
+					byName[strings.ToLower(name)] = target
+					addedPlaylists++
+				}
+				seenVids := make(map[string]struct{}, len(target.Videos))
+				for _, v := range target.Videos {
+					seenVids[v.ID] = struct{}{}
+				}
+				for _, v := range pl.Videos {
+					if strings.TrimSpace(v.ID) == "" {
+						continue
+					}
+					if _, dup := seenVids[v.ID]; dup {
+						continue
+					}
+					if _, err := ps.ToggleVideo(target.ID, v); err != nil {
+						return err
+					}
+					seenVids[v.ID] = struct{}{}
+				}
+			}
+
+			_, _ = fmt.Fprintf(
+				cmd.OutOrStdout(),
+				"imported: history=%d liked=%d watch_later=%d subscriptions=%d playlists=%d\n",
+				addedHist, addedLiked, addedSaved, addedSubs, addedPlaylists,
+			)
+			return nil
+		},
+	}
+
+	root.AddCommand(exportCmd, importCmd)
+	return root
+}
+
+func newCompletionCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:                   "completion [bash|zsh|fish|powershell]",
+		Short:                 "Generate shell completion script",
+		DisableFlagsInUseLine: true,
+		ValidArgs:             []string{"bash", "zsh", "fish", "powershell"},
+		Args:                  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			switch strings.ToLower(strings.TrimSpace(args[0])) {
+			case "bash":
+				return cmd.Root().GenBashCompletionV2(cmd.OutOrStdout(), true)
+			case "zsh":
+				return cmd.Root().GenZshCompletion(cmd.OutOrStdout())
+			case "fish":
+				return cmd.Root().GenFishCompletion(cmd.OutOrStdout(), true)
+			case "powershell":
+				return cmd.Root().GenPowerShellCompletionWithDesc(cmd.OutOrStdout())
+			default:
+				return fmt.Errorf("unsupported shell %q (valid: bash, zsh, fish, powershell)", args[0])
 			}
 		},
 	}

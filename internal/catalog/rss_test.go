@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -453,5 +454,233 @@ func TestFetchSubscriptionsRSS(t *testing.T) {
 		if videos[99].ID != "aa0020" {
 			t.Errorf("videos[99].ID = %q, want aa0020", videos[99].ID)
 		}
+	})
+}
+
+func TestRSSFetcherConditionalCache(t *testing.T) {
+	const chanID = "UCcacheTest1111111111111"
+
+	feedV1 := `<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns:yt="http://www.youtube.com/xml/schemas/2015" xmlns="http://www.w3.org/2005/Atom">
+  <title>Cache Channel</title>
+  <entry>
+    <yt:videoId>vidCache001</yt:videoId>
+    <title>First Video</title>
+    <author><name>Cache Channel</name></author>
+    <published>2025-02-01T10:00:00Z</published>
+  </entry>
+</feed>`
+
+	feedV2 := `<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns:yt="http://www.youtube.com/xml/schemas/2015" xmlns="http://www.w3.org/2005/Atom">
+  <title>Cache Channel</title>
+  <entry>
+    <yt:videoId>vidCache002</yt:videoId>
+    <title>Second Video</title>
+    <author><name>Cache Channel</name></author>
+    <published>2025-02-02T10:00:00Z</published>
+  </entry>
+  <entry>
+    <yt:videoId>vidCache001</yt:videoId>
+    <title>First Video</title>
+    <author><name>Cache Channel</name></author>
+    <published>2025-02-01T10:00:00Z</published>
+  </entry>
+</feed>`
+
+	tests := []struct {
+		name           string
+		etagV1         string
+		lastModV1      string
+		etagV2         string
+		lastModV2      string
+		wantHeaderName string
+		wantHeaderVal  string
+	}{
+		{
+			name:           "ETag If-None-Match 304 hit then 200 refresh",
+			etagV1:         `"etag-v1"`,
+			etagV2:         `"etag-v2"`,
+			wantHeaderName: "If-None-Match",
+			wantHeaderVal:  `"etag-v1"`,
+		},
+		{
+			name:           "Last-Modified If-Modified-Since 304 hit then 200 refresh",
+			lastModV1:      "Sat, 01 Feb 2025 10:00:00 GMT",
+			lastModV2:      "Sun, 02 Feb 2025 10:00:00 GMT",
+			wantHeaderName: "If-Modified-Since",
+			wantHeaderVal:  "Sat, 01 Feb 2025 10:00:00 GMT",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var (
+				mu          sync.Mutex
+				stage       = 1
+				sawCondHdr  bool
+				statusCodes []int
+			)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				curStage := stage
+				if r.Header.Get(tc.wantHeaderName) == tc.wantHeaderVal {
+					sawCondHdr = true
+				}
+				mu.Unlock()
+
+				switch curStage {
+				case 1:
+					if tc.etagV1 != "" {
+						w.Header().Set("ETag", tc.etagV1)
+					}
+					if tc.lastModV1 != "" {
+						w.Header().Set("Last-Modified", tc.lastModV1)
+					}
+					mu.Lock()
+					statusCodes = append(statusCodes, http.StatusOK)
+					mu.Unlock()
+					_, _ = w.Write([]byte(feedV1))
+				case 2:
+					if r.Header.Get(tc.wantHeaderName) == tc.wantHeaderVal {
+						mu.Lock()
+						statusCodes = append(statusCodes, http.StatusNotModified)
+						mu.Unlock()
+						w.WriteHeader(http.StatusNotModified)
+						return
+					}
+					http.Error(w, "missing conditional header", http.StatusBadRequest)
+				case 3:
+					if tc.etagV2 != "" {
+						w.Header().Set("ETag", tc.etagV2)
+					}
+					if tc.lastModV2 != "" {
+						w.Header().Set("Last-Modified", tc.lastModV2)
+					}
+					mu.Lock()
+					statusCodes = append(statusCodes, http.StatusOK)
+					mu.Unlock()
+					_, _ = w.Write([]byte(feedV2))
+				}
+			}))
+			defer srv.Close()
+
+			fetcher := NewRSSFetcher()
+			fetcher.Client = newRSSRedirectClient(srv)
+
+			// 1. Initial 200 OK fetch populates cache.
+			v1, err := fetcher.FetchSubscriptions(context.Background(), []string{chanID})
+			if err != nil {
+				t.Fatalf("stage 1 fetch: %v", err)
+			}
+			if len(v1) != 1 || v1[0].ID != "vidCache001" {
+				t.Fatalf("stage 1 videos = %+v, want [vidCache001]", v1)
+			}
+			// Mutate returned slice to verify clone isolation.
+			v1[0].Title = "mutated"
+
+			// 2. Conditional 304 Not Modified returns cloned cached videos.
+			mu.Lock()
+			stage = 2
+			mu.Unlock()
+			vCached, err := fetcher.FetchSubscriptions(context.Background(), []string{chanID})
+			if err != nil {
+				t.Fatalf("stage 2 fetch: %v", err)
+			}
+			if len(vCached) != 1 || vCached[0].ID != "vidCache001" || vCached[0].Title != "First Video" {
+				t.Fatalf("stage 2 cached videos = %+v, want unmodified First Video", vCached)
+			}
+
+			// 3. Upstream 200 OK refreshes cache with new videos.
+			mu.Lock()
+			stage = 3
+			mu.Unlock()
+			v2, err := fetcher.FetchSubscriptions(context.Background(), []string{chanID})
+			if err != nil {
+				t.Fatalf("stage 3 fetch: %v", err)
+			}
+			if len(v2) != 2 || v2[0].ID != "vidCache002" {
+				t.Fatalf("stage 3 videos = %+v, want [vidCache002, vidCache001]", v2)
+			}
+
+			mu.Lock()
+			defer mu.Unlock()
+			if !sawCondHdr {
+				t.Errorf("expected conditional header %s=%q to be sent", tc.wantHeaderName, tc.wantHeaderVal)
+			}
+			wantCodes := []int{http.StatusOK, http.StatusNotModified, http.StatusOK}
+			if !slices.Equal(statusCodes, wantCodes) {
+				t.Errorf("statusCodes = %v, want %v", statusCodes, wantCodes)
+			}
+		})
+	}
+
+	t.Run("disk persistence reloads cache across RSSFetcher instances", func(t *testing.T) {
+		cacheDir := t.TempDir()
+		var notModifiedHits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("If-None-Match") == `"disk-etag"` {
+				notModifiedHits.Add(1)
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+			w.Header().Set("ETag", `"disk-etag"`)
+			_, _ = w.Write([]byte(feedV1))
+		}))
+		defer srv.Close()
+
+		f1 := NewRSSFetcher()
+		f1.Client = newRSSRedirectClient(srv)
+		f1.CacheDir = cacheDir
+		if _, err := f1.FetchSubscriptions(context.Background(), []string{chanID}); err != nil {
+			t.Fatalf("first fetcher: %v", err)
+		}
+
+		f2 := NewRSSFetcher()
+		f2.Client = newRSSRedirectClient(srv)
+		f2.CacheDir = cacheDir
+		videos, err := f2.FetchSubscriptions(context.Background(), []string{chanID})
+		if err != nil {
+			t.Fatalf("second fetcher: %v", err)
+		}
+		if len(videos) != 1 || videos[0].ID != "vidCache001" {
+			t.Fatalf("disk-cached videos = %+v, want [vidCache001]", videos)
+		}
+		if notModifiedHits.Load() != 1 {
+			t.Fatalf("expected 1 304 hit from persisted disk cache, got %d", notModifiedHits.Load())
+		}
+	})
+
+	t.Run("concurrent fetches are race-free", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("If-None-Match") == `"race-etag"` {
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+			w.Header().Set("ETag", `"race-etag"`)
+			_, _ = w.Write([]byte(feedV1))
+		}))
+		defer srv.Close()
+
+		fetcher := NewRSSFetcher()
+		fetcher.Client = newRSSRedirectClient(srv)
+		fetcher.CacheDir = t.TempDir()
+
+		var wg sync.WaitGroup
+		for i := 0; i < 8; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				videos, err := fetcher.FetchSubscriptions(context.Background(), []string{chanID})
+				if err != nil {
+					t.Errorf("concurrent fetch error: %v", err)
+					return
+				}
+				if len(videos) != 1 || videos[0].ID != "vidCache001" {
+					t.Errorf("unexpected concurrent videos: %+v", videos)
+				}
+			}()
+		}
+		wg.Wait()
 	})
 }

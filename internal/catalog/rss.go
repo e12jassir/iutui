@@ -2,11 +2,14 @@ package catalog
 
 import (
 	"context"
+	"encoding/json"
 	"encoding/xml"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -19,7 +22,332 @@ const (
 	youtubeFeedBase         = "https://www.youtube.com/feeds/videos.xml?channel_id="
 	maxRSSFetchWorkers      = 6
 	maxSubscriptionRSSItems = 100
+	rssCacheFileName        = "rss_etag_cache.json"
 )
+
+type rssCacheEntry struct {
+	ETag         string        `json:"etag,omitempty"`
+	LastModified string        `json:"last_modified,omitempty"`
+	Videos       []model.Video `json:"videos,omitempty"`
+}
+
+// RSSFetcher retrieves YouTube Atom RSS feeds using conditional HTTP requests
+// (ETag / Last-Modified -> 304 Not Modified) backed by a concurrency-safe
+// in-memory cache and optional disk persistence when CacheDir is configured.
+type RSSFetcher struct {
+	Client   *http.Client
+	CacheDir string
+
+	mu     sync.RWMutex
+	cache  map[string]rssCacheEntry
+	loaded bool
+}
+
+// NewRSSFetcher constructs an RSSFetcher with a default HTTP client.
+func NewRSSFetcher() *RSSFetcher {
+	return &RSSFetcher{
+		Client: &http.Client{Timeout: 15 * time.Second},
+		cache:  make(map[string]rssCacheEntry),
+	}
+}
+
+func cloneVideos(videos []model.Video) []model.Video {
+	if videos == nil {
+		return nil
+	}
+	out := make([]model.Video, len(videos))
+	copy(out, videos)
+	return out
+}
+
+func (f *RSSFetcher) cacheKey(feedURL string) string {
+	if cid := channelIDFromFeedURL(feedURL); cid != "" {
+		return cid
+	}
+	return strings.TrimSpace(feedURL)
+}
+
+func (f *RSSFetcher) ensureLoaded() {
+	f.mu.RLock()
+	loaded := f.loaded
+	f.mu.RUnlock()
+	if loaded {
+		return
+	}
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.loaded {
+		return
+	}
+	if f.cache == nil {
+		f.cache = make(map[string]rssCacheEntry)
+	}
+	f.loaded = true
+
+	dir := strings.TrimSpace(f.CacheDir)
+	if dir == "" {
+		return
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, rssCacheFileName))
+	if err != nil || len(raw) == 0 {
+		return
+	}
+	var disk map[string]rssCacheEntry
+	if err := json.Unmarshal(raw, &disk); err != nil {
+		return
+	}
+	for k, v := range disk {
+		if _, exists := f.cache[k]; !exists {
+			f.cache[k] = rssCacheEntry{
+				ETag:         v.ETag,
+				LastModified: v.LastModified,
+				Videos:       cloneVideos(v.Videos),
+			}
+		}
+	}
+}
+
+func (f *RSSFetcher) lookupCache(key string) (rssCacheEntry, bool) {
+	f.ensureLoaded()
+	f.mu.RLock()
+	entry, ok := f.cache[key]
+	if ok {
+		entry.Videos = cloneVideos(entry.Videos)
+	}
+	f.mu.RUnlock()
+	return entry, ok
+}
+
+func (f *RSSFetcher) storeCache(key string, entry rssCacheEntry) {
+	f.ensureLoaded()
+	f.mu.Lock()
+	if f.cache == nil {
+		f.cache = make(map[string]rssCacheEntry)
+	}
+	f.cache[key] = rssCacheEntry{
+		ETag:         entry.ETag,
+		LastModified: entry.LastModified,
+		Videos:       cloneVideos(entry.Videos),
+	}
+	dir := strings.TrimSpace(f.CacheDir)
+	var snapshot []byte
+	if dir != "" {
+		snapshot, _ = json.Marshal(f.cache)
+	}
+	f.mu.Unlock()
+
+	if dir == "" || len(snapshot) == 0 {
+		return
+	}
+	// Persist best-effort; ignore disk errors cleanly.
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return
+	}
+	tmp, err := os.CreateTemp(dir, ".rss-cache-*.tmp")
+	if err != nil {
+		return
+	}
+	tmpPath := tmp.Name()
+	if _, err := tmp.Write(snapshot); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return
+	}
+	if err := os.Rename(tmpPath, filepath.Join(dir, rssCacheFileName)); err != nil {
+		_ = os.Remove(tmpPath)
+	}
+}
+
+// FetchFeed retrieves a single YouTube Atom feed using conditional HTTP headers
+// when a cached entry exists for the feed's channel. On 304 Not Modified it returns
+// a cloned copy of the cached videos without re-parsing XML.
+func (f *RSSFetcher) FetchFeed(ctx context.Context, feedURL string) ([]model.Video, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(feedURL) == "" {
+		return nil, fmt.Errorf("rss: empty feed URL")
+	}
+
+	client := f.Client
+	if client == nil {
+		client = &http.Client{Timeout: 15 * time.Second}
+	}
+
+	key := f.cacheKey(feedURL)
+	cached, hasCached := f.lookupCache(key)
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, feedURL, nil)
+	if err != nil {
+		return nil, fmt.Errorf("rss: build request: %w", err)
+	}
+	req.Header.Set("Accept", "application/atom+xml, application/xml, text/xml")
+	if hasCached {
+		if cached.ETag != "" {
+			req.Header.Set("If-None-Match", cached.ETag)
+		}
+		if cached.LastModified != "" {
+			req.Header.Set("If-Modified-Since", cached.LastModified)
+		}
+	}
+
+	resp, err := client.Do(req)
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		return nil, fmt.Errorf("rss: fetch %s: %w", feedURL, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode == http.StatusNotModified && hasCached {
+		return cloneVideos(cached.Videos), nil
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("rss: unexpected status %d for %s", resp.StatusCode, feedURL)
+	}
+
+	const maxFeedBytes = 10 << 20
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxFeedBytes))
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		return nil, fmt.Errorf("rss: read response: %w", err)
+	}
+
+	videos, err := ParseAtomFeed(body)
+	if err != nil {
+		return nil, err
+	}
+
+	f.storeCache(key, rssCacheEntry{
+		ETag:         strings.TrimSpace(resp.Header.Get("ETag")),
+		LastModified: strings.TrimSpace(resp.Header.Get("Last-Modified")),
+		Videos:       videos,
+	})
+	return cloneVideos(videos), nil
+}
+
+// FetchSubscriptions resolves channelRefs into YouTube Atom feed URLs, fetches
+// them concurrently using the fetcher's conditional HTTP cache, merges and
+// deduplicates entries by ID, and returns up to 100 videos sorted newest-first.
+func (f *RSSFetcher) FetchSubscriptions(ctx context.Context, channelRefs []string) ([]model.Video, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	seenURLs := make(map[string]struct{}, len(channelRefs))
+	feedURLs := make([]string, 0, len(channelRefs))
+	for _, ref := range channelRefs {
+		feedURL := ChannelFeedURL(ref)
+		if feedURL == "" {
+			continue
+		}
+		if _, dup := seenURLs[feedURL]; dup {
+			continue
+		}
+		seenURLs[feedURL] = struct{}{}
+		feedURLs = append(feedURLs, feedURL)
+	}
+	if len(feedURLs) == 0 {
+		return []model.Video{}, nil
+	}
+
+	type rssJob struct {
+		idx int
+		url string
+	}
+	type rssResult struct {
+		videos []model.Video
+		err    error
+	}
+
+	workers := min(maxRSSFetchWorkers, len(feedURLs))
+	jobs := make(chan rssJob, len(feedURLs))
+	for i, feedURL := range feedURLs {
+		jobs <- rssJob{idx: i, url: feedURL}
+	}
+	close(jobs)
+
+	results := make([]rssResult, len(feedURLs))
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for job := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
+				videos, err := f.FetchFeed(ctx, job.url)
+				if err == nil {
+					if cid := channelIDFromFeedURL(job.url); cid != "" {
+						for j := range videos {
+							if videos[j].ChannelID == "" {
+								videos[j].ChannelID = cid
+							}
+						}
+					}
+				}
+				results[job.idx] = rssResult{videos: videos, err: err}
+			}
+		}()
+	}
+	wg.Wait()
+
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, ctxErr
+	}
+
+	var (
+		successCount int
+		firstErr     error
+		merged       []model.Video
+	)
+	for _, res := range results {
+		if res.err != nil {
+			if firstErr == nil {
+				firstErr = res.err
+			}
+			continue
+		}
+		successCount++
+		merged = append(merged, res.videos...)
+	}
+
+	if successCount == 0 {
+		return nil, firstErr
+	}
+
+	sortVideosNewestFirst(merged)
+
+	deduped := make([]model.Video, 0, min(len(merged), maxSubscriptionRSSItems))
+	seenIDs := make(map[string]int, len(merged))
+	for _, v := range merged {
+		if idx, dup := seenIDs[v.ID]; dup {
+			mergeVideoFields(&deduped[idx], v)
+			continue
+		}
+		seenIDs[v.ID] = len(deduped)
+		deduped = append(deduped, v)
+		if len(deduped) >= maxSubscriptionRSSItems {
+			break
+		}
+	}
+	return deduped, nil
+}
 
 // ChannelFeedURL normalizes a YouTube channel ID (e.g. "UC...") or channel URL
 // (e.g. "https://www.youtube.com/channel/UC...") into its Atom RSS feed URL.
@@ -196,116 +524,8 @@ func FetchRSSFeed(ctx context.Context, client *http.Client, feedURL string) ([]m
 // when at least one feed succeeds; if no channelRefs resolve to an RSS URL, an empty
 // slice is returned without error.
 func FetchSubscriptionsRSS(ctx context.Context, client *http.Client, channelRefs []string) ([]model.Video, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-
-	seenURLs := make(map[string]struct{}, len(channelRefs))
-	feedURLs := make([]string, 0, len(channelRefs))
-	for _, ref := range channelRefs {
-		feedURL := ChannelFeedURL(ref)
-		if feedURL == "" {
-			continue
-		}
-		if _, dup := seenURLs[feedURL]; dup {
-			continue
-		}
-		seenURLs[feedURL] = struct{}{}
-		feedURLs = append(feedURLs, feedURL)
-	}
-	if len(feedURLs) == 0 {
-		return []model.Video{}, nil
-	}
-
-	if client == nil {
-		client = &http.Client{Timeout: 15 * time.Second}
-	}
-
-	type rssJob struct {
-		idx int
-		url string
-	}
-	type rssResult struct {
-		videos []model.Video
-		err    error
-	}
-
-	workers := min(maxRSSFetchWorkers, len(feedURLs))
-	jobs := make(chan rssJob, len(feedURLs))
-	for i, feedURL := range feedURLs {
-		jobs <- rssJob{idx: i, url: feedURL}
-	}
-	close(jobs)
-
-	results := make([]rssResult, len(feedURLs))
-	var wg sync.WaitGroup
-	for i := 0; i < workers; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for job := range jobs {
-				if ctx.Err() != nil {
-					return
-				}
-				videos, err := FetchRSSFeed(ctx, client, job.url)
-				if err == nil {
-					if cid := channelIDFromFeedURL(job.url); cid != "" {
-						for j := range videos {
-							if videos[j].ChannelID == "" {
-								videos[j].ChannelID = cid
-							}
-						}
-					}
-				}
-				results[job.idx] = rssResult{videos: videos, err: err}
-			}
-		}()
-	}
-	wg.Wait()
-
-	if ctxErr := ctx.Err(); ctxErr != nil {
-		return nil, ctxErr
-	}
-
-	var (
-		successCount int
-		firstErr     error
-		merged       []model.Video
-	)
-	for _, res := range results {
-		if res.err != nil {
-			if firstErr == nil {
-				firstErr = res.err
-			}
-			continue
-		}
-		successCount++
-		merged = append(merged, res.videos...)
-	}
-
-	if successCount == 0 {
-		return nil, firstErr
-	}
-
-	sortVideosNewestFirst(merged)
-
-	deduped := make([]model.Video, 0, min(len(merged), maxSubscriptionRSSItems))
-	seenIDs := make(map[string]int, len(merged))
-	for _, v := range merged {
-		if idx, dup := seenIDs[v.ID]; dup {
-			mergeVideoFields(&deduped[idx], v)
-			continue
-		}
-		seenIDs[v.ID] = len(deduped)
-		deduped = append(deduped, v)
-		if len(deduped) >= maxSubscriptionRSSItems {
-			break
-		}
-	}
-	return deduped, nil
+	fetcher := &RSSFetcher{Client: client}
+	return fetcher.FetchSubscriptions(ctx, channelRefs)
 }
 
 func mergeVideoFields(dst *model.Video, src model.Video) {
@@ -335,6 +555,11 @@ func channelIDFromFeedURL(feedURL string) string {
 		return ""
 	}
 	return strings.TrimSpace(u.Query().Get("channel_id"))
+}
+
+// ParsePublishedTime parses an RFC3339 or YYYY-MM-DD published timestamp.
+func ParsePublishedTime(raw string) (time.Time, bool) {
+	return parsePublishedTime(raw)
 }
 
 func parsePublishedTime(raw string) (time.Time, bool) {
