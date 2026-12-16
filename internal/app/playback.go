@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/e12jassir/iutui/internal/i18n"
@@ -55,6 +56,18 @@ type playlistController interface {
 	PlayPlaylistIndex(ctx context.Context, index int) error
 	RemovePlaylistIndex(ctx context.Context, index int) error
 	ClearPlaylist(ctx context.Context) error
+}
+
+type playlistMover interface {
+	MovePlaylistIndex(ctx context.Context, fromIdx, toIdx int) error
+}
+
+type playlistShuffler interface {
+	ShufflePlaylist(ctx context.Context) error
+}
+
+type nextEnqueuer interface {
+	EnqueueNext(ctx context.Context, v model.Video) error
 }
 
 type playFromStarter interface {
@@ -696,6 +709,141 @@ func (s *State) EnqueueSelected() (*State, tea.Cmd) {
 		return nil
 	}
 	return s, tea.Batch(toastCmd, enqCmd)
+}
+
+// EnqueueNextSelected inserts the highlighted video right after the currently playing track.
+func (s *State) EnqueueNextSelected() (*State, tea.Cmd) {
+	v, ok := s.SelectedVideo()
+	if !ok || s.Deps.Engine == nil {
+		return s, nil
+	}
+	if p, ok := s.Deps.Engine.(streamPrefetcher); ok {
+		p.Prefetch(v)
+	}
+	s.Queue = append([]model.Video{v}, s.Queue...)
+	toastMsg := "󰐑 A continuación: " + v.Title
+	if s.Lang == i18n.LangEN {
+		toastMsg = "󰐑 Play next: " + v.Title
+	}
+	if ne, ok := s.Deps.Engine.(nextEnqueuer); ok {
+		return s, s.engineCmd(func(ctx context.Context) error {
+			return ne.EnqueueNext(ctx, v)
+		}, toastMsg)
+	}
+	return s, s.engineCmd(func(ctx context.Context) error {
+		return s.Deps.Engine.Enqueue(ctx, v)
+	}, toastMsg)
+}
+
+// MoveQueueSelected swaps the highlighted queue entry by delta (+1 down, -1 up) optimistically
+// and dispatches MovePlaylistIndex to the player engine when supported.
+func (s *State) MoveQueueSelected(delta int) (*State, tea.Cmd) {
+	defer s.syncMouseSnapshot()
+	if delta == 0 || s.QueueIdx < 0 || s.QueueIdx >= len(s.MPVPlaylist) {
+		return s, nil
+	}
+	idx := s.QueueIdx
+	target := idx + delta
+	if target < 0 || target >= len(s.MPVPlaylist) {
+		return s, nil
+	}
+	s.MPVPlaylist[idx], s.MPVPlaylist[target] = s.MPVPlaylist[target], s.MPVPlaylist[idx]
+	s.MPVPlaylist[idx].Index = idx
+	s.MPVPlaylist[target].Index = target
+	s.QueueIdx = target
+	s.syncQueueScroll()
+	if pm, ok := s.Deps.Engine.(playlistMover); ok {
+		return s, s.engineCmd(func(ctx context.Context) error {
+			return pm.MovePlaylistIndex(ctx, idx, target)
+		}, "")
+	}
+	return s, nil
+}
+
+// ShuffleQueue shuffles the active mpv queue, reloads the queue drawer, and shows a toast.
+func (s *State) ShuffleQueue() (*State, tea.Cmd) {
+	if s.Deps.Engine == nil {
+		return s, nil
+	}
+	ps, ok := s.Deps.Engine.(playlistShuffler)
+	if !ok {
+		return s, nil
+	}
+	toastMsg := "󰒟 Cola mezclada"
+	if s.Lang == i18n.LangEN {
+		toastMsg = "󰒟 Queue shuffled"
+	}
+	toast := s.toastCmd(toastMsg)
+	ctx := s.appCtx
+	eng := s.Deps.Engine
+	shuffleCmd := func() tea.Msg {
+		if err := ps.ShufflePlaylist(ctx); err != nil {
+			return ActionResultMsg{Err: err}
+		}
+		if pc, ok := eng.(playlistController); ok {
+			items, err := pc.Playlist(ctx)
+			return QueueLoadedMsg{Items: items, Err: err}
+		}
+		return nil
+	}
+	return s, tea.Batch(toast, shuffleCmd)
+}
+
+// SaveQueueAsLocalPlaylist persists the current live queue as a new local playlist.
+func (s *State) SaveQueueAsLocalPlaylist() (*State, tea.Cmd) {
+	if s.Deps.Playlists == nil {
+		return s, s.toastCmd(s.Catalog().App.ToastPlaylistUnavail)
+	}
+	src := s.MPVPlaylist
+	if len(src) == 0 {
+		src = s.localQueuePlaylist()
+	}
+	videos := make([]model.Video, 0, len(src))
+	seen := make(map[string]bool, len(src))
+	for _, it := range src {
+		vid := strings.TrimSpace(it.VideoID)
+		if vid == "" {
+			vid = player.ExtractYouTubeID(it.Filename)
+		}
+		if vid == "" {
+			vid = strings.TrimSpace(it.Filename)
+		}
+		if vid == "" || seen[vid] {
+			continue
+		}
+		seen[vid] = true
+		title := strings.TrimSpace(it.Title)
+		if title == "" {
+			title = vid
+		}
+		artist := strings.TrimSpace(it.Artist)
+		if strings.EqualFold(artist, "YouTube") || strings.EqualFold(artist, "Mix / Cola") || strings.EqualFold(artist, "Mix / Queue") {
+			artist = ""
+		}
+		videos = append(videos, model.Video{
+			ID:       vid,
+			Title:    title,
+			Channel:  artist,
+			Duration: strings.TrimSpace(it.Duration),
+		})
+	}
+	if len(videos) == 0 {
+		emptyMsg := "Cola vacía"
+		if s.Lang == i18n.LangEN {
+			emptyMsg = "Queue is empty"
+		}
+		return s, s.toastCmd(emptyMsg)
+	}
+	name := "Mix " + time.Now().Format("2006-01-02 15:04")
+	pl, err := s.Deps.Playlists.Create(name)
+	if err != nil {
+		return s, s.toastCmd(err.Error())
+	}
+	for _, v := range videos {
+		_, _ = s.Deps.Playlists.ToggleVideo(pl.ID, v)
+	}
+	s.refreshPlaylistModalItems()
+	return s, s.toastCmd(i18n.Format(s.Catalog().App.ToastPlaylistCreated, map[string]string{"name": pl.Name}))
 }
 
 func (s *State) localQueuePlaylist() []player.PlaylistItem {

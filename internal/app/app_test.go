@@ -4391,3 +4391,330 @@ func TestDetailsPanelHitRelatedScrollOffset(t *testing.T) {
 	}
 	_ = eng
 }
+
+type djQueueSpyEngine struct {
+	*player.FakeEngine
+	mu           sync.Mutex
+	moves        [][2]int
+	shuffles     int
+	enqueuedNext []model.Video
+	playlist     []player.PlaylistItem
+}
+
+func (d *djQueueSpyEngine) Playlist(_ context.Context) ([]player.PlaylistItem, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return append([]player.PlaylistItem(nil), d.playlist...), nil
+}
+
+func (d *djQueueSpyEngine) PlayPlaylistIndex(_ context.Context, _ int) error   { return nil }
+func (d *djQueueSpyEngine) RemovePlaylistIndex(_ context.Context, _ int) error { return nil }
+func (d *djQueueSpyEngine) ClearPlaylist(_ context.Context) error              { return nil }
+
+func (d *djQueueSpyEngine) MovePlaylistIndex(_ context.Context, fromIdx, toIdx int) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.moves = append(d.moves, [2]int{fromIdx, toIdx})
+	return nil
+}
+
+func (d *djQueueSpyEngine) ShufflePlaylist(_ context.Context) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.shuffles++
+	return nil
+}
+
+func (d *djQueueSpyEngine) EnqueueNext(_ context.Context, v model.Video) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.enqueuedNext = append(d.enqueuedNext, v)
+	return nil
+}
+
+type stubPlaylistStore struct {
+	mu    sync.Mutex
+	lists []store.UserPlaylist
+}
+
+func (p *stubPlaylistStore) List() ([]store.UserPlaylist, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]store.UserPlaylist(nil), p.lists...), nil
+}
+
+func (p *stubPlaylistStore) Get(id string) (store.UserPlaylist, bool, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, pl := range p.lists {
+		if pl.ID == id {
+			return pl, true, nil
+		}
+	}
+	return store.UserPlaylist{}, false, nil
+}
+
+func (p *stubPlaylistStore) Create(name string) (store.UserPlaylist, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	pl := store.UserPlaylist{
+		ID:   fmt.Sprintf("pl-%d", len(p.lists)+1),
+		Name: name,
+	}
+	p.lists = append(p.lists, pl)
+	return pl, nil
+}
+
+func (p *stubPlaylistStore) Delete(id string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for i, pl := range p.lists {
+		if pl.ID == id {
+			p.lists = append(p.lists[:i], p.lists[i+1:]...)
+			return nil
+		}
+	}
+	return nil
+}
+
+func (p *stubPlaylistStore) ToggleVideo(playlistID string, v model.Video) (bool, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for i := range p.lists {
+		if p.lists[i].ID == playlistID {
+			for j, existing := range p.lists[i].Videos {
+				if existing.ID == v.ID {
+					p.lists[i].Videos = append(p.lists[i].Videos[:j], p.lists[i].Videos[j+1:]...)
+					return false, nil
+				}
+			}
+			p.lists[i].Videos = append(p.lists[i].Videos, v)
+			return true, nil
+		}
+	}
+	return false, errors.New("playlist not found")
+}
+
+func (p *stubPlaylistStore) RemoveVideo(playlistID, videoID string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for i := range p.lists {
+		if p.lists[i].ID == playlistID {
+			for j, existing := range p.lists[i].Videos {
+				if existing.ID == videoID {
+					p.lists[i].Videos = append(p.lists[i].Videos[:j], p.lists[i].Videos[j+1:]...)
+					return nil
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func TestDJQueueControls(t *testing.T) {
+	spy := &djQueueSpyEngine{
+		FakeEngine: player.NewFakeEngine(),
+		playlist: []player.PlaylistItem{
+			{Index: 0, VideoID: "vid01", Title: "Track B", Artist: "Artist B"},
+			{Index: 1, VideoID: "vid02", Title: "Track A", Artist: "Artist A"},
+		},
+	}
+	plStore := &stubPlaylistStore{}
+	s := NewState(Dependencies{Engine: spy, Playlists: plStore})
+	defer s.Close()
+	s.Width, s.Height = 120, 36
+	s.PlayerStatus.IsRunning = true
+	s.Feeds[model.TabHome] = []model.Video{
+		{ID: "vid01", Title: "Go Concurrency", Channel: "GoDev", Duration: "12:00"},
+		{ID: "vid02", Title: "Bubble Tea", Channel: "Charm", Duration: "08:30"},
+	}
+
+	// Shift+U enqueues selected video next via nextEnqueuer and prepends to s.Queue
+	s.Queue = []model.Video{{ID: "existing1", Title: "Already Queued"}}
+	s.SelectedIdx = 1
+	var cmd tea.Cmd
+	s, cmd = s.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'U'}})
+	if len(s.Queue) != 2 || s.Queue[0].ID != "vid02" {
+		t.Fatalf("expected vid02 prepended to s.Queue, got %+v", s.Queue)
+	}
+	if s.Toast == "" {
+		t.Fatal("expected toast after EnqueueNextSelected")
+	}
+	_ = collectNonTickMsgs(cmd, 100*time.Millisecond)
+	spy.mu.Lock()
+	gotNext := append([]model.Video(nil), spy.enqueuedNext...)
+	spy.mu.Unlock()
+	if len(gotNext) != 1 || gotNext[0].ID != "vid02" {
+		t.Fatalf("expected EnqueueNext called with vid02, got %+v", gotNext)
+	}
+
+	// Queue drawer open: J moves down, K moves up, S shuffles, E saves local playlist
+	s.ShowQueue = true
+	s.MPVPlaylist = []player.PlaylistItem{
+		{Index: 0, VideoID: "dQw4w9WgXcQ", Title: "First Track", Artist: "Artist 1", Current: true},
+		{Index: 1, VideoID: "9bZkp7q19f0", Title: "Second Track", Artist: "Artist 2"},
+		{Index: 2, VideoID: "dQw4w9WgXcQ", Title: "Duplicate Track", Artist: "Artist 1"},
+	}
+	s.QueueIdx = 0
+
+	s, cmd = s.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'J'}})
+	if s.QueueIdx != 1 || s.MPVPlaylist[1].Title != "First Track" || s.MPVPlaylist[0].Title != "Second Track" {
+		t.Fatalf("expected J to swap 0<->1 and set QueueIdx=1, got idx=%d list=%+v", s.QueueIdx, s.MPVPlaylist)
+	}
+	_ = collectNonTickMsgs(cmd, 100*time.Millisecond)
+
+	s, cmd = s.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'K'}})
+	if s.QueueIdx != 0 || s.MPVPlaylist[0].Title != "First Track" {
+		t.Fatalf("expected K to swap 1<->0 and set QueueIdx=0, got idx=%d list=%+v", s.QueueIdx, s.MPVPlaylist)
+	}
+	_ = collectNonTickMsgs(cmd, 100*time.Millisecond)
+
+	spy.mu.Lock()
+	moves := append([][2]int(nil), spy.moves...)
+	spy.mu.Unlock()
+	if len(moves) != 2 || moves[0] != [2]int{0, 1} || moves[1] != [2]int{1, 0} {
+		t.Fatalf("expected MovePlaylistIndex calls [0,1] then [1,0], got %+v", moves)
+	}
+
+	// S shuffles queue and reloads playlist
+	s, cmd = s.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'S'}})
+	if s.Toast == "" {
+		t.Fatal("expected toast after ShuffleQueue")
+	}
+	msgs := collectNonTickMsgs(cmd, 100*time.Millisecond)
+	spy.mu.Lock()
+	shuffles := spy.shuffles
+	spy.mu.Unlock()
+	if shuffles != 1 {
+		t.Fatalf("expected 1 ShufflePlaylist call, got %d", shuffles)
+	}
+	foundReload := false
+	for _, m := range msgs {
+		if _, ok := m.(QueueLoadedMsg); ok {
+			foundReload = true
+		}
+	}
+	if !foundReload {
+		t.Fatalf("expected QueueLoadedMsg reload after ShuffleQueue, got %+v", msgs)
+	}
+
+	// E saves queue as local playlist
+	s.Toast = ""
+	s, _ = s.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'E'}})
+	lists, _ := plStore.List()
+	if len(lists) != 1 {
+		t.Fatalf("expected 1 saved local playlist, got %d", len(lists))
+	}
+	if !strings.HasPrefix(lists[0].Name, "Mix ") {
+		t.Fatalf("expected playlist name starting with 'Mix ', got %q", lists[0].Name)
+	}
+	if len(lists[0].Videos) != 2 {
+		t.Fatalf("expected 2 deduplicated videos saved from queue, got %+v", lists[0].Videos)
+	}
+	if s.Toast == "" {
+		t.Fatal("expected toast after SaveQueueAsLocalPlaylist")
+	}
+
+	// Command palette exposes enqueue_next and save_queue_playlist
+	allCmds := s.AllPaletteCommands()
+	var hasPlayNext, hasSaveQueue bool
+	for _, pc := range allCmds {
+		if pc.ID == "enqueue_next" && pc.Label == "Play next" {
+			hasPlayNext = true
+		}
+		if pc.ID == "save_queue_playlist" && pc.Label == "Save queue as playlist" {
+			hasSaveQueue = true
+		}
+	}
+	if !hasPlayNext || !hasSaveQueue {
+		t.Fatalf("missing palette commands: hasPlayNext=%v hasSaveQueue=%v", hasPlayNext, hasSaveQueue)
+	}
+
+	// Fallback EnqueueNext when engine does not implement nextEnqueuer
+	basicEng := player.NewFakeEngine()
+	s2 := NewState(Dependencies{Engine: basicEng})
+	defer s2.Close()
+	s2.Feeds[model.TabHome] = []model.Video{{ID: "vid99", Title: "Fallback Track"}}
+	s2.Queue = []model.Video{{ID: "vid00", Title: "Older Track"}}
+	s2, cmd = s2.EnqueueNextSelected()
+	if len(s2.Queue) != 2 || s2.Queue[0].ID != "vid99" {
+		t.Fatalf("expected vid99 prepended on fallback, got %+v", s2.Queue)
+	}
+	_ = collectNonTickMsgs(cmd, 100*time.Millisecond)
+	if len(basicEng.Calls()) == 0 {
+		t.Fatal("expected fallback Enqueue call on basic engine")
+	}
+}
+
+func TestInstantLocalFuzzyFilter(t *testing.T) {
+	s, _, _, _ := newTestState()
+	defer s.Close()
+	s.Feeds[model.TabHome] = []model.Video{
+		{ID: "vid01", Title: "Soda Stereo - De Musica Ligera", Channel: "Soda Oficial", Duration: "05:18"},
+		{ID: "vid02", Title: "Go Concurrency Patterns", Channel: "GopherCon", Duration: "42:10"},
+		{ID: "vid03", Title: "Pink Floyd - Time Live", Channel: "Pink Floyd", Duration: "07:05"},
+	}
+	s.SelectedIdx = 2
+	s.Focus = FocusSidebar
+
+	// Ctrl+F activates filter and focuses main
+	s, _ = s.Update(tea.KeyMsg{Type: tea.KeyCtrlF})
+	if !s.LibraryFilterActive || s.Focus != FocusMain {
+		t.Fatalf("expected LibraryFilterActive=true Focus=FocusMain, got active=%v focus=%v", s.LibraryFilterActive, s.Focus)
+	}
+
+	// Type multi-token filter matching Title + Channel case-insensitively
+	for _, r := range "soda oficial" {
+		if r == ' ' {
+			s, _ = s.Update(tea.KeyMsg{Type: tea.KeySpace})
+		} else {
+			s, _ = s.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+		}
+	}
+	if s.LibraryFilter != "soda oficial" {
+		t.Fatalf("LibraryFilter = %q, want %q", s.LibraryFilter, "soda oficial")
+	}
+	if s.SelectedIdx != 0 {
+		t.Fatalf("expected SelectedIdx reset to 0, got %d", s.SelectedIdx)
+	}
+	vis := s.VisibleItems()
+	if len(vis) != 1 || vis[0].ID != "vid01" {
+		t.Fatalf("expected filtered VisibleItems=[vid01], got %+v", vis)
+	}
+
+	// Enter commits filter while keeping it applied
+	s, _ = s.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if s.LibraryFilterActive {
+		t.Fatal("expected LibraryFilterActive=false after Enter")
+	}
+	if len(s.VisibleItems()) != 1 {
+		t.Fatalf("expected filter to remain applied after Enter, got %d items", len(s.VisibleItems()))
+	}
+
+	// Esc while filter is applied clears it and restores all items
+	s, _ = s.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	if s.LibraryFilter != "" || len(s.VisibleItems()) != 3 {
+		t.Fatalf("expected Esc to clear LibraryFilter and restore 3 items, got filter=%q len=%d", s.LibraryFilter, len(s.VisibleItems()))
+	}
+
+	// Re-open with Ctrl+F, type, backspace, ctrl+u, then Esc clears & closes
+	s, _ = s.Update(tea.KeyMsg{Type: tea.KeyCtrlF})
+	for _, r := range "pink" {
+		s, _ = s.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+	}
+	s, _ = s.Update(tea.KeyMsg{Type: tea.KeyBackspace})
+	if s.LibraryFilter != "pin" {
+		t.Fatalf("expected 'pin' after backspace, got %q", s.LibraryFilter)
+	}
+	s, _ = s.Update(tea.KeyMsg{Type: tea.KeyCtrlU})
+	if s.LibraryFilter != "" || !s.LibraryFilterActive {
+		t.Fatalf("expected ctrl+u to clear text while staying active, got filter=%q active=%v", s.LibraryFilter, s.LibraryFilterActive)
+	}
+	for _, r := range "go" {
+		s, _ = s.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+	}
+	s, _ = s.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	if s.LibraryFilterActive || s.LibraryFilter != "" || len(s.VisibleItems()) != 3 {
+		t.Fatalf("expected Esc while active to clear & deactivate, got active=%v filter=%q len=%d", s.LibraryFilterActive, s.LibraryFilter, len(s.VisibleItems()))
+	}
+}

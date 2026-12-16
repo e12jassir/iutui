@@ -800,7 +800,27 @@ func renderChips(s *app.State, th theme.Theme, width int, pal renderPalette) str
 			line = line + strings.Repeat(" ", spacer) + toastStyled
 		}
 	}
+	if s.LibraryFilterActive || strings.TrimSpace(s.LibraryFilter) != "" {
+		leftW := lipgloss.Width(line)
+		avail := width - leftW - 2
+		if avail >= 4 {
+			pill := renderLibraryFilterPill(s, avail, pal)
+			spacer := max(1, width-leftW-lipgloss.Width(pill)-1)
+			line = line + strings.Repeat(" ", spacer) + pill
+		}
+	}
 	return fitBlock(line, width, 1)
+}
+
+func renderLibraryFilterPill(s *app.State, maxW int, pal renderPalette) string {
+	cursor := ""
+	st := pal.stAccent
+	if s.LibraryFilterActive {
+		cursor = "█"
+		st = pal.stAccentBold
+	}
+	txt := truncatePlain("󰈲 "+s.LibraryFilter+cursor, maxW)
+	return st.Render(txt)
 }
 
 func renderSidebarFull(s *app.State, th theme.Theme, width, height int, pal renderPalette) string {
@@ -1005,6 +1025,15 @@ func renderMain(s *app.State, th theme.Theme, tr thumbs.Renderer, width, height 
 			toastStyled := pal.stAccentBold.Render(toastTxt)
 			spacer := max(1, innerW-leftW-lipgloss.Width(toastStyled)-1)
 			headerRow = headerRow + strings.Repeat(" ", spacer) + toastStyled
+		}
+	}
+	if !showChips && (s.LibraryFilterActive || strings.TrimSpace(s.LibraryFilter) != "") {
+		leftW := lipgloss.Width(headerRow)
+		avail := innerW - leftW - 2
+		if avail >= 4 {
+			pill := renderLibraryFilterPill(s, avail, pal)
+			spacer := max(1, innerW-leftW-lipgloss.Width(pill)-1)
+			headerRow = headerRow + strings.Repeat(" ", spacer) + pill
 		}
 	}
 	if pad := max(0, innerW-lipgloss.Width(headerRow)); pad > 0 {

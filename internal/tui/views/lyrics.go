@@ -37,36 +37,11 @@ func lyricsBreakLabel(base string, lines []lyrics.Line, active int, pos float64)
 	return base
 }
 
-// activeLineProgress estimates [0, 1] vocal sweep progress across lines[active]
-// using explicit EndTime or the next line's timestamp (clamped to a natural vocal span).
+// activeLineProgress computes [0, 1] vocal sweep progress across lines[active],
+// using exact Enhanced LRC / YouTube json3 WordCue timings when present and
+// falling back to smooth line-duration interpolation otherwise.
 func activeLineProgress(lines []lyrics.Line, active int, pos float64) float64 {
-	if active < 0 || active >= len(lines) {
-		return 0
-	}
-	cur := lines[active]
-	elapsed := pos - cur.Time
-	if elapsed <= 0 {
-		return 0
-	}
-	dur := 4.0
-	if cur.EndTime > cur.Time {
-		dur = cur.EndTime - cur.Time
-	} else if active+1 < len(lines) {
-		dur = lines[active+1].Time - cur.Time
-	}
-	if dur < 1.2 {
-		dur = 1.2
-	} else if dur > 9.0 {
-		dur = 9.0
-	}
-	p := elapsed / dur
-	if p < 0 {
-		return 0
-	}
-	if p > 1 {
-		return 1
-	}
-	return p
+	return lyrics.ActiveLineProgress(lines, active, pos)
 }
 
 func isGraphemeExtender(r rune) bool {

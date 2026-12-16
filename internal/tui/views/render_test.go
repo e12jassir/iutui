@@ -1749,3 +1749,72 @@ func TestResolveRenderPaletteCacheAndPrecompiledStyles(t *testing.T) {
 		wg.Wait()
 	})
 }
+
+func TestRenderPlayerPanelChapterMarkers(t *testing.T) {
+	th := theme.DefaultTheme()
+	pal := resolveRenderPalette("")
+
+	s := newTestState(app.ViewHome, 120, 36)
+	defer s.Close()
+	s.PlayerStatus = player.Status{
+		IsRunning: true,
+		Title:     "Long Technical Talk",
+		TimePos:   150,
+		Duration:  300,
+		Volume:    80,
+	}
+	s.Chapters = []player.Chapter{
+		{Title: "Intro", Time: 0},
+		{Title: "Part 1", Time: 60},
+		{Title: "Midpoint", Time: 150},
+		{Title: "Part 2", Time: 240},
+	}
+
+	out := renderPlayerPanel(s, th, 120, pal)
+	assertBounds(t, out, 120, 5)
+	if !strings.Contains(out, "┃") {
+		t.Fatalf("expected chapter boundary tick '┃' on seek bar, got:\n%s", out)
+	}
+	if !strings.Contains(out, "●") {
+		t.Fatalf("expected active playhead thumb '●' preserved on seek bar, got:\n%s", out)
+	}
+
+	// Without chapters, no chapter ticks should be rendered.
+	s.Chapters = nil
+	outNoCh := renderPlayerPanel(s, th, 120, pal)
+	if strings.Contains(outNoCh, "┃") {
+		t.Fatalf("expected no chapter ticks when Chapters is empty, got:\n%s", outNoCh)
+	}
+}
+
+func TestRenderLibraryFilterPill(t *testing.T) {
+	th := theme.DefaultTheme()
+	tr := thumbs.NewTextRenderer()
+
+	s := newTestState(app.ViewHome, 120, 36)
+	defer s.Close()
+	s.LibraryFilter = "soda"
+	s.LibraryFilterActive = true
+
+	out := Render(s, th, tr)
+	assertBounds(t, out, 120, 36)
+	if !strings.Contains(out, "󰈲 soda█") {
+		t.Fatalf("expected active filter pill '󰈲 soda█' in Home view, got:\n%s", out)
+	}
+
+	s.LibraryFilterActive = false
+	outApplied := Render(s, th, tr)
+	assertBounds(t, outApplied, 120, 36)
+	if !strings.Contains(outApplied, "󰈲 soda") || strings.Contains(outApplied, "󰈲 soda█") {
+		t.Fatalf("expected applied filter pill without cursor block, got:\n%s", outApplied)
+	}
+
+	// Search view header also shows filter pill when active.
+	s.View = app.ViewSearch
+	s.LibraryFilterActive = true
+	outSearch := Render(s, th, tr)
+	assertBounds(t, outSearch, 120, 36)
+	if !strings.Contains(outSearch, "󰈲 soda█") {
+		t.Fatalf("expected active filter pill in Search view header, got:\n%s", outSearch)
+	}
+}

@@ -279,6 +279,46 @@ func (s *State) handleKey(msg tea.KeyMsg) (*State, tea.Cmd) {
 		}
 	}
 
+	if s.LibraryFilterActive {
+		switch key {
+		case "esc":
+			s.LibraryFilter = ""
+			s.LibraryFilterActive = false
+			s.SetSelection(0)
+			return s, nil
+		case "enter", "ctrl+f":
+			s.LibraryFilterActive = false
+			return s, nil
+		case "ctrl+u":
+			s.LibraryFilter = ""
+			s.SetSelection(0)
+			return s, nil
+		case "backspace", "ctrl+h":
+			r := []rune(s.LibraryFilter)
+			if len(r) > 0 {
+				s.LibraryFilter = string(r[:len(r)-1])
+				s.SetSelection(0)
+			}
+			return s, nil
+		case " ":
+			s.LibraryFilter += " "
+			s.SetSelection(0)
+			return s, nil
+		default:
+			if msg.Type == tea.KeySpace {
+				s.LibraryFilter += " "
+				s.SetSelection(0)
+			} else if msg.Type == tea.KeyRunes && !msg.Alt {
+				ins := sanitizeSearchRunes(msg.Runes)
+				if ins != "" {
+					s.LibraryFilter += ins
+					s.SetSelection(0)
+				}
+			}
+			return s, nil
+		}
+	}
+
 	if s.isLyricsModalOpen() {
 		return s.handleLyricsOverlayKey(key)
 	}
@@ -304,6 +344,13 @@ func (s *State) handleKey(msg tea.KeyMsg) (*State, tea.Cmd) {
 		return s.OpenExclusiveModal(ModalSettings), nil
 	case "u":
 		return s.OpenQueue()
+	case "U":
+		return s.EnqueueNextSelected()
+	case "ctrl+f":
+		s.CloseAllModals()
+		s.Focus = FocusMain
+		s.LibraryFilterActive = true
+		return s, nil
 	case "ctrl+p", ":":
 		return s.OpenPalette()
 	case "i":
@@ -344,6 +391,11 @@ func (s *State) handleKey(msg tea.KeyMsg) (*State, tea.Cmd) {
 		}
 		return s, nil
 	case "esc":
+		if strings.TrimSpace(s.LibraryFilter) != "" {
+			s.LibraryFilter = ""
+			s.SetSelection(0)
+			return s, nil
+		}
 		if s.Focus == FocusSidebar {
 			s.Focus = FocusMain
 			return s, nil
@@ -617,6 +669,14 @@ func (s *State) handleQueueKey(key string) (*State, tea.Cmd) {
 		return s.PlayQueueSelected()
 	case "x", "d", "backspace", "delete":
 		return s.RemoveQueueSelected()
+	case "J":
+		return s.MoveQueueSelected(1)
+	case "K":
+		return s.MoveQueueSelected(-1)
+	case "S":
+		return s.ShuffleQueue()
+	case "E":
+		return s.SaveQueueAsLocalPlaylist()
 	case "c":
 		return s.ClearQueue()
 	}

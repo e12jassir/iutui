@@ -47,6 +47,8 @@ func (s *State) AllPaletteCommands() []PaletteCommand {
 		{ID: "lyrics_fullscreen", Label: as.PalLyricsFullscreen, Shortcut: "Ctrl+L", Keywords: "lyrics fullscreen zen focus karaoke"},
 		{ID: "chapters", Label: as.PalChapters, Shortcut: "o", Keywords: "chapters jump timestamp"},
 		{ID: "queue", Label: as.PalQueue, Shortcut: "u", Keywords: "queue up next mpv"},
+		{ID: "enqueue_next", Label: "Play next", Shortcut: "U", Keywords: "play next enqueue queue up next dj"},
+		{ID: "save_queue_playlist", Label: "Save queue as playlist", Shortcut: "E", Keywords: "save queue mix playlist local dj"},
 		{ID: "quality", Label: as.PalQuality, Shortcut: "f", Keywords: "resolution 1080p 720p quality audio"},
 		{ID: "audio_profile", Label: as.PalAudioProfile, Shortcut: "H", Keywords: "audio hifi eq equalizer dsp studio bass vocal acoustic opus"},
 		{ID: "toggle_video", Label: as.PalToggleVideo, Shortcut: "V", Keywords: "video audio mode toggle"},
@@ -188,6 +190,10 @@ func (s *State) ExecutePaletteCommand(id string) (*State, tea.Cmd) {
 		return s.OpenChapters()
 	case "queue":
 		return s.OpenQueue()
+	case "enqueue_next":
+		return s.EnqueueNextSelected()
+	case "save_queue_playlist":
+		return s.SaveQueueAsLocalPlaylist()
 	case "quality":
 		return s.OpenQualityModal(), nil
 	case "audio_profile":

@@ -213,6 +213,8 @@ type State struct {
 	SearchFilter         catalog.SearchFilter
 	ShowSearchFilters    bool
 	SearchFilterRow      int
+	LibraryFilter        string
+	LibraryFilterActive  bool
 	SearchContinuation   string
 	SearchMoreLoading    bool
 	searchMoreSeq        uint64
@@ -407,19 +409,20 @@ type State struct {
 }
 
 type visibleCacheKey struct {
-	valid      bool
-	tab        model.Tab
-	chip       int
-	hideShorts bool
-	interleave bool
-	srcPtr     uintptr
-	srcLen     int
-	firstID    string
-	lastID     string
-	savedLen   int
-	histLen    int
-	savedVer   uint64
-	histVer    uint64
+	valid         bool
+	tab           model.Tab
+	chip          int
+	hideShorts    bool
+	interleave    bool
+	srcPtr        uintptr
+	srcLen        int
+	firstID       string
+	lastID        string
+	savedLen      int
+	histLen       int
+	savedVer      uint64
+	histVer       uint64
+	libraryFilter string
 }
 
 // NewState constructs an initialized application State with injected ports.
@@ -757,13 +760,13 @@ var shortsTagRe = regexp.MustCompile(`(?i)(?:^|[^a-z0-9_])#shorts?(?:[^a-z0-9_]|
 // VisibleItems returns the current list of videos filtered by active catalog filters and chips.
 func (s *State) VisibleItems() []model.Video {
 	if s.View == ViewSearch {
-		return s.SearchResults
+		return filterByLibraryQuery(s.SearchResults, s.LibraryFilter)
 	}
 	if s.View == ViewChannel {
-		return s.ChannelVideos
+		return filterByLibraryQuery(s.ChannelVideos, s.LibraryFilter)
 	}
 	if s.View == ViewPlaylist {
-		return s.PlaylistVideos
+		return filterByLibraryQuery(s.PlaylistVideos, s.LibraryFilter)
 	}
 	src := s.Feeds[s.ActiveTab]
 	activeChip := s.ActiveHomeChip()
@@ -778,20 +781,22 @@ func (s *State) VisibleItems() []model.Video {
 		firstID = src[0].ID
 		lastID = src[len(src)-1].ID
 	}
+	libFilter := strings.TrimSpace(s.LibraryFilter)
 	key := visibleCacheKey{
-		valid:      true,
-		tab:        s.ActiveTab,
-		chip:       s.HomeChip,
-		hideShorts: s.HideShorts,
-		interleave: s.Interleave,
-		srcPtr:     srcPtr,
-		srcLen:     len(src),
-		firstID:    firstID,
-		lastID:     lastID,
-		savedLen:   len(s.SavedIDs),
-		histLen:    len(s.HistoryIDs),
-		savedVer:   s.savedVer,
-		histVer:    s.histVer,
+		valid:         true,
+		tab:           s.ActiveTab,
+		chip:          s.HomeChip,
+		hideShorts:    s.HideShorts,
+		interleave:    s.Interleave,
+		srcPtr:        srcPtr,
+		srcLen:        len(src),
+		firstID:       firstID,
+		lastID:        lastID,
+		savedLen:      len(s.SavedIDs),
+		histLen:       len(s.HistoryIDs),
+		savedVer:      s.savedVer,
+		histVer:       s.histVer,
+		libraryFilter: libFilter,
 	}
 	if s.visibleKey == key && s.visibleCache != nil {
 		return s.visibleCache
@@ -823,12 +828,41 @@ func (s *State) VisibleItems() []model.Video {
 	if (s.ActiveTab == model.TabHome || s.ActiveTab == model.TabMusic) && !isRemoteChip {
 		items = filterByChip(items, s.ActiveHomeChips(), s.HomeChip, s)
 	}
+	if libFilter != "" {
+		items = filterByLibraryQuery(items, libFilter)
+	}
 	if items == nil {
 		items = []model.Video{}
 	}
 	s.visibleKey = key
 	s.visibleCache = items
 	return items
+}
+
+func filterByLibraryQuery(items []model.Video, query string) []model.Video {
+	q := strings.TrimSpace(query)
+	if q == "" {
+		return items
+	}
+	tokens := strings.Fields(strings.ToLower(q))
+	if len(tokens) == 0 {
+		return items
+	}
+	out := make([]model.Video, 0, len(items))
+	for _, v := range items {
+		hay := strings.ToLower(v.Title + " " + v.Channel)
+		matched := true
+		for _, tok := range tokens {
+			if !strings.Contains(hay, tok) {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			out = append(out, v)
+		}
+	}
+	return out
 }
 
 func isShortVideo(v model.Video) bool {

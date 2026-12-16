@@ -125,7 +125,45 @@ func renderPlayerPanel(s *app.State, _ theme.Theme, width int, pal renderPalette
 		if filled > barW {
 			filled = barW
 		}
-		if filled > 0 && filled < barW {
+		var chapterMarkers []bool
+		hasMarkers := false
+		if s.PlayerStatus.IsRunning && s.PlayerStatus.Duration > 0 && len(s.Chapters) > 1 {
+			dur := s.PlayerStatus.Duration
+			chapterMarkers = make([]bool, barW)
+			for _, ch := range s.Chapters {
+				if ch.Time > 0 && ch.Time < dur {
+					col := int(ch.Time / dur * float64(barW))
+					if col >= 0 && col < barW {
+						chapterMarkers[col] = true
+						hasMarkers = true
+					}
+				}
+			}
+		}
+		if hasMarkers {
+			thumbCol := -1
+			if filled > 0 && filled < barW {
+				thumbCol = filled - 1
+			}
+			var bar strings.Builder
+			for col := 0; col < barW; col++ {
+				switch {
+				case col == thumbCol:
+					bar.WriteString(pal.stAccent.Render("●"))
+				case chapterMarkers[col]:
+					if col < filled {
+						bar.WriteString(pal.stAccentBold.Render("┃"))
+					} else {
+						bar.WriteString(pal.stDim.Render("┃"))
+					}
+				case col < filled:
+					bar.WriteString(pal.stAccent.Render("━"))
+				default:
+					bar.WriteString(pal.stBorder.Render("─"))
+				}
+			}
+			progBar = bar.String()
+		} else if filled > 0 && filled < barW {
 			progBar = pal.stAccent.Render(strings.Repeat("━", filled-1)+"●") +
 				pal.stBorder.Render(strings.Repeat("─", barW-filled))
 		} else {
