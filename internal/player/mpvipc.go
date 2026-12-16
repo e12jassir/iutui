@@ -112,6 +112,7 @@ func WithLaunchDefaults(opts LaunchOpts) IPCOption {
 			c.resolver = NewStreamResolver(opts.YtdlpBin, opts.Quality)
 			c.resolver.SetCookieJar(opts.CookieJarPath)
 			c.resolver.SetExtraArgs(opts.YtdlpArgs)
+			c.resolver.SetLang(opts.Lang)
 			if opts.AudioOnly {
 				c.resolver.SetAudioOnly(true)
 			}
@@ -140,6 +141,14 @@ func WithSponsorBlockClient(sb *SponsorBlockClient) IPCOption {
 			c.sbClient = sb
 		}
 	}
+}
+
+// Resolver returns the underlying StreamResolver used by this IPCClient, if initialized.
+func (c *IPCClient) Resolver() *StreamResolver {
+	if c == nil {
+		return nil
+	}
+	return c.resolver
 }
 
 // WithFadeDuration configures the smooth audio fade duration (<= 0 disables fades).

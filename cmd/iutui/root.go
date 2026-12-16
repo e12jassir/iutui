@@ -515,6 +515,7 @@ func runTUI(paths platform.Paths) error {
 			YtdlpArgs:     cfg.YtdlpArgs,
 			FastPlayback:  true,
 			AudioProfile:  cfg.AudioProfile,
+			Lang:          cfg.Lang,
 		}),
 	)
 	defer func() { _ = eng.Close() }()
@@ -523,6 +524,9 @@ func runTUI(paths platform.Paths) error {
 	eng.SetAutoplay(cfg.Autoplay)
 	eng.CleanupOrphanSocket()
 	go eng.WarmUp()
+	router := player.NewRouterEngine(eng)
+	castMgr := newRuntimeCastManager(router, eng)
+	defer func() { _ = castMgr.Close() }()
 	dl := download.NewManager(paths.StateDir, dlDir, cfg.YtdlpBin)
 	dl.SetCookieJar(cookieJar)
 	dl.SetQuality(cfg.Quality)
@@ -580,7 +584,8 @@ func runTUI(paths platform.Paths) error {
 	lyricsClient.EnableYouTubeCaptions(paths.CacheDir)
 	state := app.NewState(app.Dependencies{
 		Catalog:              cat,
-		Engine:               eng,
+		Engine:               router,
+		Cast:                 castMgr,
 		Store:                st,
 		Playlists:            playlistStore,
 		Downloader:           dl,
@@ -940,6 +945,7 @@ func resolveDirectCLIStream(cfg config.Config, paths platform.Paths, cookieJar, 
 	r := player.NewStreamResolver(cfg.YtdlpBin, cfg.Quality)
 	r.SetCookieJar(cookieJar)
 	r.SetExtraArgs(cfg.YtdlpArgs)
+	r.SetLang(cfg.Lang)
 	if paths.CacheDir != "" {
 		r.SetDiskCachePath(filepath.Join(paths.CacheDir, "streams.json"))
 	}
@@ -1002,6 +1008,7 @@ func runQuickSelector(paths platform.Paths) error {
 		Volume:        cfg.AudioVolume,
 		Speed:         cfg.Speed,
 		AudioProfile:  cfg.AudioProfile,
+		Lang:          cfg.Lang,
 		CookieJarPath: cookieJar,
 		YtdlpBin:      cfg.YtdlpBin,
 		YtdlpArgs:     cfg.YtdlpArgs,
@@ -1022,6 +1029,7 @@ func buildPlayLaunchOpts(targetURL string, allowPlaylist bool, mode string, cfg 
 		Volume:        cfg.AudioVolume,
 		Speed:         cfg.Speed,
 		AudioProfile:  cfg.AudioProfile,
+		Lang:          cfg.Lang,
 		CookieJarPath: cookieJar,
 		YtdlpBin:      cfg.YtdlpBin,
 		YtdlpArgs:     cfg.YtdlpArgs,
