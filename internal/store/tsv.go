@@ -376,7 +376,7 @@ func (s *TSVStore) readSubscriptionEntries(path string) ([]subscriptionEntry, er
 		}
 		return nil, err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	var subs []subscriptionEntry
 	scanner := bufio.NewScanner(f)
@@ -412,7 +412,7 @@ func (s *TSVStore) readVideos(path string) ([]model.Video, error) {
 		}
 		return nil, err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	var videos []model.Video
 	seenID := make(map[string]bool, 64)
@@ -477,9 +477,40 @@ func normalizeNA(s string) string {
 	return s
 }
 
+func readVideoTimestamps(path string) map[string]string {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil
+	}
+	defer func() { _ = f.Close() }()
+
+	out := make(map[string]string, 64)
+	scanner := bufio.NewScanner(f)
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		parts := strings.Split(line, "\t")
+		if len(parts) < 8 {
+			continue
+		}
+		id := strings.TrimSpace(parts[0])
+		ts := strings.TrimSpace(parts[7])
+		if id != "" && ts != "" {
+			if _, exists := out[id]; !exists {
+				out[id] = ts
+			}
+		}
+	}
+	return out
+}
+
 func writeVideosAtomic(path string, videos []model.Video) error {
 	var buf bytes.Buffer
-	ts := strconv.FormatInt(time.Now().Unix(), 10)
+	existingTS := readVideoTimestamps(path)
+	nowTS := strconv.FormatInt(time.Now().Unix(), 10)
 	for _, v := range videos {
 		channel := sanitizeField(v.Channel)
 		if channel == "" {
@@ -497,9 +528,14 @@ func writeVideosAtomic(path string, videos []model.Video) error {
 		if v.IsLive {
 			live = "live"
 		}
-		url := fmt.Sprintf("https://www.youtube.com/watch?v=%s", sanitizeField(v.ID))
+		id := sanitizeField(v.ID)
+		ts := nowTS
+		if prev, ok := existingTS[id]; ok && prev != "" {
+			ts = prev
+		}
+		url := fmt.Sprintf("https://www.youtube.com/watch?v=%s", id)
 		fmt.Fprintf(&buf, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
-			sanitizeField(v.ID),
+			id,
 			sanitizeField(v.Title),
 			channel,
 			dur,

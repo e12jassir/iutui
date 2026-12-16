@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -419,6 +420,16 @@ func checkRequiredDeps(bins ...string) error {
 	return fmt.Errorf("missing required dependencies (%s)\nInstall with: %s\nOr run: curl -fsSL https://raw.githubusercontent.com/e12jassir/iutui/main/install.sh | bash", strings.Join(missing, ", "), hint)
 }
 
+func resolveDownloadDir(cfg config.Config) string {
+	if cfg.DownloadDir != "" {
+		return cfg.DownloadDir
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		return filepath.Join(home, "Videos", "yt")
+	}
+	return ""
+}
+
 func runTUI(paths platform.Paths) error {
 	if err := checkRequiredDeps("mpv", "yt-dlp"); err != nil {
 		return err
@@ -431,12 +442,7 @@ func runTUI(paths platform.Paths) error {
 	bootCtx, bootCancel := context.WithCancel(context.Background())
 	defer bootCancel()
 
-	dlDir := cfg.DownloadDir
-	if dlDir == "" {
-		if home, err := os.UserHomeDir(); err == nil {
-			dlDir = filepath.Join(home, "Videos", "yt")
-		}
-	}
+	dlDir := resolveDownloadDir(cfg)
 
 	bashCat := catalog.NewBashCatalog(paths.CacheDir, paths.StateDir, "")
 	ytdlpCat := catalog.NewYTDLPCatalog(paths.CacheDir, time.Duration(cfg.CacheTTL)*time.Second, cfg.YtdlpBin)
@@ -762,6 +768,24 @@ func runTUI(paths platform.Paths) error {
 			defer cancel()
 			_ = eng.Seek(ctx, int(d.Seconds()))
 		},
+		SeekAbsolute: func(posSec float64) {
+			ctx, cancel := context.WithTimeout(mprisCtx, 2*time.Second)
+			defer cancel()
+			_ = eng.SeekAbsolute(ctx, posSec)
+		},
+		SetLoop: func(loop bool) {
+			if eng.Status().LoopFile == loop {
+				return
+			}
+			ctx, cancel := context.WithTimeout(mprisCtx, 2*time.Second)
+			defer cancel()
+			_, _ = eng.ToggleLoop(ctx)
+		},
+		SetVolume: func(vol float64) {
+			ctx, cancel := context.WithTimeout(mprisCtx, 2*time.Second)
+			defer cancel()
+			_ = eng.SetVolume(ctx, int(math.Round(vol*100)))
+		},
 		OnStop: func() {
 			ctx, cancel := context.WithTimeout(mprisCtx, 2*time.Second)
 			defer cancel()
@@ -801,6 +825,7 @@ func runTUI(paths platform.Paths) error {
 					Position:  st.TimePos,
 					Volume:    st.Volume,
 					Rate:      st.Speed,
+					Loop:      st.LoopFile,
 					TrackID:   trackID,
 				})
 			}
@@ -940,6 +965,7 @@ func runQuickSelector(paths platform.Paths) error {
 	ytdlpCat := catalog.NewYTDLPCatalog(paths.CacheDir, time.Duration(cfg.CacheTTL)*time.Second, cfg.YtdlpBin)
 	ytdlpCat.CookieJarPath = cookieJar
 	ytdlpCat.SetExtraArgs(cfg.YtdlpArgs)
+	ytdlpCat.EnableInnerTube()
 	cat := catalog.NewHybridCatalog(bashCat, ytdlpCat)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -979,6 +1005,26 @@ func runQuickSelector(paths platform.Paths) error {
 	})
 }
 
+func buildPlayLaunchOpts(targetURL string, allowPlaylist bool, mode string, cfg config.Config, paths platform.Paths, cookieJar, playURL, audioFile, title string) player.LaunchOpts {
+	return player.LaunchOpts{
+		VideoID:       player.ExtractYouTubeID(targetURL),
+		Title:         title,
+		URL:           playURL,
+		AudioFile:     audioFile,
+		AllowPlaylist: allowPlaylist,
+		Mode:          mode,
+		SocketPath:    paths.SocketPath,
+		Quality:       cfg.Quality,
+		Volume:        cfg.AudioVolume,
+		Speed:         cfg.Speed,
+		AudioProfile:  cfg.AudioProfile,
+		CookieJarPath: cookieJar,
+		YtdlpBin:      cfg.YtdlpBin,
+		YtdlpArgs:     cfg.YtdlpArgs,
+		FastPlayback:  true,
+	}
+}
+
 func newPlayCmd() *cobra.Command {
 	var audioOnly, pip, fs, mixMode bool
 	cmd := &cobra.Command{
@@ -1007,22 +1053,7 @@ func newPlayCmd() *cobra.Command {
 			playURL, audioFile, title := resolveDirectCLIStream(cfg, paths, cookieJar, targetURL, allowPlaylist, mode)
 			stopExistingSocketMPV(paths.SocketPath)
 
-			return player.LaunchMPV("mpv", player.LaunchOpts{
-				Title:         title,
-				URL:           playURL,
-				AudioFile:     audioFile,
-				AllowPlaylist: allowPlaylist,
-				Mode:          mode,
-				SocketPath:    paths.SocketPath,
-				Quality:       cfg.Quality,
-				Volume:        cfg.AudioVolume,
-				Speed:         cfg.Speed,
-				AudioProfile:  cfg.AudioProfile,
-				CookieJarPath: cookieJar,
-				YtdlpBin:      cfg.YtdlpBin,
-				YtdlpArgs:     cfg.YtdlpArgs,
-				FastPlayback:  true,
-			})
+			return player.LaunchMPV("mpv", buildPlayLaunchOpts(targetURL, allowPlaylist, mode, cfg, paths, cookieJar, playURL, audioFile, title))
 		},
 	}
 	cmd.Flags().BoolVarP(&audioOnly, "audio", "a", false, "Audio-only playback")
@@ -1065,10 +1096,10 @@ func newStatusCmd() *cobra.Command {
 				})
 			}
 			if !st.IsRunning {
-				fmt.Fprintln(cmd.OutOrStdout(), "idle")
+				_, _ = fmt.Fprintln(cmd.OutOrStdout(), "idle")
 				return nil
 			}
-			fmt.Fprintf(cmd.OutOrStdout(), "%s (%s / %s)\n", st.Title, player.FormatTime(st.TimePos), player.FormatTime(st.Duration))
+			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "%s (%s / %s)\n", st.Title, player.FormatTime(st.TimePos), player.FormatTime(st.Duration))
 			return nil
 		},
 	}
@@ -1149,7 +1180,7 @@ func newChannelsCmd() *cobra.Command {
 				return err
 			}
 			for _, s := range subs {
-				fmt.Fprintln(cmd.OutOrStdout(), s)
+				_, _ = fmt.Fprintln(cmd.OutOrStdout(), s)
 			}
 			return nil
 		},
@@ -1164,17 +1195,17 @@ func newQueueCmd() *cobra.Command {
 			paths := platform.ResolvePaths()
 			cfgPath := filepath.Join(paths.ConfigDir, "config")
 			cfg, _ := config.Load(cfgPath)
-			mgr := download.NewManager(paths.StateDir, cfg.DownloadDir, cfg.YtdlpBin)
+			mgr := download.NewManager(paths.StateDir, resolveDownloadDir(cfg), cfg.YtdlpBin)
 			items, err := mgr.List()
 			if err != nil {
 				return err
 			}
 			if len(items) == 0 {
-				fmt.Fprintln(cmd.OutOrStdout(), "(empty)")
+				_, _ = fmt.Fprintln(cmd.OutOrStdout(), "(empty)")
 				return nil
 			}
 			for _, it := range items {
-				fmt.Fprintf(cmd.OutOrStdout(), "%s\t%s\t%s\n", it.Video.ID, it.Status, it.Video.Title)
+				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "%s\t%s\t%s\n", it.Video.ID, it.Status, it.Video.Title)
 			}
 			return nil
 		},
@@ -1193,11 +1224,11 @@ func newPlaylistsCmd() *cobra.Command {
 				return err
 			}
 			if len(lists) == 0 {
-				fmt.Fprintln(cmd.OutOrStdout(), "(empty)")
+				_, _ = fmt.Fprintln(cmd.OutOrStdout(), "(empty)")
 				return nil
 			}
 			for _, pl := range lists {
-				fmt.Fprintf(cmd.OutOrStdout(), "%s\t%d tracks\t%s\n", pl.ID, len(pl.Videos), pl.Name)
+				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "%s\t%d tracks\t%s\n", pl.ID, len(pl.Videos), pl.Name)
 			}
 			return nil
 		},
@@ -1228,7 +1259,7 @@ func newPlaylistsCmd() *cobra.Command {
 			if err := ps.ExportM3U(matchedID, args[1]); err != nil {
 				return err
 			}
-			fmt.Fprintf(cmd.OutOrStdout(), "exported %s -> %s\n", matchedID, args[1])
+			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "exported %s -> %s\n", matchedID, args[1])
 			return nil
 		},
 	}
@@ -1247,15 +1278,15 @@ func newDoctorCmd() *cobra.Command {
 			for _, bin := range []string{"mpv", "yt-dlp"} {
 				p, err := exec.LookPath(bin)
 				if err != nil {
-					fmt.Fprintf(out, "missing  %s\n", bin)
+					_, _ = fmt.Fprintf(out, "missing  %s\n", bin)
 					missingReq = append(missingReq, bin)
 				} else {
-					fmt.Fprintf(out, "ok       %s (%s)\n", bin, p)
+					_, _ = fmt.Fprintf(out, "ok       %s (%s)\n", bin, p)
 				}
 			}
 			if len(missingReq) > 0 {
 				osRel, _ := os.ReadFile("/etc/os-release")
-				fmt.Fprintf(out, "hint     %s\n", installDepsHint(runtime.GOOS, string(osRel), missingReq))
+				_, _ = fmt.Fprintf(out, "hint     %s\n", installDepsHint(runtime.GOOS, string(osRel), missingReq))
 			}
 			cfgPath := filepath.Join(paths.ConfigDir, "config")
 			cfg, _ := config.Load(cfgPath)
@@ -1272,25 +1303,25 @@ func newDoctorCmd() *cobra.Command {
 				os.Getenv("NO_COLOR"),
 			) {
 			case thumbs.BackendKitty:
-				fmt.Fprintf(out, "thumbs   ok (native kitty HD)\n")
+				_, _ = fmt.Fprintf(out, "thumbs   ok (native kitty HD)\n")
 			case thumbs.BackendChafa:
-				fmt.Fprintf(out, "thumbs   ok (native ansi blocks)\n")
+				_, _ = fmt.Fprintf(out, "thumbs   ok (native ansi blocks)\n")
 			default:
-				fmt.Fprintf(out, "thumbs   text (plain terminal)\n")
+				_, _ = fmt.Fprintf(out, "thumbs   text (plain terminal)\n")
 			}
-			fmt.Fprintf(out, "config   %s\n", paths.ConfigDir)
-			fmt.Fprintf(out, "cache    %s\n", paths.CacheDir)
-			fmt.Fprintf(out, "state    %s\n", paths.StateDir)
-			fmt.Fprintf(out, "socket   %s\n", paths.SocketPath)
+			_, _ = fmt.Fprintf(out, "config   %s\n", paths.ConfigDir)
+			_, _ = fmt.Fprintf(out, "cache    %s\n", paths.CacheDir)
+			_, _ = fmt.Fprintf(out, "state    %s\n", paths.StateDir)
+			_, _ = fmt.Fprintf(out, "socket   %s\n", paths.SocketPath)
 
 			if isCookiesDisabled(cfg.Cookies) {
-				fmt.Fprintf(out, "cookies  off\n")
+				_, _ = fmt.Fprintf(out, "cookies  off\n")
 			} else if jar := resolveCookieJar(cfg, paths); jar != "" {
-				fmt.Fprintf(out, "cookies  ok (%s)\n", jar)
+				_, _ = fmt.Fprintf(out, "cookies  ok (%s)\n", jar)
 			} else {
 				homeDir, _ := os.UserHomeDir()
 				specs := cookies.BrowserSpecs(homeDir, os.Getenv("XDG_CONFIG_HOME"), cfg.Browser, cfg.Browsers, exec.LookPath)
-				fmt.Fprintf(out, "cookies  none (browsers: %s)\n", strings.Join(specs, ", "))
+				_, _ = fmt.Fprintf(out, "cookies  none (browsers: %s)\n", strings.Join(specs, ", "))
 			}
 		},
 	}

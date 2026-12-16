@@ -11,6 +11,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/e12jassir/iutui/internal/config"
 	"github.com/e12jassir/iutui/internal/model"
 	"github.com/e12jassir/iutui/internal/platform"
 	"github.com/e12jassir/iutui/internal/store"
@@ -197,5 +198,38 @@ func TestCLISubscribeChannelsQueueAndPlaylistsCommands(t *testing.T) {
 	raw, err := os.ReadFile(dest)
 	if err != nil || !strings.Contains(string(raw), "https://www.youtube.com/watch?v=dQw4w9WgXcQ") {
 		t.Fatalf("expected valid M3U file at %s, err=%v raw=%q", dest, err, string(raw))
+	}
+}
+
+func TestResolveDownloadDir(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+
+	if got := resolveDownloadDir(config.Config{DownloadDir: "/custom/dl"}); got != "/custom/dl" {
+		t.Fatalf("resolveDownloadDir(explicit) = %q, want /custom/dl", got)
+	}
+	wantDefault := filepath.Join(home, "Videos", "yt")
+	if got := resolveDownloadDir(config.Config{}); got != wantDefault {
+		t.Fatalf("resolveDownloadDir(empty) = %q, want %q", got, wantDefault)
+	}
+}
+
+func TestBuildPlayLaunchOptsIncludesVideoID(t *testing.T) {
+	cfg := config.Default()
+	paths := platform.Paths{SocketPath: "/tmp/test.sock"}
+
+	opts := buildPlayLaunchOpts(
+		"https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+		false,
+		"audio",
+		cfg,
+		paths,
+		"",
+		"https://stream.example/audio",
+		"",
+		"Demo",
+	)
+	if opts.VideoID != "dQw4w9WgXcQ" {
+		t.Fatalf("VideoID = %q, want %q", opts.VideoID, "dQw4w9WgXcQ")
 	}
 }

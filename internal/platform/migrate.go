@@ -163,14 +163,14 @@ func copyFile(src, dst string) error {
 
 	in, err := os.Open(src)
 	if err != nil {
-		out.Close()
+		_ = out.Close()
 		_ = os.Remove(dst)
 		return err
 	}
-	defer in.Close()
+	defer func() { _ = in.Close() }()
 
 	if _, err := io.Copy(out, in); err != nil {
-		out.Close()
+		_ = out.Close()
 		_ = os.Remove(dst)
 		return err
 	}

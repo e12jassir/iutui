@@ -425,3 +425,36 @@ func TestTSVStoreReadVideosDeduplicatesLegacyDuplicateRows(t *testing.T) {
 		t.Fatalf("expected deduplicated history preserving newest row, got %+v", got)
 	}
 }
+
+func TestTSVStorePreservesExistingRowTimestamps(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, watchLaterFile)
+	origTS := "1600000123"
+	seed := "oldVid00001\tOld Title\tChanA\t04:10\thttps://www.youtube.com/watch?v=oldVid00001\t1M\tNA\t" + origTS + "\n"
+	if err := os.WriteFile(path, []byte(seed), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	s := NewTSVStore(dir)
+	ctx := context.Background()
+	if _, err := s.ToggleSaved(ctx, model.Video{ID: "newVid00002", Title: "New Title", Channel: "ChanB", Duration: "02:00"}); err != nil {
+		t.Fatalf("ToggleSaved error: %v", err)
+	}
+
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 rows, got %d: %q", len(lines), string(raw))
+	}
+	oldParts := strings.Split(lines[0], "\t")
+	if len(oldParts) < 8 || oldParts[0] != "oldVid00001" || oldParts[7] != origTS {
+		t.Fatalf("existing row timestamp was overwritten: got %q, want timestamp %q", lines[0], origTS)
+	}
+	newParts := strings.Split(lines[1], "\t")
+	if len(newParts) < 8 || newParts[0] != "newVid00002" || newParts[7] == "" || newParts[7] == origTS {
+		t.Fatalf("new row should receive fresh timestamp: got %q", lines[1])
+	}
+}

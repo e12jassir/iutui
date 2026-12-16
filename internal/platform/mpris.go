@@ -13,13 +13,16 @@ const (
 
 // MPRISCallbacks handles incoming media-key / D-Bus control requests.
 type MPRISCallbacks struct {
-	OnPlayPause func()
-	OnPlay      func()
-	OnPause     func()
-	OnNext      func()
-	OnPrevious  func()
-	OnSeek      func(delta time.Duration) // relative offset in seconds/duration
-	OnStop      func()
+	OnPlayPause  func()
+	OnPlay       func()
+	OnPause      func()
+	OnNext       func()
+	OnPrevious   func()
+	OnSeek       func(delta time.Duration) // relative offset in seconds/duration
+	SeekAbsolute func(posSec float64)      // exact absolute seek target in seconds
+	SetLoop      func(loop bool)
+	SetVolume    func(vol float64) // normalized 0.0..1.5
+	OnStop       func()
 }
 
 // MPRISStatus represents playback state published over MPRIS2.
@@ -33,12 +36,14 @@ type MPRISStatus struct {
 	Position  float64 // seconds
 	Volume    float64 // 0..100
 	Rate      float64 // 1.0 default
+	Loop      bool
 	TrackID   string
 }
 
 // MPRISProps holds normalized MPRIS2 Player property values derived from MPRISStatus.
 type MPRISProps struct {
 	PlaybackStatus string
+	LoopStatus     string
 	Rate           float64
 	Volume         float64
 	Metadata       map[string]any
@@ -92,8 +97,14 @@ func BuildMPRISProps(st MPRISStatus) MPRISProps {
 		}
 	}
 
+	loopStatus := "None"
+	if st.Loop {
+		loopStatus = "Track"
+	}
+
 	return MPRISProps{
 		PlaybackStatus: status,
+		LoopStatus:     loopStatus,
 		Rate:           rate,
 		Volume:         volume,
 		Metadata:       meta,

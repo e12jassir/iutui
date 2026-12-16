@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
@@ -188,9 +189,15 @@ func readResumeFile(path string) (map[string]ResumeEntry, error) {
 	}
 	var entries map[string]ResumeEntry
 	if err := json.Unmarshal(raw, &entries); err != nil {
+		backupCorruptFile(path)
 		return nil, nil
 	}
 	return entries, nil
+}
+
+func backupCorruptFile(path string) {
+	backupPath := fmt.Sprintf("%s.corrupt.%d", path, time.Now().Unix())
+	_ = os.Rename(path, backupPath)
 }
 
 func pruneResumeEntries(entries map[string]ResumeEntry, maxEntries int) {
@@ -265,30 +272,50 @@ func (h *SearchHistory) Record(query string) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
-	existing, err := readSearchHistoryFile(p)
-	if err != nil {
-		return err
+	return withFileLock(p+".lock", func() error {
+		existing, err := readSearchHistoryFile(p)
+		if err != nil {
+			return err
+		}
+
+		limit := h.maxEntries()
+		updated := make([]string, 0, limit)
+		updated = append(updated, q)
+		for _, prev := range existing {
+			if strings.EqualFold(prev, q) {
+				continue
+			}
+			updated = append(updated, prev)
+			if len(updated) >= limit {
+				break
+			}
+		}
+
+		var buf bytes.Buffer
+		for _, item := range updated {
+			buf.WriteString(item)
+			buf.WriteByte('\n')
+		}
+		return writeBytesAtomic(p, buf.Bytes())
+	})
+}
+
+// Clear removes all persisted search history entries under an exclusive file lock.
+func (h *SearchHistory) Clear() error {
+	p := h.path()
+	if p == "" {
+		return nil
 	}
 
-	limit := h.maxEntries()
-	updated := make([]string, 0, limit)
-	updated = append(updated, q)
-	for _, prev := range existing {
-		if strings.EqualFold(prev, q) {
-			continue
-		}
-		updated = append(updated, prev)
-		if len(updated) >= limit {
-			break
-		}
-	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
 
-	var buf bytes.Buffer
-	for _, item := range updated {
-		buf.WriteString(item)
-		buf.WriteByte('\n')
-	}
-	return writeBytesAtomic(p, buf.Bytes())
+	return withFileLock(p+".lock", func() error {
+		if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		return nil
+	})
 }
 
 func readSearchHistoryFile(path string) ([]string, error) {
@@ -299,7 +326,7 @@ func readSearchHistoryFile(path string) ([]string, error) {
 		}
 		return nil, err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	var out []string
 	scanner := bufio.NewScanner(f)
@@ -408,32 +435,34 @@ func (l *ListeningStats) mutate(v model.Video, fn func(*TrackStat)) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	m, err := readMusicStatsFile(p)
-	if err != nil {
-		return err
-	}
-	if m == nil {
-		m = make(map[string]TrackStat)
-	}
-	st := m[id]
-	st.VideoID = id
-	if strings.TrimSpace(v.Title) != "" {
-		st.Title = strings.TrimSpace(v.Title)
-	}
-	if ch := strings.TrimSpace(v.Channel); ch != "" && !strings.EqualFold(ch, "YouTube") {
-		st.Artist = ch
-	}
-	if d := strings.TrimSpace(v.Duration); d != "" && d != "-" {
-		st.Duration = d
-	}
-	fn(&st)
-	m[id] = st
-	pruneMusicStats(m, l.maxEntries())
-	data, err := json.Marshal(m)
-	if err != nil {
-		return err
-	}
-	return writeBytesAtomic(p, data)
+	return withFileLock(p+".lock", func() error {
+		m, err := readMusicStatsFile(p)
+		if err != nil {
+			return err
+		}
+		if m == nil {
+			m = make(map[string]TrackStat)
+		}
+		st := m[id]
+		st.VideoID = id
+		if strings.TrimSpace(v.Title) != "" {
+			st.Title = strings.TrimSpace(v.Title)
+		}
+		if ch := strings.TrimSpace(v.Channel); ch != "" && !strings.EqualFold(ch, "YouTube") {
+			st.Artist = ch
+		}
+		if d := strings.TrimSpace(v.Duration); d != "" && d != "-" {
+			st.Duration = d
+		}
+		fn(&st)
+		m[id] = st
+		pruneMusicStats(m, l.maxEntries())
+		data, err := json.Marshal(m)
+		if err != nil {
+			return err
+		}
+		return writeBytesAtomic(p, data)
+	})
 }
 
 func pruneMusicStats(entries map[string]TrackStat, maxEntries int) {
@@ -477,6 +506,7 @@ func readMusicStatsFile(path string) (map[string]TrackStat, error) {
 	}
 	var m map[string]TrackStat
 	if err := json.Unmarshal(raw, &m); err != nil {
+		backupCorruptFile(path)
 		return nil, nil
 	}
 	return m, nil

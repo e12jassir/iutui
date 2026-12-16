@@ -123,19 +123,26 @@ func SaveVal(path, key, val string) error {
 		return fmt.Errorf("invalid config value for %q: contains newline", key)
 	}
 
-	dir := filepath.Dir(path)
+	targetPath := path
+	if _, lerr := os.Lstat(path); lerr == nil {
+		if resolved, rerr := filepath.EvalSymlinks(path); rerr == nil && resolved != "" {
+			targetPath = resolved
+		}
+	}
+
+	dir := filepath.Dir(targetPath)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("create config dir %q: %w", dir, err)
 	}
 
-	existing, err := os.ReadFile(path)
+	existing, err := os.ReadFile(targetPath)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("read config %q: %w", path, err)
+		return fmt.Errorf("read config %q: %w", targetPath, err)
 	}
 
 	var out bytes.Buffer
 	done := false
-	targetLine := fmt.Sprintf(`%s="%s"`, key, val)
+	targetLine := fmt.Sprintf(`%s="%s"`, key, escapeQuotedValue(val))
 
 	if len(existing) > 0 {
 		scanner := bufio.NewScanner(bytes.NewReader(existing))
@@ -186,11 +193,15 @@ func SaveVal(path, key, val string) error {
 	if err := tmp.Close(); err != nil {
 		return fmt.Errorf("close temp file: %w", err)
 	}
-	if err := os.Rename(tmpName, path); err != nil {
+	if err := os.Rename(tmpName, targetPath); err != nil {
 		return fmt.Errorf("rename temp file: %w", err)
 	}
 	cleanup = false
 	return nil
+}
+
+func escapeQuotedValue(val string) string {
+	return strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(val)
 }
 
 var knownKeys = []string{
@@ -254,10 +265,20 @@ func unquoteValue(val string) string {
 	switch {
 	case strings.HasPrefix(val, `"`):
 		rest := val[1:]
-		if end := strings.IndexByte(rest, '"'); end >= 0 {
-			return rest[:end]
+		var sb strings.Builder
+		sb.Grow(len(rest))
+		for i := 0; i < len(rest); i++ {
+			if rest[i] == '\\' && i+1 < len(rest) && (rest[i+1] == '"' || rest[i+1] == '\\') {
+				sb.WriteByte(rest[i+1])
+				i++
+				continue
+			}
+			if rest[i] == '"' {
+				break
+			}
+			sb.WriteByte(rest[i])
 		}
-		return rest
+		return sb.String()
 	case strings.HasPrefix(val, `'`):
 		rest := val[1:]
 		if end := strings.IndexByte(rest, '\''); end >= 0 {

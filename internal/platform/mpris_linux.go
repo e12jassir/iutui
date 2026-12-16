@@ -3,6 +3,7 @@
 package platform
 
 import (
+	"fmt"
 	"math"
 	"os"
 	"reflect"
@@ -108,7 +109,9 @@ func (p *mprisPlayer) SetPosition(trackID dbus.ObjectPath, position int64) *dbus
 	conn := b.conn
 	b.mu.Unlock()
 
-	if b.cb.OnSeek != nil {
+	if b.cb.SeekAbsolute != nil {
+		b.cb.SeekAbsolute(float64(position) / 1e6)
+	} else if b.cb.OnSeek != nil {
 		b.cb.OnSeek(clampMicrosToDuration(deltaUs))
 	}
 	if conn != nil && conn.Connected() {
@@ -159,7 +162,7 @@ func NewMPRISBridge(cb MPRISCallbacks) *MPRISBridge {
 		return b
 	}
 
-	props, err := prop.Export(conn, mprisObjectPath, initialMPRISPropMap())
+	props, err := prop.Export(conn, mprisObjectPath, initialMPRISPropMap(b))
 	if err != nil {
 		_ = conn.Close()
 		return b
@@ -246,6 +249,12 @@ func (b *MPRISBridge) UpdateStatus(st MPRISStatus) {
 
 	if !b.hasProps || next.PlaybackStatus != b.lastProps.PlaybackStatus {
 		if !b.setProp("PlaybackStatus", next.PlaybackStatus) {
+			b.mu.Unlock()
+			return
+		}
+	}
+	if !b.hasProps || next.LoopStatus != b.lastProps.LoopStatus {
+		if !b.setProp("LoopStatus", next.LoopStatus) {
 			b.mu.Unlock()
 			return
 		}
@@ -353,7 +362,52 @@ func unexportMPRIS(conn *dbus.Conn) {
 	_ = conn.Export(nil, mprisObjectPath, "org.freedesktop.DBus.Introspectable")
 }
 
-func initialMPRISPropMap() prop.Map {
+func (b *MPRISBridge) onSetLoopStatus(c *prop.Change) *dbus.Error {
+	s, ok := c.Value.(string)
+	if !ok {
+		return dbus.MakeFailedError(fmt.Errorf("invalid LoopStatus type"))
+	}
+	var loop bool
+	switch s {
+	case "None":
+		loop = false
+	case "Track":
+		loop = true
+	default:
+		return dbus.MakeFailedError(fmt.Errorf("unsupported LoopStatus %q", s))
+	}
+	b.mu.RLock()
+	active := !b.closed && b.active
+	cb := b.cb.SetLoop
+	b.mu.RUnlock()
+	if active && cb != nil {
+		cb(loop)
+	}
+	return nil
+}
+
+func (b *MPRISBridge) onSetVolume(c *prop.Change) *dbus.Error {
+	v, ok := c.Value.(float64)
+	if !ok || math.IsNaN(v) {
+		return dbus.MakeFailedError(fmt.Errorf("invalid Volume value"))
+	}
+	switch {
+	case math.IsInf(v, -1) || v < 0.0:
+		v = 0.0
+	case math.IsInf(v, 1) || v > 1.5:
+		v = 1.5
+	}
+	b.mu.RLock()
+	active := !b.closed && b.active
+	cb := b.cb.SetVolume
+	b.mu.RUnlock()
+	if active && cb != nil {
+		cb(v)
+	}
+	return nil
+}
+
+func initialMPRISPropMap(b *MPRISBridge) prop.Map {
 	return prop.Map{
 		mprisRootIface: {
 			"CanQuit": {
@@ -390,6 +444,12 @@ func initialMPRISPropMap() prop.Map {
 				Value: "Stopped",
 				Emit:  prop.EmitTrue,
 			},
+			"LoopStatus": {
+				Value:    "None",
+				Writable: true,
+				Emit:     prop.EmitTrue,
+				Callback: b.onSetLoopStatus,
+			},
 			"Rate": {
 				Value: 1.0,
 				Emit:  prop.EmitTrue,
@@ -399,8 +459,10 @@ func initialMPRISPropMap() prop.Map {
 				Emit:  prop.EmitTrue,
 			},
 			"Volume": {
-				Value: 1.0,
-				Emit:  prop.EmitTrue,
+				Value:    1.0,
+				Writable: true,
+				Emit:     prop.EmitTrue,
+				Callback: b.onSetVolume,
 			},
 			"Position": {
 				Value: int64(0),

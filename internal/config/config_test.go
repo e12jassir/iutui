@@ -562,3 +562,69 @@ func TestConfigExampleMatchesKnownKeysAndNoLegacyFields(t *testing.T) {
 		t.Fatalf("Load(config.example) = %+v, want Default() %+v", cfg, Default())
 	}
 }
+
+func TestSaveValEscapesQuotesAndBackslashes(t *testing.T) {
+	clearYTEnv(t)
+	path := filepath.Join(t.TempDir(), "config")
+	wantVal := `/tmp/my "quoted" \dir\path`
+
+	if err := SaveVal(path, "YT_DOWNLOAD_DIR", wantVal); err != nil {
+		t.Fatalf("SaveVal() error = %v", err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("ReadFile() error = %v", err)
+	}
+	wantRaw := "YT_DOWNLOAD_DIR=\"/tmp/my \\\"quoted\\\" \\\\dir\\\\path\"\n"
+	if string(raw) != wantRaw {
+		t.Fatalf("raw file =\n%q\nwant\n%q", string(raw), wantRaw)
+	}
+
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.DownloadDir != wantVal {
+		t.Fatalf("round-trip DownloadDir = %q, want %q", cfg.DownloadDir, wantVal)
+	}
+}
+
+func TestSaveValPreservesSymlink(t *testing.T) {
+	base := t.TempDir()
+	targetDir := filepath.Join(base, "dotfiles")
+	linkDir := filepath.Join(base, "xdg")
+	if err := os.MkdirAll(targetDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(linkDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	targetFile := filepath.Join(targetDir, "config")
+	if err := os.WriteFile(targetFile, []byte("YT_QUALITY=\"720\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	linkFile := filepath.Join(linkDir, "config")
+	if err := os.Symlink(targetFile, linkFile); err != nil {
+		t.Skipf("symlink unsupported: %v", err)
+	}
+
+	if err := SaveVal(linkFile, "YT_QUALITY", "1080"); err != nil {
+		t.Fatalf("SaveVal() error = %v", err)
+	}
+
+	info, err := os.Lstat(linkFile)
+	if err != nil {
+		t.Fatalf("Lstat(linkFile) error = %v", err)
+	}
+	if info.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("expected %q to remain a symlink after SaveVal", linkFile)
+	}
+	got, err := os.ReadFile(targetFile)
+	if err != nil {
+		t.Fatalf("ReadFile(targetFile) error = %v", err)
+	}
+	if string(got) != "YT_QUALITY=\"1080\"\n" {
+		t.Fatalf("targetFile content = %q, want %q", string(got), "YT_QUALITY=\"1080\"\n")
+	}
+}

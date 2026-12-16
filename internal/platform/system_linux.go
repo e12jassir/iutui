@@ -45,10 +45,18 @@ func (s *linuxSystem) Notify(ctx context.Context, title, body string) error {
 		ctx,
 		"notify-send",
 		"-a", "iutui",
-		"-h", "string:x-canonical-private-synchronous:iutui-track",
+		"-h", "string:x-canonical-private-synchronous:"+notifySyncTag(title, body),
 		title,
 		body,
 	).Run()
+}
+
+func notifySyncTag(title, body string) string {
+	combined := strings.ToLower(title + " " + body)
+	if strings.Contains(combined, "download") || strings.Contains(combined, "descarga") {
+		return "iutui-download"
+	}
+	return "iutui-track"
 }
 
 func hasCmd(name string) bool {

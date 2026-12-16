@@ -126,3 +126,84 @@ func TestListeningStats_BoundsEntriesAndPersistsAtomically(t *testing.T) {
 		t.Fatal("expected oldest track trk00000001 to be evicted")
 	}
 }
+
+func TestExtrasCorruptJSONCreatesBackup(t *testing.T) {
+	t.Run("resume.json corrupt backup", func(t *testing.T) {
+		dir := t.TempDir()
+		corrupt := []byte(`{"broken": `)
+		resumePath := filepath.Join(dir, resumeFile)
+		if err := os.WriteFile(resumePath, corrupt, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		rs := NewResumeStore(dir)
+		if err := rs.SavePosition("vid-ok", 30, 300); err != nil {
+			t.Fatalf("SavePosition after corrupt file failed: %v", err)
+		}
+
+		matches, err := filepath.Glob(resumePath + ".corrupt.*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(matches) != 1 {
+			t.Fatalf("expected 1 corrupt backup for resume.json, got %v", matches)
+		}
+		gotBackup, err := os.ReadFile(matches[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(gotBackup) != string(corrupt) {
+			t.Fatalf("backup content = %q, want %q", string(gotBackup), string(corrupt))
+		}
+	})
+
+	t.Run("music_stats.json corrupt backup", func(t *testing.T) {
+		dir := t.TempDir()
+		corrupt := []byte(`{not-valid-json`)
+		statsPath := filepath.Join(dir, musicStatsFile)
+		if err := os.WriteFile(statsPath, corrupt, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		ls := NewListeningStats(dir)
+		if err := ls.RecordPlay(model.Video{ID: "vid-ok", Title: "Song"}); err != nil {
+			t.Fatalf("RecordPlay after corrupt file failed: %v", err)
+		}
+
+		matches, err := filepath.Glob(statsPath + ".corrupt.*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(matches) != 1 {
+			t.Fatalf("expected 1 corrupt backup for music_stats.json, got %v", matches)
+		}
+		gotBackup, err := os.ReadFile(matches[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(gotBackup) != string(corrupt) {
+			t.Fatalf("backup content = %q, want %q", string(gotBackup), string(corrupt))
+		}
+	})
+}
+
+func TestSearchHistoryClearAndLockFile(t *testing.T) {
+	dir := t.TempDir()
+	sh := NewSearchHistory(dir)
+	if err := sh.Record("pink floyd"); err != nil {
+		t.Fatalf("Record error: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, searchHistoryFile+".lock")); err != nil {
+		t.Fatalf("expected file lock for SearchHistory.Record: %v", err)
+	}
+	if err := sh.Clear(); err != nil {
+		t.Fatalf("Clear error: %v", err)
+	}
+	got, err := sh.List()
+	if err != nil {
+		t.Fatalf("List after Clear error: %v", err)
+	}
+	if len(got) != 0 {
+		t.Fatalf("expected empty search history after Clear, got %v", got)
+	}
+}
