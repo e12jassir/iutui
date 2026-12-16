@@ -1,6 +1,7 @@
 package lyrics
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -20,7 +21,7 @@ import (
 const (
 	defaultBaseURL   = "https://lrclib.net"
 	defaultUserAgent = "iutui/0.4"
-	defaultTimeout   = 4 * time.Second
+	defaultTimeout   = 6 * time.Second
 	maxResponseBytes = 4 << 20
 
 	SourceAuto       = ""
@@ -36,9 +37,11 @@ var ErrNotFound = errors.New("lyrics: not found")
 var defaultHTTPClient = &http.Client{Timeout: defaultTimeout}
 
 // Line represents a single timestamped lyric line.
+// EndTime is optional (> 0 when an explicit break/end cue was parsed from LRC or captions).
 type Line struct {
-	Time float64
-	Text string
+	Time    float64
+	EndTime float64
+	Text    string
 }
 
 // TrackLyrics contains parsed synced and/or plain lyrics for a track.
@@ -62,8 +65,9 @@ type FetchOptions struct {
 }
 
 type cacheEntry struct {
-	lyrics TrackLyrics
-	err    error
+	lyrics   TrackLyrics
+	err      error
+	videoDur float64
 }
 
 // Client fetches and caches synced and plain lyrics from LRCLib and YouTube captions.
@@ -81,6 +85,8 @@ type Client struct {
 	offsetsMu     sync.Mutex
 	offsetsLoaded bool
 	offsets       map[string]float64
+
+	disk diskCache
 }
 
 // NewClient constructs a Client configured for lrclib.net with a 4s timeout and
@@ -111,6 +117,7 @@ type lrclibSearchItem struct {
 	Name         string  `json:"name"`
 	ArtistName   string  `json:"artistName"`
 	Duration     float64 `json:"duration"`
+	Instrumental bool    `json:"instrumental"`
 	SyncedLyrics string  `json:"syncedLyrics"`
 	PlainLyrics  string  `json:"plainLyrics"`
 }
@@ -153,7 +160,8 @@ func (c *Client) FetchWithOptions(ctx context.Context, videoID, title, channel s
 		return cloneTrackLyrics(lrc), nil
 
 	case SourceYouTube:
-		yt, err := c.fetchYouTubeCached(ctx, ytEndpoint, videoID, opts.Lang)
+		preferOrig := strings.TrimSpace(opts.Lang) == "" || strings.EqualFold(strings.TrimSpace(opts.Lang), "auto")
+		yt, _, err := c.fetchYouTubeCached(ctx, ytEndpoint, videoID, opts.Lang, preferOrig)
 		if err != nil {
 			return TrackLyrics{}, err
 		}
@@ -169,6 +177,7 @@ func (c *Client) FetchWithOptions(ctx context.Context, videoID, title, channel s
 		lrc    TrackLyrics
 		lrcErr error
 		yt     TrackLyrics
+		ytDur  float64
 		ytErr  error
 	)
 
@@ -179,9 +188,29 @@ func (c *Client) FetchWithOptions(ctx context.Context, videoID, title, channel s
 	}()
 	go func() {
 		defer wg.Done()
-		yt, ytErr = c.fetchYouTubeCached(ctx, ytEndpoint, videoID, opts.Lang)
+		yt, ytDur, ytErr = c.fetchYouTubeCached(ctx, ytEndpoint, videoID, opts.Lang, true)
 	}()
 	wg.Wait()
+
+	effectiveDur := opts.Duration
+	if effectiveDur <= 0 && ytDur > 0 {
+		effectiveDur = ytDur
+		// If the caller lacked duration (common on Music feed cards), re-run LRCLib
+		// with YouTube's exact lengthSeconds when the initial match missed, lacked duration, or drifted >6s.
+		needDurRefetch := lrcErr != nil || len(lrc.Synced) == 0 ||
+			lrc.Duration <= 0 || math.Abs(lrc.Duration-effectiveDur) > 6.0
+		if needDurRefetch && ctx.Err() == nil {
+			if exactLRC, exactErr := c.fetchLRCLib(ctx, videoID, title, channel, effectiveDur); exactErr == nil && (len(exactLRC.Synced) > 0 || len(exactLRC.Plain) > 0) {
+				lrc = exactLRC
+				lrcErr = nil
+			} else if errors.Is(exactErr, ErrNotFound) {
+				lrc = TrackLyrics{}
+				lrcErr = ErrNotFound
+			}
+		} else if lrcErr == nil && (len(lrc.Synced) > 0 || len(lrc.Plain) > 0) {
+			c.storeValidatedLRCCache(videoID, CleanQuery(title, channel), effectiveDur, lrc)
+		}
+	}
 
 	hasLRC := lrcErr == nil && (len(lrc.Synced) > 0 || len(lrc.Plain) > 0)
 	hasLRCSynced := lrcErr == nil && len(lrc.Synced) > 0
@@ -189,19 +218,21 @@ func (c *Client) FetchWithOptions(ctx context.Context, videoID, title, channel s
 	ytManual := hasYT && yt.Source == SourceYouTubeCC
 
 	lrcDurDiff := -1.0
-	if opts.Duration > 0 && lrc.Duration > 0 {
-		lrcDurDiff = math.Abs(lrc.Duration - opts.Duration)
+	if effectiveDur > 0 && lrc.Duration > 0 {
+		lrcDurDiff = math.Abs(lrc.Duration - effectiveDur)
 	}
+	lrcCloseDur := lrcDurDiff <= 6.0 && (effectiveDur <= 0 || lrcDurDiff >= 0)
+	lrcCanBeatManualCC := hasLRCSynced && lrcCloseDur && isLRCHighConfidenceMatch(lrc, title, channel)
 
 	var winner TrackLyrics
 	switch {
-	case hasYT && opts.Duration > 600:
+	case hasYT && effectiveDur > 600:
 		winner = yt
 		if hasLRC {
 			winner.HasAlternate = true
 			winner.AltSource = SourceLRCLib
 		}
-	case hasLRCSynced && (lrcDurDiff < 0 || lrcDurDiff <= 6.0):
+	case hasLRCSynced && (lrcDurDiff < 0 || lrcDurDiff <= 6.0) && (!ytManual || lrcCanBeatManualCC):
 		winner = lrc
 		if hasYT {
 			winner.HasAlternate = true
@@ -261,9 +292,36 @@ func (c *Client) fetchLRCLib(ctx context.Context, videoID, title, channel string
 		return TrackLyrics{}, ErrNotFound
 	}
 	cacheKey := buildDurationCacheKey(baseKey, targetDuration)
+	noDurKey := buildNoDurCacheKey(baseKey)
 
-	if entry, hit := c.getCached(cacheKey); hit {
-		return cloneTrackLyrics(entry.lyrics), entry.err
+	if targetDuration > 0 {
+		if entry, hit := c.getCached(cacheKey); hit {
+			return cloneTrackLyrics(entry.lyrics), entry.err
+		}
+		if entry, hit := c.getCached(baseKey); hit && entry.videoDur > 0 && math.Abs(entry.videoDur-targetDuration) <= 2.0 {
+			return cloneTrackLyrics(entry.lyrics), entry.err
+		}
+		if diskLyrics, diskDur, hit := c.loadDiskCache("lrc:" + baseKey); hit && diskDur > 0 && math.Abs(diskDur-targetDuration) <= 6.0 {
+			c.setCached(cacheKey, cacheEntry{lyrics: cloneTrackLyrics(diskLyrics), videoDur: targetDuration})
+			c.setCached(baseKey, cacheEntry{lyrics: cloneTrackLyrics(diskLyrics), videoDur: diskDur})
+			return cloneTrackLyrics(diskLyrics), nil
+		}
+	} else {
+		// Prefer an already duration-validated canonical entry when present.
+		if entry, hit := c.getCached(baseKey); hit && entry.err == nil && (len(entry.lyrics.Synced) > 0 || len(entry.lyrics.Plain) > 0) {
+			return cloneTrackLyrics(entry.lyrics), nil
+		}
+		if entry, hit := c.getCached(noDurKey); hit {
+			return cloneTrackLyrics(entry.lyrics), entry.err
+		}
+		if diskLyrics, diskDur, hit := c.loadDiskCache("lrc:" + baseKey); hit && diskDur > 0 {
+			c.setCached(baseKey, cacheEntry{lyrics: cloneTrackLyrics(diskLyrics), videoDur: diskDur})
+			return cloneTrackLyrics(diskLyrics), nil
+		}
+		if diskLyrics, _, hit := c.loadDiskCache("lrc:" + noDurKey); hit {
+			c.setCached(noDurKey, cacheEntry{lyrics: cloneTrackLyrics(diskLyrics)})
+			return cloneTrackLyrics(diskLyrics), nil
+		}
 	}
 
 	if query == "" {
@@ -283,13 +341,58 @@ func (c *Client) fetchLRCLib(ctx context.Context, videoID, title, channel string
 		httpClient = defaultHTTPClient
 	}
 
-	lyrics, found, statusNotFound, err := c.searchOnce(ctx, baseURL, ua, httpClient, query, targetDuration)
-	if err != nil {
-		return TrackLyrics{}, err
+	artist, track := ExtractArtistTrack(title, channel)
+	collabArtist := splitCollaboratorArtist(artist)
+	var (
+		lyrics         TrackLyrics
+		found          bool
+		statusNotFound bool
+	)
+
+	// Priority 1: Exact duration-matched LRCLib /api/get when duration, artist, and track are known.
+	// Try full artist name first (preserving band names like "Simon & Garfunkel", "Vilma Palma e Vampiros", "Tyler, The Creator"),
+	// then try the primary split collaborator only if the full artist name missed.
+	if targetDuration > 0 && artist != "" && track != "" {
+		getLyrics, getFound, getErr := c.getExactLRCLib(ctx, baseURL, ua, httpClient, artist, track, query, targetDuration)
+		if getErr == nil && getFound {
+			lyrics = getLyrics
+			found = true
+		}
+		if (!found || len(lyrics.Synced) == 0) && collabArtist != "" && !strings.EqualFold(collabArtist, artist) {
+			collabGet, collabFound, collabErr := c.getExactLRCLib(ctx, baseURL, ua, httpClient, collabArtist, track, collabArtist+" "+track, targetDuration)
+			if collabErr == nil && collabFound && (len(collabGet.Synced) > 0 || !found) {
+				lyrics = collabGet
+				found = true
+			}
+		}
+	}
+
+	triedQueries := make([]string, 0, 5)
+	alreadyTried := func(q string) bool {
+		for _, prev := range triedQueries {
+			if strings.EqualFold(prev, q) {
+				return true
+			}
+		}
+		return false
+	}
+
+	if !found || len(lyrics.Synced) == 0 {
+		triedQueries = append(triedQueries, query)
+		searchLyrics, searchFound, notFound, searchErr := c.searchOnce(ctx, baseURL, ua, httpClient, query, artist, track, targetDuration)
+		if searchErr != nil && !found {
+			return TrackLyrics{}, searchErr
+		}
+		statusNotFound = notFound
+		if searchFound && (len(searchLyrics.Synced) > 0 || !found) {
+			lyrics = searchLyrics
+			found = true
+		}
 	}
 	fb := FallbackQuery(title, channel)
-	if (!found || len(lyrics.Synced) == 0) && fb != "" && !strings.EqualFold(fb, query) {
-		fbLyrics, fbFound, _, fbErr := c.searchOnce(ctx, baseURL, ua, httpClient, fb, targetDuration)
+	if (!found || len(lyrics.Synced) == 0) && fb != "" && !alreadyTried(fb) {
+		triedQueries = append(triedQueries, fb)
+		fbLyrics, fbFound, _, fbErr := c.searchOnce(ctx, baseURL, ua, httpClient, fb, artist, track, targetDuration)
 		if fbErr != nil && !found {
 			return TrackLyrics{}, fbErr
 		}
@@ -299,8 +402,9 @@ func (c *Client) fetchLRCLib(ctx context.Context, videoID, title, channel string
 		}
 	}
 	if !found {
-		if core := CoreQuery(title, channel); core != "" && !strings.EqualFold(core, query) && !strings.EqualFold(core, fb) {
-			coreLyrics, coreFound, _, coreErr := c.searchOnce(ctx, baseURL, ua, httpClient, core, targetDuration)
+		if core := CoreQuery(title, channel); core != "" && !alreadyTried(core) {
+			triedQueries = append(triedQueries, core)
+			coreLyrics, coreFound, _, coreErr := c.searchOnce(ctx, baseURL, ua, httpClient, core, artist, track, targetDuration)
 			if coreErr != nil {
 				return TrackLyrics{}, coreErr
 			}
@@ -310,22 +414,75 @@ func (c *Client) fetchLRCLib(ctx context.Context, videoID, title, channel string
 			}
 		}
 	}
+	if !found && artist != "" && track != "" {
+		pairQuery := artist + " " + track
+		if !alreadyTried(pairQuery) {
+			triedQueries = append(triedQueries, pairQuery)
+			pairLyrics, pairFound, _, pairErr := c.searchOnce(ctx, baseURL, ua, httpClient, pairQuery, artist, track, targetDuration)
+			if pairErr != nil {
+				return TrackLyrics{}, pairErr
+			}
+			if pairFound {
+				lyrics = pairLyrics
+				found = true
+			}
+		}
+	}
+	if !found && collabArtist != "" && track != "" && !strings.EqualFold(collabArtist, artist) {
+		collabQuery := collabArtist + " " + track
+		if !alreadyTried(collabQuery) {
+			triedQueries = append(triedQueries, collabQuery)
+			collabLyrics, collabFound, _, collabErr := c.searchOnce(ctx, baseURL, ua, httpClient, collabQuery, collabArtist, track, targetDuration)
+			if collabErr != nil {
+				return TrackLyrics{}, collabErr
+			}
+			if collabFound {
+				lyrics = collabLyrics
+				found = true
+			}
+		}
+	}
 	if !found {
 		_ = statusNotFound
-		c.setCached(cacheKey, cacheEntry{err: ErrNotFound})
+		c.setCached(cacheKey, cacheEntry{err: ErrNotFound, videoDur: targetDuration})
 		return TrackLyrics{}, ErrNotFound
 	}
 
-	c.setCached(cacheKey, cacheEntry{lyrics: cloneTrackLyrics(lyrics)})
+	if targetDuration > 0 {
+		c.storeValidatedLRCCache(videoID, query, targetDuration, lyrics)
+	} else {
+		c.setCached(noDurKey, cacheEntry{lyrics: cloneTrackLyrics(lyrics)})
+		c.saveDiskCache("lrc:"+noDurKey, lyrics, 0)
+	}
 	return cloneTrackLyrics(lyrics), nil
 }
 
-func (c *Client) fetchYouTubeCached(ctx context.Context, endpoint, videoID, prefLang string) (TrackLyrics, error) {
+func (c *Client) storeValidatedLRCCache(videoID, cleanedQuery string, targetDuration float64, lyrics TrackLyrics) {
+	if targetDuration <= 0 {
+		return
+	}
+	baseKey, ok := buildCacheKey(videoID, cleanedQuery)
+	if !ok {
+		return
+	}
+	durKey := buildDurationCacheKey(baseKey, targetDuration)
+	noDurKey := buildNoDurCacheKey(baseKey)
+	c.setCached(durKey, cacheEntry{lyrics: cloneTrackLyrics(lyrics), videoDur: targetDuration})
+	c.setCached(baseKey, cacheEntry{lyrics: cloneTrackLyrics(lyrics), videoDur: targetDuration})
+	c.setCached(noDurKey, cacheEntry{lyrics: cloneTrackLyrics(lyrics), videoDur: targetDuration})
+	c.saveDiskCache("lrc:"+baseKey, lyrics, targetDuration)
+}
+
+func (c *Client) fetchYouTubeCached(ctx context.Context, endpoint, videoID, prefLang string, preferOrig bool) (TrackLyrics, float64, error) {
 	normLang := normalizeCaptionLang(prefLang)
 	vid := strings.TrimSpace(videoID)
 	ytKey := "yt:" + normLang + ":" + vid
 	if entry, hit := c.getYTCached(ytKey); hit {
-		return cloneTrackLyrics(entry.lyrics), entry.err
+		return cloneTrackLyrics(entry.lyrics), entry.videoDur, entry.err
+	}
+	if diskLyrics, diskDur, hit := c.loadDiskCache(ytKey); hit {
+		c.setYTCached(ytKey, cacheEntry{lyrics: cloneTrackLyrics(diskLyrics), videoDur: diskDur})
+		return cloneTrackLyrics(diskLyrics), diskDur, nil
 	}
 
 	httpClient := c.HTTP
@@ -333,19 +490,86 @@ func (c *Client) fetchYouTubeCached(ctx context.Context, endpoint, videoID, pref
 		httpClient = defaultHTTPClient
 	}
 
-	lyrics, err := FetchYouTubeCaptions(ctx, httpClient, endpoint, vid, normLang)
+	lyrics, videoDur, err := fetchYouTubeCaptionsWithMeta(ctx, httpClient, endpoint, vid, normLang, preferOrig)
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
-			c.setYTCached(ytKey, cacheEntry{err: ErrNotFound})
+			c.setYTCached(ytKey, cacheEntry{err: ErrNotFound, videoDur: videoDur})
 		}
-		return TrackLyrics{}, err
+		return TrackLyrics{}, videoDur, err
 	}
 
-	c.setYTCached(ytKey, cacheEntry{lyrics: cloneTrackLyrics(lyrics)})
-	return cloneTrackLyrics(lyrics), nil
+	c.setYTCached(ytKey, cacheEntry{lyrics: cloneTrackLyrics(lyrics), videoDur: videoDur})
+	c.saveDiskCache(ytKey, lyrics, videoDur)
+	return cloneTrackLyrics(lyrics), videoDur, nil
 }
 
-func (c *Client) searchOnce(ctx context.Context, baseURL, ua string, httpClient *http.Client, query string, targetDuration float64) (TrackLyrics, bool, bool, error) {
+func (c *Client) getExactLRCLib(ctx context.Context, baseURL, ua string, httpClient *http.Client, artist, track, query string, targetDuration float64) (TrackLyrics, bool, error) {
+	params := url.Values{}
+	params.Set("artist_name", artist)
+	params.Set("track_name", track)
+	params.Set("duration", strconv.Itoa(int(math.Round(targetDuration))))
+	getURL := baseURL + "/api/get?" + params.Encode()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, getURL, nil)
+	if err != nil {
+		return TrackLyrics{}, false, err
+	}
+	req.Header.Set("User-Agent", ua)
+	req.Header.Set("Accept", "application/json")
+
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return TrackLyrics{}, false, ctxErr
+		}
+		return TrackLyrics{}, false, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode == http.StatusNotFound {
+		return TrackLyrics{}, false, nil
+	}
+	if resp.StatusCode != http.StatusOK {
+		return TrackLyrics{}, false, fmt.Errorf("lyrics: /api/get status %d", resp.StatusCode)
+	}
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
+	if err != nil {
+		return TrackLyrics{}, false, err
+	}
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 {
+		return TrackLyrics{}, false, nil
+	}
+	// Compatibility with test servers returning a JSON array regardless of path.
+	if trimmed[0] == '[' {
+		var items []lrclibSearchItem
+		if err := json.Unmarshal(trimmed, &items); err != nil {
+			return TrackLyrics{}, false, err
+		}
+		tl, ok := selectBestLyrics(items, query, artist, track, targetDuration)
+		return tl, ok, nil
+	}
+
+	var item lrclibSearchItem
+	if err := json.Unmarshal(trimmed, &item); err != nil {
+		return TrackLyrics{}, false, err
+	}
+	if item.Instrumental {
+		return TrackLyrics{}, false, nil
+	}
+	tl, ok := selectBestLyrics([]lrclibSearchItem{item}, query, artist, track, targetDuration)
+	if !ok {
+		return TrackLyrics{}, false, nil
+	}
+	// If /api/get returned incomplete synced lyrics, let /api/search look for a fuller version.
+	if len(tl.Synced) > 0 && !isSyncedComplete(tl.Synced, tl.Plain, tl.Duration) {
+		return TrackLyrics{}, false, nil
+	}
+	return tl, true, nil
+}
+
+func (c *Client) searchOnce(ctx context.Context, baseURL, ua string, httpClient *http.Client, query, artist, track string, targetDuration float64) (TrackLyrics, bool, bool, error) {
 	searchURL := baseURL + "/api/search?q=" + url.QueryEscape(query)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, searchURL, nil)
 	if err != nil {
@@ -361,7 +585,7 @@ func (c *Client) searchOnce(ctx context.Context, baseURL, ua string, httpClient 
 		}
 		return TrackLyrics{}, false, false, fmt.Errorf("lyrics: request failed: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode == http.StatusNotFound {
 		return TrackLyrics{}, false, true, nil
@@ -383,7 +607,7 @@ func (c *Client) searchOnce(ctx context.Context, baseURL, ua string, httpClient 
 		return TrackLyrics{}, false, false, fmt.Errorf("lyrics: decode response: %w", err)
 	}
 
-	lyrics, found := selectBestLyricsForDuration(items, targetDuration)
+	lyrics, found := selectBestLyrics(items, query, artist, track, targetDuration)
 	return lyrics, found, false, nil
 }
 
@@ -462,6 +686,10 @@ func (c *Client) hasValidLRCCache(videoID, title, channel string, duration float
 		if entry, hit := c.cache[buildDurationCacheKey(baseKey, duration)]; hit && isValid(entry) {
 			return true
 		}
+	} else {
+		if entry, hit := c.cache[buildNoDurCacheKey(baseKey)]; hit && isValid(entry) {
+			return true
+		}
 	}
 	if entry, hit := c.cache[baseKey]; hit && isValid(entry) {
 		return true
@@ -485,9 +713,19 @@ func buildCacheKey(videoID, cleanedQuery string) (string, bool) {
 	return "", false
 }
 
+func buildNoDurCacheKey(baseKey string) string {
+	if after, ok := strings.CutPrefix(baseKey, "id:"); ok {
+		return "id-nodur:" + after
+	}
+	if after, ok := strings.CutPrefix(baseKey, "q:"); ok {
+		return "q-nodur:" + after
+	}
+	return baseKey + "-nodur"
+}
+
 func buildDurationCacheKey(baseKey string, targetDuration float64) string {
 	if targetDuration <= 0 {
-		return baseKey
+		return buildNoDurCacheKey(baseKey)
 	}
 	return fmt.Sprintf("%s@dur:%d", baseKey, int(math.Round(targetDuration)))
 }
@@ -505,81 +743,304 @@ func cloneTrackLyrics(in TrackLyrics) TrackLyrics {
 	return out
 }
 
-func selectBestLyricsForDuration(items []lrclibSearchItem, targetDuration float64) (TrackLyrics, bool) {
-	var bestSynced TrackLyrics
-	var bestSyncedDur float64
-	hasSynced := false
+const (
+	rejectedLRCLibScore          = -1000.0
+	minAcceptableSyncedWithDur   = 35.0
+	minAcceptableSyncedNoDur     = 25.0
+	minAcceptablePlainWithLex    = 10.0
+	minLexicalTitleOverlapSolo   = 0.45
+	minLexicalTitleWithArtist    = 0.34
+	minLexicalArtistOverlapFloor = 0.50
+)
 
-	for _, item := range items {
-		synced := ParseLRC(item.SyncedLyrics)
-		if len(synced) == 0 {
+func selectBestLyricsForDuration(items []lrclibSearchItem, targetDuration float64) (TrackLyrics, bool) {
+	return selectBestLyrics(items, "", "", "", targetDuration)
+}
+
+func selectBestLyrics(items []lrclibSearchItem, query, wantArtist, wantTrack string, targetDuration float64) (TrackLyrics, bool) {
+	queryTokens := tokenizeForMatch(query)
+	artistTokens := tokenizeForMatch(wantArtist)
+	trackTokens := tokenizeForMatch(wantTrack)
+	foldedWantTrack := foldDiacritics(wantTrack)
+	hasLexicalQuery := len(queryTokens) > 0 || len(artistTokens) > 0 || len(trackTokens) > 0 || foldedWantTrack != ""
+	wantRemix := containsRemixToken(query + " " + wantTrack)
+
+	minSyncedScore := -1.0
+	minPlainScore := -1.0
+	if hasLexicalQuery {
+		minPlainScore = minAcceptablePlainWithLex
+		if targetDuration > 0 {
+			minSyncedScore = minAcceptableSyncedWithDur
+		} else {
+			minSyncedScore = minAcceptableSyncedNoDur
+		}
+	}
+
+	var (
+		bestSynced      TrackLyrics
+		bestSyncedScore float64
+		hasSynced       bool
+		bestPlain       TrackLyrics
+		bestPlainScore  float64
+		hasPlain        bool
+	)
+
+	for idx, item := range items {
+		if item.Instrumental {
 			continue
 		}
-		if !hasSynced || isBetterDurationCandidate(item.Duration, bestSyncedDur, targetDuration) {
-			bestSynced = TrackLyrics{
-				Synced:     synced,
-				Plain:      splitNonEmptyLines(item.PlainLyrics),
-				TrackName:  firstNonEmpty(item.TrackName, item.Name),
-				ArtistName: strings.TrimSpace(item.ArtistName),
-				Source:     SourceLRCLib,
-				Duration:   item.Duration,
+		synced := ParseLRC(item.SyncedLyrics)
+		plain := splitNonEmptyLines(item.PlainLyrics)
+		if len(synced) == 0 && len(plain) == 0 {
+			continue
+		}
+
+		candTrack := firstNonEmpty(item.TrackName, item.Name)
+		candArtist := strings.TrimSpace(item.ArtistName)
+		score := scoreLRCLibCandidate(candArtist, candTrack, item.Duration, synced, plain, queryTokens, artistTokens, trackTokens, foldedWantTrack, wantRemix, targetDuration, idx)
+		if hasLexicalQuery && score < 0 {
+			continue
+		}
+
+		if len(synced) > 0 {
+			if score >= minSyncedScore && (!hasSynced || score > bestSyncedScore) {
+				bestSynced = TrackLyrics{
+					Synced:     synced,
+					Plain:      plain,
+					TrackName:  candTrack,
+					ArtistName: candArtist,
+					Source:     SourceLRCLib,
+					Duration:   item.Duration,
+				}
+				bestSyncedScore = score
+				hasSynced = true
+			} else if len(plain) > 0 && score < minSyncedScore {
+				// If synced lyrics on this item are rejected (e.g. severely truncated),
+				// evaluate whether its plain lyrics still pass on their own.
+				plainScore := scoreLRCLibCandidate(candArtist, candTrack, item.Duration, nil, plain, queryTokens, artistTokens, trackTokens, foldedWantTrack, wantRemix, targetDuration, idx)
+				if plainScore >= minPlainScore && (!hasPlain || plainScore > bestPlainScore) {
+					bestPlain = TrackLyrics{
+						Plain:      plain,
+						TrackName:  candTrack,
+						ArtistName: candArtist,
+						Source:     SourceLRCLib,
+						Duration:   item.Duration,
+					}
+					bestPlainScore = plainScore
+					hasPlain = true
+				}
 			}
-			bestSyncedDur = item.Duration
-			hasSynced = true
-			if targetDuration <= 0 {
-				return bestSynced, true
+		} else if len(plain) > 0 {
+			if score >= minPlainScore && (!hasPlain || score > bestPlainScore) {
+				bestPlain = TrackLyrics{
+					Plain:      plain,
+					TrackName:  candTrack,
+					ArtistName: candArtist,
+					Source:     SourceLRCLib,
+					Duration:   item.Duration,
+				}
+				bestPlainScore = score
+				hasPlain = true
 			}
 		}
 	}
-	if hasSynced {
+
+	if hasSynced && bestSyncedScore >= minSyncedScore {
 		return bestSynced, true
 	}
-
-	var bestPlain TrackLyrics
-	var bestPlainDur float64
-	hasPlain := false
-
-	for _, item := range items {
-		plain := splitNonEmptyLines(item.PlainLyrics)
-		if len(plain) == 0 {
-			continue
-		}
-		if !hasPlain || isBetterDurationCandidate(item.Duration, bestPlainDur, targetDuration) {
-			bestPlain = TrackLyrics{
-				Plain:      plain,
-				TrackName:  firstNonEmpty(item.TrackName, item.Name),
-				ArtistName: strings.TrimSpace(item.ArtistName),
-				Source:     SourceLRCLib,
-				Duration:   item.Duration,
-			}
-			bestPlainDur = item.Duration
-			hasPlain = true
-			if targetDuration <= 0 {
-				return bestPlain, true
-			}
-		}
-	}
-	if hasPlain {
+	if hasPlain && bestPlainScore >= minPlainScore {
 		return bestPlain, true
 	}
-
 	return TrackLyrics{}, false
 }
 
-func isBetterDurationCandidate(candDur, bestDur, targetDuration float64) bool {
-	if targetDuration <= 0 {
+func evaluateLexicalSimilarity(
+	candArtist, candTrack string,
+	queryTokens, artistTokens, trackTokens []string,
+	foldedWantTrack string,
+) (titleOv, strictArtistOv, softArtistOv, queryOv float64, passesFloor bool) {
+	hasLex := len(queryTokens) > 0 || len(artistTokens) > 0 || len(trackTokens) > 0 || foldedWantTrack != ""
+	if !hasLex {
+		return 0, 0, 0, 0, true
+	}
+
+	candTrackTokens := tokenizeForMatch(candTrack)
+	candArtistTokens := tokenizeForMatch(candArtist)
+	combinedCand := tokenizeForMatch(candArtist + " " + candTrack)
+
+	titleOv = tokenOverlapScore(trackTokens, candTrackTokens)
+	if len(trackTokens) == 0 && foldedWantTrack != "" && foldedWantTrack == foldDiacritics(candTrack) {
+		titleOv = 1.0
+	}
+
+	strictArtistOv = tokenOverlapScore(artistTokens, candArtistTokens)
+	softArtistOv = strictArtistOv
+	if softArtistOv == 0 && len(artistTokens) > 0 {
+		softArtistOv = tokenOverlapScore(artistTokens, combinedCand) * 0.7
+	}
+
+	if len(queryTokens) > 0 {
+		queryOv = tokenOverlapScore(queryTokens, combinedCand)
+	}
+
+	// Support reversed "Track - Artist" titles uploaded by third-party channels.
+	if len(trackTokens) > 0 && len(artistTokens) > 0 {
+		swappedTitle := tokenOverlapScore(artistTokens, candTrackTokens)
+		swappedArtist := tokenOverlapScore(trackTokens, candArtistTokens)
+		if swappedTitle >= 0.50 && swappedArtist >= 0.50 && (swappedTitle+swappedArtist) > (titleOv+strictArtistOv) {
+			titleOv = swappedTitle
+			strictArtistOv = swappedArtist
+			softArtistOv = swappedArtist
+		}
+	}
+
+	// Support unseparated "Artist Track" titles where wantTrack holds both artist and track tokens.
+	if titleOv < minLexicalTitleOverlapSolo && len(trackTokens) >= 3 && len(candTrackTokens) > 0 && len(candArtistTokens) > 0 {
+		trackCov := tokenSubsetRatio(candTrackTokens, trackTokens)
+		artistCov := tokenSubsetRatio(candArtistTokens, trackTokens)
+		if trackCov >= 0.60 && artistCov >= 0.50 {
+			if promoted := trackCov * 0.75; promoted > titleOv {
+				titleOv = promoted
+			}
+			if artistCov > strictArtistOv {
+				strictArtistOv = artistCov
+				softArtistOv = artistCov
+			}
+		}
+	}
+
+	switch {
+	case len(trackTokens) > 0 || foldedWantTrack != "":
+		passesFloor = titleOv >= minLexicalTitleOverlapSolo ||
+			(titleOv >= minLexicalTitleWithArtist && strictArtistOv >= minLexicalArtistOverlapFloor)
+	case len(queryTokens) > 0:
+		passesFloor = queryOv >= minLexicalTitleOverlapSolo
+	case len(artistTokens) > 0:
+		passesFloor = strictArtistOv >= minLexicalArtistOverlapFloor
+	default:
+		passesFloor = true
+	}
+	return titleOv, strictArtistOv, softArtistOv, queryOv, passesFloor
+}
+
+func isLRCHighConfidenceMatch(lrc TrackLyrics, title, channel string) bool {
+	wantArtist, wantTrack := ExtractArtistTrack(title, channel)
+	query := CleanQuery(title, channel)
+	titleOv, strictArtistOv, _, _, passesFloor := evaluateLexicalSimilarity(
+		lrc.ArtistName,
+		lrc.TrackName,
+		tokenizeForMatch(query),
+		tokenizeForMatch(wantArtist),
+		tokenizeForMatch(wantTrack),
+		foldDiacritics(wantTrack),
+	)
+	if !passesFloor || titleOv < minLexicalTitleOverlapSolo {
 		return false
 	}
-	if candDur > 0 && bestDur <= 0 {
-		return true
-	}
-	if candDur <= 0 && bestDur > 0 {
+	artistTokens := tokenizeForMatch(wantArtist)
+	if len(artistTokens) > 0 && strictArtistOv < 0.45 {
 		return false
 	}
-	if candDur <= 0 && bestDur <= 0 {
+	return true
+}
+
+func scoreLRCLibCandidate(
+	candArtist, candTrack string,
+	candDur float64,
+	synced []Line,
+	plain []string,
+	queryTokens, artistTokens, trackTokens []string,
+	foldedWantTrack string,
+	wantRemix bool,
+	targetDuration float64,
+	rankIdx int,
+) float64 {
+	titleOv, _, softArtistOv, queryOv, passesFloor := evaluateLexicalSimilarity(
+		candArtist, candTrack, queryTokens, artistTokens, trackTokens, foldedWantTrack,
+	)
+	if !passesFloor {
+		return rejectedLRCLibScore
+	}
+
+	// Slight tie-breaker favoring LRCLib's earlier search rank.
+	score := -float64(rankIdx) * 0.05
+
+	// 1. Duration proximity (strongest signal for sync accuracy once lexical floor passes).
+	if targetDuration > 0 {
+		if candDur > 0 {
+			diff := math.Abs(candDur - targetDuration)
+			switch {
+			case diff <= 2.0:
+				score += 60.0 - diff*2.0
+			case diff <= 6.0:
+				score += 48.0 - (diff-2.0)*3.0
+			case diff <= 15.0:
+				score += 28.0 - (diff-6.0)*2.0
+			case diff <= 30.0:
+				score += 8.0 - (diff-15.0)*1.0
+			default:
+				score -= math.Min(60.0, diff*0.8)
+			}
+		} else {
+			score -= 10.0
+		}
+	}
+
+	// 2. Artist & track text relevance (diacritic-folded).
+	if len(artistTokens) > 0 || len(trackTokens) > 0 || len(queryTokens) > 0 || foldedWantTrack != "" {
+		if len(trackTokens) > 0 || foldedWantTrack != "" {
+			score += 24.0 * titleOv
+		}
+		if len(artistTokens) > 0 {
+			score += 20.0 * softArtistOv
+		}
+		if len(queryTokens) > 0 {
+			score += 12.0 * queryOv
+		}
+		if !wantRemix && containsRemixToken(candTrack+" "+candArtist) {
+			score -= 22.0
+		}
+	}
+
+	// 3. Completeness check (prevents picking truncated 18-line synced hits over full 50-line ones).
+	if len(synced) > 0 {
+		if isSyncedComplete(synced, plain, candDur) {
+			score += 18.0
+		} else {
+			score -= 24.0
+		}
+		if len(synced) >= 8 {
+			score += 4.0
+		}
+	}
+
+	return score
+}
+
+func isSyncedComplete(synced []Line, plain []string, dur float64) bool {
+	if len(synced) == 0 {
 		return false
 	}
-	return math.Abs(candDur-targetDuration) < math.Abs(bestDur-targetDuration)
+	if len(plain) >= 12 && float64(len(synced)) < float64(len(plain))*0.55 {
+		return false
+	}
+	if dur >= 90 && len(synced) >= 4 {
+		lastTime := synced[len(synced)-1].Time
+		if lastTime < dur*0.48 {
+			return false
+		}
+	}
+	return true
+}
+
+func containsRemixToken(s string) bool {
+	low := strings.ToLower(s)
+	for _, tok := range []string{"remix", "karaoke", "instrumental", "sped up", "slowed", "nightcore", "8d", "cover", "tribute", "acoustic version"} {
+		if strings.Contains(low, tok) {
+			return true
+		}
+	}
+	return false
 }
 
 func firstNonEmpty(values ...string) string {
@@ -595,15 +1056,16 @@ func splitNonEmptyLines(raw string) []string {
 	if strings.TrimSpace(raw) == "" {
 		return nil
 	}
+	raw = strings.TrimPrefix(raw, "\ufeff")
 	normalized := strings.ReplaceAll(raw, "\r\n", "\n")
 	normalized = strings.ReplaceAll(normalized, "\r", "\n")
 
 	rawLines := strings.Split(normalized, "\n")
 	lines := make([]string, 0, len(rawLines))
 	for _, line := range rawLines {
-		trimmed := strings.TrimSpace(line)
-		if trimmed != "" {
-			lines = append(lines, trimmed)
+		cleaned := sanitizeLyricLine(line)
+		if cleaned != "" {
+			lines = append(lines, cleaned)
 		}
 	}
 	if len(lines) == 0 {
@@ -779,10 +1241,13 @@ func trimDanglingSeparators(s string) string {
 	}
 }
 
-// ParseLRC parses LRC lyric text supporting [mm:ss.xx], [mm:ss.xxx], and [m:ss]
-// timestamps (including multi-timestamp lines), skips metadata tags like [ti:...],
-// and returns lines sorted ascending by Time.
+// ParseLRC parses LRC lyric text supporting [mm:ss.xx], [mm:ss.xxx], [mm:ss:xx],
+// [mm:ss,xx], [h:mm:ss.xx], and [m:ss] timestamps (including multi-timestamp and
+// inline-timestamp lines), applies [offset:±ms], strips Enhanced LRC <mm:ss.xx>
+// tags and terminal control noise, records empty timestamp breaks as EndTime on
+// the preceding verse, and returns lines sorted ascending by Time.
 func ParseLRC(raw string) []Line {
+	raw = strings.TrimPrefix(raw, "\ufeff")
 	if strings.TrimSpace(raw) == "" {
 		return nil
 	}
@@ -790,10 +1255,34 @@ func ParseLRC(raw string) []Line {
 	normalized := strings.ReplaceAll(raw, "\r\n", "\n")
 	normalized = strings.ReplaceAll(normalized, "\r", "\n")
 
-	var lines []Line
+	type rawEvent struct {
+		time    float64
+		text    string
+		isBreak bool
+	}
+
+	var events []rawEvent
+	offsetSec := 0.0
+
 	for _, rawLine := range strings.Split(normalized, "\n") {
-		line := strings.TrimSpace(rawLine)
+		line := strings.TrimSpace(strings.TrimPrefix(rawLine, "\ufeff"))
 		if line == "" || !strings.HasPrefix(line, "[") {
+			continue
+		}
+
+		// Parse [offset:±ms] metadata tag (standard LRC: positive shifts lyrics earlier).
+		if strings.HasPrefix(strings.ToLower(line), "[offset:") {
+			if closeIdx := strings.IndexByte(line, ']'); closeIdx > 8 {
+				valStr := strings.TrimSpace(line[8:closeIdx])
+				if ms, err := strconv.ParseFloat(valStr, 64); err == nil && !math.IsNaN(ms) && !math.IsInf(ms, 0) {
+					if ms < -60000 {
+						ms = -60000
+					} else if ms > 60000 {
+						ms = 60000
+					}
+					offsetSec = ms / 1000.0
+				}
+			}
 			continue
 		}
 
@@ -804,7 +1293,7 @@ func ParseLRC(raw string) []Line {
 			if closeIdx <= 1 {
 				break
 			}
-			tag := rest[1:closeIdx]
+			tag := strings.TrimSpace(rest[1:closeIdx])
 			ts, ok := parseLRCTimestamp(tag)
 			if !ok {
 				break
@@ -817,54 +1306,165 @@ func ParseLRC(raw string) []Line {
 			continue
 		}
 
-		text := strings.TrimSpace(rest)
-		if text == "" {
+		// Handle inline mid-line [mm:ss.xx] timestamps when present.
+		segments := splitInlineLRCTimestamps(timestamps, rest)
+		for _, seg := range segments {
+			text := sanitizeLyricLine(seg.text)
+			for _, ts := range seg.times {
+				if text == "" {
+					events = append(events, rawEvent{time: ts, isBreak: true})
+				} else {
+					events = append(events, rawEvent{time: ts, text: text})
+				}
+			}
+		}
+	}
+
+	if len(events) == 0 {
+		return nil
+	}
+
+	if offsetSec != 0 {
+		for i := range events {
+			t := events[i].time - offsetSec
+			if t < 0 {
+				t = 0
+			}
+			events[i].time = t
+		}
+	}
+
+	sort.SliceStable(events, func(i, j int) bool {
+		return events[i].time < events[j].time
+	})
+
+	lines := make([]Line, 0, len(events))
+	for _, ev := range events {
+		if ev.isBreak {
+			if len(lines) > 0 && lines[len(lines)-1].EndTime == 0 && ev.time > lines[len(lines)-1].Time {
+				lines[len(lines)-1].EndTime = ev.time
+			}
 			continue
 		}
-
-		for _, ts := range timestamps {
-			lines = append(lines, Line{Time: ts, Text: text})
-		}
+		lines = append(lines, Line{Time: ev.time, Text: ev.text})
 	}
 
 	if len(lines) == 0 {
 		return nil
 	}
-
-	sort.SliceStable(lines, func(i, j int) bool {
-		return lines[i].Time < lines[j].Time
-	})
 	return lines
 }
 
+type inlineLRCSegment struct {
+	times []float64
+	text  string
+}
+
+func splitInlineLRCTimestamps(leading []float64, rest string) []inlineLRCSegment {
+	if !strings.ContainsRune(rest, '[') {
+		return []inlineLRCSegment{{times: leading, text: rest}}
+	}
+	var out []inlineLRCSegment
+	curTimes := leading
+	var textBuf strings.Builder
+	i := 0
+	for i < len(rest) {
+		if rest[i] == '[' {
+			if closeRel := strings.IndexByte(rest[i+1:], ']'); closeRel > 0 {
+				tag := strings.TrimSpace(rest[i+1 : i+1+closeRel])
+				if ts, ok := parseLRCTimestamp(tag); ok {
+					out = append(out, inlineLRCSegment{times: curTimes, text: textBuf.String()})
+					textBuf.Reset()
+					curTimes = []float64{ts}
+					i = i + 1 + closeRel + 1
+					continue
+				}
+			}
+		}
+		textBuf.WriteByte(rest[i])
+		i++
+	}
+	out = append(out, inlineLRCSegment{times: curTimes, text: textBuf.String()})
+	return out
+}
+
 func parseLRCTimestamp(tag string) (float64, bool) {
-	colonIdx := strings.IndexByte(tag, ':')
-	if colonIdx <= 0 || colonIdx >= len(tag)-1 {
+	tag = strings.TrimSpace(tag)
+	if tag == "" {
 		return 0, false
 	}
 
-	minStr := tag[:colonIdx]
-	secStr := tag[colonIdx+1:]
+	// Support [h:mm:ss.xx] or [mm:ss:xx] (colon centiseconds) as well as [mm:ss.xx] / [mm:ss,xx].
+	parts := strings.Split(tag, ":")
+	switch len(parts) {
+	case 2:
+		mins, ok := parseNonNegIntToken(parts[0])
+		if !ok {
+			return 0, false
+		}
+		secStr := strings.ReplaceAll(parts[1], ",", ".")
+		if !isValidSecondsToken(secStr) {
+			return 0, false
+		}
+		secs, err := strconv.ParseFloat(secStr, 64)
+		if err != nil || math.IsNaN(secs) || secs < 0 || secs >= 60 {
+			return 0, false
+		}
+		return float64(mins)*60 + secs, true
 
-	for i := 0; i < len(minStr); i++ {
-		if minStr[i] < '0' || minStr[i] > '9' {
+	case 3:
+		// Disambiguate [mm:ss:xx] (2-3 digit centi/milliseconds, no dot in parts[2]) vs [h:mm:ss.xx].
+		if strings.ContainsAny(parts[2], ".,") {
+			hrs, ok1 := parseNonNegIntToken(parts[0])
+			mins, ok2 := parseNonNegIntToken(parts[1])
+			if !ok1 || !ok2 || mins >= 60 {
+				return 0, false
+			}
+			secStr := strings.ReplaceAll(parts[2], ",", ".")
+			if !isValidSecondsToken(secStr) {
+				return 0, false
+			}
+			secs, err := strconv.ParseFloat(secStr, 64)
+			if err != nil || math.IsNaN(secs) || secs < 0 || secs >= 60 {
+				return 0, false
+			}
+			return float64(hrs)*3600 + float64(mins)*60 + secs, true
+		}
+		// [mm:ss:xx] or [mm:ss:xxx]
+		mins, ok1 := parseNonNegIntToken(parts[0])
+		secsInt, ok2 := parseNonNegIntToken(parts[1])
+		fracStr := parts[2]
+		if !ok1 || !ok2 || secsInt >= 60 || len(fracStr) == 0 || len(fracStr) > 3 {
+			return 0, false
+		}
+		if _, ok3 := parseNonNegIntToken(fracStr); !ok3 {
+			return 0, false
+		}
+		secVal, err := strconv.ParseFloat(fmt.Sprintf("%d.%s", secsInt, fracStr), 64)
+		if err != nil || math.IsNaN(secVal) {
+			return 0, false
+		}
+		return float64(mins)*60 + secVal, true
+
+	default:
+		return 0, false
+	}
+}
+
+func parseNonNegIntToken(s string) (int, bool) {
+	if s == "" {
+		return 0, false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
 			return 0, false
 		}
 	}
-	if !isValidSecondsToken(secStr) {
+	v, err := strconv.Atoi(s)
+	if err != nil || v < 0 {
 		return 0, false
 	}
-
-	mins, err := strconv.Atoi(minStr)
-	if err != nil || mins < 0 {
-		return 0, false
-	}
-	secs, err := strconv.ParseFloat(secStr, 64)
-	if err != nil || math.IsNaN(secs) || secs < 0 || secs >= 60 {
-		return 0, false
-	}
-
-	return float64(mins)*60 + secs, true
+	return v, true
 }
 
 func isValidSecondsToken(s string) bool {

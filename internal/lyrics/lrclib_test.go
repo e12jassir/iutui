@@ -7,6 +7,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -96,18 +97,18 @@ func TestParseLRC(t *testing.T) {
 
 	got := ParseLRC(raw)
 	want := []Line{
-		{Time: 9.0, Text: "Ticking away"},
-		{Time: 12.34, Text: "The moments that make up a dull day"},
-		{Time: 25.75, Text: "Chorus line"},
-		{Time: 65.5, Text: "Shorter of breath"},
-		{Time: 130.25, Text: "Chorus line"},
+		{Time: 8.75, Text: "Ticking away"},
+		{Time: 12.09, Text: "The moments that make up a dull day"},
+		{Time: 25.5, EndTime: 29.75, Text: "Chorus line"},
+		{Time: 65.25, Text: "Shorter of breath"},
+		{Time: 130.0, Text: "Chorus line"},
 	}
 
 	if len(got) != len(want) {
 		t.Fatalf("ParseLRC len = %d, want %d; got=%+v", len(got), len(want), got)
 	}
 	for i := range want {
-		if math.Abs(got[i].Time-want[i].Time) > 1e-9 || got[i].Text != want[i].Text {
+		if math.Abs(got[i].Time-want[i].Time) > 1e-9 || math.Abs(got[i].EndTime-want[i].EndTime) > 1e-9 || got[i].Text != want[i].Text {
 			t.Errorf("line[%d] = %+v, want %+v", i, got[i], want[i])
 		}
 	}
@@ -816,4 +817,392 @@ func TestClientFetchWithOptions_DurationAndSourceRanking(t *testing.T) {
 			t.Fatalf("InnerTube HL sequence = %v, want [es en]", gotHLs)
 		}
 	})
+}
+
+func TestClientFetch_FullArtistBeforeSplitCollaboratorFallback(t *testing.T) {
+	t.Run("queries full band name on /api/get without mutilating &, e, y, or comma", func(t *testing.T) {
+		cases := []struct {
+			vid        string
+			title      string
+			channel    string
+			wantArtist string
+			wantTrack  string
+		}{
+			{
+				vid:        "vilma123456",
+				title:      "Bye Bye - Vilma Palma e Vampiros (Official Audio)",
+				channel:    "Vilma Palma e Vampiros - Topic",
+				wantArtist: "Vilma Palma e Vampiros",
+				wantTrack:  "Bye Bye",
+			},
+			{
+				vid:        "tyler123456",
+				title:      "Tyler, The Creator - EARFQUAKE",
+				channel:    "Tyler, The Creator",
+				wantArtist: "Tyler, The Creator",
+				wantTrack:  "EARFQUAKE",
+			},
+			{
+				vid:        "simon123456",
+				title:      "The Sound of Silence",
+				channel:    "Simon & Garfunkel - Topic",
+				wantArtist: "Simon & Garfunkel",
+				wantTrack:  "The Sound of Silence",
+			},
+			{
+				vid:        "wisin123456",
+				title:      "Wisín y Yandel - Rakata",
+				channel:    "Wisín y Yandel Oficial",
+				wantArtist: "Wisín y Yandel",
+				wantTrack:  "Rakata",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.wantArtist, func(t *testing.T) {
+				var gotArtistParam string
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Path == "/api/get" {
+						gotArtistParam = r.URL.Query().Get("artist_name")
+						if gotArtistParam == tc.wantArtist {
+							_ = json.NewEncoder(w).Encode(map[string]any{
+								"trackName":    tc.wantTrack,
+								"artistName":   tc.wantArtist,
+								"duration":     210.0,
+								"syncedLyrics": "[00:05.00] Exact band match",
+							})
+							return
+						}
+						w.WriteHeader(http.StatusNotFound)
+						return
+					}
+					_ = json.NewEncoder(w).Encode([]any{})
+				}))
+				defer srv.Close()
+
+				c := NewClient()
+				c.BaseURL = srv.URL
+				got, err := c.FetchWithOptions(context.Background(), tc.vid, tc.title, tc.channel, FetchOptions{Duration: 210})
+				if err != nil {
+					t.Fatalf("FetchWithOptions failed (gotArtistParam=%q): %v", gotArtistParam, err)
+				}
+				if gotArtistParam != tc.wantArtist || got.ArtistName != tc.wantArtist {
+					t.Fatalf("artist_name = %q, got.ArtistName = %q, want %q", gotArtistParam, got.ArtistName, tc.wantArtist)
+				}
+			})
+		}
+	})
+
+	t.Run("falls back to split primary collaborator only after full artist query misses", func(t *testing.T) {
+		var mu sync.Mutex
+		var seenGetArtists []string
+		var seenSearchQueries []string
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			switch r.URL.Path {
+			case "/api/get":
+				seenGetArtists = append(seenGetArtists, r.URL.Query().Get("artist_name"))
+			case "/api/search":
+				seenSearchQueries = append(seenSearchQueries, r.URL.Query().Get("q"))
+			}
+			mu.Unlock()
+
+			if r.URL.Path == "/api/search" && r.URL.Query().Get("q") == "Diomedes Díaz La Suerte Esta Echada" {
+				_ = json.NewEncoder(w).Encode([]map[string]any{
+					{
+						"trackName":    "La Suerte Esta Echada",
+						"artistName":   "Diomedes Díaz",
+						"duration":     260.0,
+						"syncedLyrics": "[00:10.00] Ay la suerte está echada",
+					},
+				})
+				return
+			}
+			if r.URL.Path == "/api/get" {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			_ = json.NewEncoder(w).Encode([]any{})
+		}))
+		defer srv.Close()
+
+		c := NewClient()
+		c.BaseURL = srv.URL
+		got, err := c.FetchWithOptions(context.Background(), "diomedes123", "La Suerte Esta Echada", "Diomedes Díaz & Ivan Zuleta", FetchOptions{Duration: 260})
+		if err != nil {
+			t.Fatalf("expected split-collaborator fallback to succeed, got %v (gets=%v searches=%v)", err, seenGetArtists, seenSearchQueries)
+		}
+		if got.ArtistName != "Diomedes Díaz" || len(got.Synced) != 1 {
+			t.Fatalf("unexpected lyrics: %+v", got)
+		}
+		if len(seenGetArtists) == 0 || seenGetArtists[0] != "Diomedes Díaz & Ivan Zuleta" {
+			t.Fatalf("expected full artist tried first on /api/get, got %v", seenGetArtists)
+		}
+		if len(seenSearchQueries) < 2 || seenSearchQueries[0] != "Diomedes Díaz & Ivan Zuleta La Suerte Esta Echada" {
+			t.Fatalf("expected full artist tried first on /api/search, got %v", seenSearchQueries)
+		}
+	})
+}
+
+func TestLRCLib_LexicalSimilarityFloorAndManualCCProtection(t *testing.T) {
+	fullSynced := "[00:10.00] Line 1\n[00:25.00] Line 2\n[00:40.00] Line 3\n[00:55.00] Line 4\n" +
+		"[01:10.00] Line 5\n[01:25.00] Line 6\n[01:40.00] Line 7\n[01:55.00] Line 8\n" +
+		"[02:10.00] Line 9\n[02:35.00] Line 10\n[03:00.00] Line 11\n[03:18.00] Line 12"
+
+	t.Run("rejects low-similarity duration-matched LRCLib hits and preserves YouTube manual CC", func(t *testing.T) {
+		cases := []struct {
+			name       string
+			vid        string
+			title      string
+			channel    string
+			candArtist string
+			candTrack  string
+		}{
+			{
+				name:       "zero title and zero artist overlap with identical duration",
+				vid:        "unrel000001",
+				title:      "Artista Local - Melodía De Turbaco",
+				channel:    "Artista Local",
+				candArtist: "Famous Pop Star",
+				candTrack:  "Completely Different Hit",
+			},
+			{
+				name:       "same artist but completely different track with identical duration",
+				vid:        "unrel000002",
+				title:      "Soda Stereo - Demo Inédito 1983",
+				channel:    "Soda Stereo",
+				candArtist: "Soda Stereo",
+				candTrack:  "Juegos De Seducción",
+			},
+			{
+				name:       "single generic shared title word and wrong artist",
+				vid:        "unrel000003",
+				title:      "Artista Local - Mi Canción Bonita Inédita",
+				channel:    "Artista Local",
+				candArtist: "Otro Grupo",
+				candTrack:  "Canción Triste De Amor Y Dolor",
+			},
+			{
+				name:       "unverified wrong artist with same generic track title yields to manual YouTube CC",
+				vid:        "unrel000004",
+				title:      "Artista Nuevo - Mi Vida",
+				channel:    "Artista Nuevo",
+				candArtist: "Divino",
+				candTrack:  "Mi Vida",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				lrcSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Path == "/api/get" {
+						w.WriteHeader(http.StatusNotFound)
+						return
+					}
+					_ = json.NewEncoder(w).Encode([]map[string]any{
+						{
+							"trackName":    tc.candTrack,
+							"artistName":   tc.candArtist,
+							"duration":     210.5,
+							"syncedLyrics": fullSynced,
+						},
+					})
+				}))
+				defer lrcSrv.Close()
+
+				var ytSrv *httptest.Server
+				ytSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Path == "/player" {
+						_ = json.NewEncoder(w).Encode(map[string]any{
+							"videoDetails": map[string]any{"title": tc.title, "author": tc.channel, "lengthSeconds": "210"},
+							"captions": map[string]any{
+								"playerCaptionsTracklistRenderer": map[string]any{
+									"captionTracks": []map[string]any{
+										{"baseUrl": ytSrv.URL + "/tt", "languageCode": "es", "kind": ""},
+									},
+								},
+							},
+						})
+						return
+					}
+					_, _ = w.Write([]byte(`{"events":[{"tStartMs":1000,"segs":[{"utf8":"Letra manual auténtica"}]}]}`))
+				}))
+				defer ytSrv.Close()
+
+				c := NewClient()
+				c.BaseURL = lrcSrv.URL
+				c.YouTubeEndpointURL = ytSrv.URL + "/player"
+
+				got, err := c.FetchWithOptions(context.Background(), tc.vid, tc.title, tc.channel, FetchOptions{Duration: 210})
+				if err != nil {
+					t.Fatalf("FetchWithOptions error: %v", err)
+				}
+				if got.Source != SourceYouTubeCC {
+					t.Fatalf("expected SourceYouTubeCC winner, got source=%q track=%q artist=%q", got.Source, got.TrackName, got.ArtistName)
+				}
+				if len(got.Synced) == 0 || got.Synced[0].Text != "Letra manual auténtica" {
+					t.Fatalf("unexpected winning lyrics: %+v", got.Synced)
+				}
+			})
+		}
+	})
+
+	t.Run("returns ErrNotFound instead of wrong song when LRCLib fails lexical floor and YouTube is disabled", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/api/get" {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{
+					"trackName":    "Wrong Song",
+					"artistName":   "Wrong Artist",
+					"duration":     210.0,
+					"syncedLyrics": fullSynced,
+					"plainLyrics":  "Wrong plain line 1\nWrong plain line 2",
+				},
+			})
+		}))
+		defer srv.Close()
+
+		c := NewClient()
+		c.BaseURL = srv.URL
+
+		_, err := c.FetchWithOptions(context.Background(), "noyt1234567", "Artista Local - Melodía De Turbaco", "Artista Local", FetchOptions{Duration: 210})
+		if !errors.Is(err, ErrNotFound) {
+			t.Fatalf("expected ErrNotFound when all candidates fail lexical floor, got %v", err)
+		}
+	})
+
+	t.Run("rejects badly mismatched synced candidate in favor of valid plain candidate", func(t *testing.T) {
+		items := []lrclibSearchItem{
+			{
+				TrackName:    "Unrelated Synced",
+				ArtistName:   "Nobody",
+				Duration:     200.0,
+				SyncedLyrics: fullSynced,
+			},
+			{
+				TrackName:   "Persiana Americana",
+				ArtistName:  "Soda Stereo",
+				Duration:    295.0,
+				PlainLyrics: "Yo te prefiero\nFuera de foco",
+			},
+		}
+		got, ok := selectBestLyrics(items, "Soda Stereo Persiana Americana", "Soda Stereo", "Persiana Americana", 295.0)
+		if !ok {
+			t.Fatal("expected valid plain candidate to be selected")
+		}
+		if len(got.Synced) != 0 || len(got.Plain) != 2 || got.TrackName != "Persiana Americana" {
+			t.Fatalf("expected valid plain Persiana Americana over rejected synced candidate, got %+v", got)
+		}
+	})
+
+	t.Run("accepts valid match when artist matches and title overlap meets 0.34+ floor", func(t *testing.T) {
+		items := []lrclibSearchItem{
+			{
+				TrackName:    "Persiana Americana",
+				ArtistName:   "Soda Stereo",
+				Duration:     295.0,
+				SyncedLyrics: "[00:23.70] Yo te prefiero\n[04:30.00] Fuera de foco",
+			},
+		}
+		got, ok := selectBestLyrics(
+			items,
+			"Soda Stereo Persiana Americana Gira Me Veras Volver Estadio River",
+			"Soda Stereo",
+			"Persiana Americana Gira Me Veras Volver Estadio River",
+			295.0,
+		)
+		if !ok || got.TrackName != "Persiana Americana" {
+			t.Fatalf("expected valid track with extra tour words + matching artist to pass floor, got ok=%v %+v", ok, got)
+		}
+	})
+}
+
+func TestFetchWithOptions_ZeroDurationDoesNotPoisonCanonicalCache(t *testing.T) {
+	dir := t.TempDir()
+	var getCalls, searchCalls atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/get" && r.URL.Query().Get("duration") == "277" {
+			getCalls.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"trackName":    "I Was Made For Lovin' You",
+				"artistName":   "KISS",
+				"duration":     277.4,
+				"syncedLyrics": "[00:14.65] Exact 277s album match\n[04:20.00] Album outro",
+			})
+			return
+		}
+		searchCalls.Add(1)
+		_ = json.NewEncoder(w).Encode([]map[string]any{
+			{
+				"trackName":    "I Was Made For Lovin' You",
+				"artistName":   "KISS",
+				"duration":     238.0,
+				"syncedLyrics": "[00:12.03] Unvalidated 238s radio edit\n[03:50.00] Early outro",
+			},
+		})
+	}))
+	defer srv.Close()
+
+	vid := "pwSs5wpVBU4"
+	title := "KISS - I Was Made For Lovin' You (1979) [4K]"
+	channel := "FT Depot"
+
+	c1 := NewClient()
+	c1.BaseURL = srv.URL
+	c1.CacheDir = dir
+
+	// 1. Initial lookup before mpv reports duration (Duration: 0, YouTube captions disabled).
+	got0, err := c1.FetchWithOptions(context.Background(), vid, title, channel, FetchOptions{Duration: 0})
+	if err != nil {
+		t.Fatalf("Duration=0 FetchWithOptions error: %v", err)
+	}
+	if len(got0.Synced) == 0 || got0.Synced[0].Text != "Unvalidated 238s radio edit" {
+		t.Fatalf("unexpected Duration=0 lyrics: %+v", got0)
+	}
+
+	// Canonical disk key lrc:id:<videoID> MUST NOT be poisoned by Duration <= 0.
+	if _, err := os.Stat(c1.diskCachePath("lrc:id:" + vid)); !os.IsNotExist(err) {
+		t.Fatalf("Duration=0 poisoned canonical disk cache lrc:id:%s (stat err=%v)", vid, err)
+	}
+	if _, err := os.Stat(c1.diskCachePath("lrc:id-nodur:" + vid)); err != nil {
+		t.Fatalf("expected Duration=0 result under lrc:id-nodur:%s, stat err=%v", vid, err)
+	}
+
+	// 2. Fresh client (simulating disk cache reload before upgrade) + real Duration=277 must NOT read nodur entry.
+	c2 := NewClient()
+	c2.BaseURL = srv.URL
+	c2.CacheDir = dir
+	got277, err := c2.FetchWithOptions(context.Background(), vid, title, channel, FetchOptions{Duration: 277})
+	if err != nil {
+		t.Fatalf("Duration=277 FetchWithOptions error: %v", err)
+	}
+	if len(got277.Synced) == 0 || got277.Synced[0].Text != "Exact 277s album match" {
+		t.Fatalf("expected upgraded 277s match, got %+v", got277)
+	}
+	if getCalls.Load() != 1 {
+		t.Fatalf("expected 1 /api/get call for duration-validated upgrade, got %d", getCalls.Load())
+	}
+	if _, err := os.Stat(c2.diskCachePath("lrc:id:" + vid)); err != nil {
+		t.Fatalf("expected canonical disk cache lrc:id:%s after Duration>0 fetch, stat err=%v", vid, err)
+	}
+
+	// 3. Offline client after server closes serves upgraded canonical lyrics for BOTH Duration>0 and Duration==0.
+	srv.Close()
+	c3 := NewClient()
+	c3.BaseURL = srv.URL
+	c3.CacheDir = dir
+
+	offline277, err := c3.FetchWithOptions(context.Background(), vid, title, channel, FetchOptions{Duration: 277})
+	if err != nil || len(offline277.Synced) == 0 || offline277.Synced[0].Text != "Exact 277s album match" {
+		t.Fatalf("offline Duration=277 failed: %+v err=%v", offline277, err)
+	}
+	offline0, err := c3.FetchWithOptions(context.Background(), vid, title, channel, FetchOptions{Duration: 0})
+	if err != nil || len(offline0.Synced) == 0 || offline0.Synced[0].Text != "Exact 277s album match" {
+		t.Fatalf("offline Duration=0 should prefer upgraded canonical cache, got %+v err=%v", offline0, err)
+	}
 }

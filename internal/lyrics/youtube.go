@@ -23,10 +23,14 @@ const (
 
 type ytCaptionTrack struct {
 	BaseURL      string `json:"baseUrl"`
+	VssID        string `json:"vssId"`
 	LanguageCode string `json:"languageCode"`
 	Kind         string `json:"kind"`
 	Name         struct {
 		SimpleText string `json:"simpleText"`
+		Runs       []struct {
+			Text string `json:"text"`
+		} `json:"runs"`
 	} `json:"name"`
 }
 
@@ -48,8 +52,9 @@ type ytPlayerClient struct {
 
 type ytPlayerResponse struct {
 	VideoDetails struct {
-		Title  string `json:"title"`
-		Author string `json:"author"`
+		Title         string `json:"title"`
+		Author        string `json:"author"`
+		LengthSeconds string `json:"lengthSeconds"`
 	} `json:"videoDetails"`
 	Captions struct {
 		PlayerCaptionsTracklistRenderer struct {
@@ -60,8 +65,9 @@ type ytPlayerResponse struct {
 
 type ytJSON3Response struct {
 	Events []struct {
-		TStartMs int64 `json:"tStartMs"`
-		Segs     []struct {
+		TStartMs    int64 `json:"tStartMs"`
+		DDurationMs int64 `json:"dDurationMs"`
+		Segs        []struct {
 			UTF8 string `json:"utf8"`
 		} `json:"segs"`
 	} `json:"events"`
@@ -84,14 +90,24 @@ func isValidYouTubeVideoID(id string) bool {
 // FetchYouTubeCaptions fetches timed captions from YouTube's InnerTube player API
 // and downloads the highest-ranked caption track in json3 (with XML fallback).
 func FetchYouTubeCaptions(ctx context.Context, httpClient *http.Client, endpointURL, videoID, prefLang string) (TrackLyrics, error) {
+	tl, _, err := fetchYouTubeCaptionsWithMeta(ctx, httpClient, endpointURL, videoID, prefLang, false)
+	return tl, err
+}
+
+func fetchYouTubeCaptionsWithMeta(
+	ctx context.Context,
+	httpClient *http.Client,
+	endpointURL, videoID, prefLang string,
+	preferOriginalAudioLang bool,
+) (TrackLyrics, float64, error) {
 	if !isValidYouTubeVideoID(videoID) {
-		return TrackLyrics{}, ErrNotFound
+		return TrackLyrics{}, 0, ErrNotFound
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
-		return TrackLyrics{}, err
+		return TrackLyrics{}, 0, err
 	}
 	if httpClient == nil {
 		httpClient = defaultHTTPClient
@@ -115,12 +131,12 @@ func FetchYouTubeCaptions(ctx context.Context, httpClient *http.Client, endpoint
 		VideoID: videoID,
 	})
 	if err != nil {
-		return TrackLyrics{}, fmt.Errorf("lyrics: marshal youtube request: %w", err)
+		return TrackLyrics{}, 0, fmt.Errorf("lyrics: marshal youtube request: %w", err)
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(reqBody))
 	if err != nil {
-		return TrackLyrics{}, fmt.Errorf("lyrics: build youtube request: %w", err)
+		return TrackLyrics{}, 0, fmt.Errorf("lyrics: build youtube request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", youtubeAndroidUserAgent)
@@ -129,45 +145,58 @@ func FetchYouTubeCaptions(ctx context.Context, httpClient *http.Client, endpoint
 	resp, err := httpClient.Do(req)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return TrackLyrics{}, ctxErr
+			return TrackLyrics{}, 0, ctxErr
 		}
-		return TrackLyrics{}, fmt.Errorf("lyrics: youtube player request failed: %w", err)
+		return TrackLyrics{}, 0, fmt.Errorf("lyrics: youtube player request failed: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode == http.StatusNotFound {
-		return TrackLyrics{}, ErrNotFound
+		return TrackLyrics{}, 0, ErrNotFound
 	}
 	if resp.StatusCode != http.StatusOK {
-		return TrackLyrics{}, fmt.Errorf("lyrics: youtube player unexpected status %d", resp.StatusCode)
+		return TrackLyrics{}, 0, fmt.Errorf("lyrics: youtube player unexpected status %d", resp.StatusCode)
 	}
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return TrackLyrics{}, ctxErr
+			return TrackLyrics{}, 0, ctxErr
 		}
-		return TrackLyrics{}, fmt.Errorf("lyrics: read youtube player response: %w", err)
+		return TrackLyrics{}, 0, fmt.Errorf("lyrics: read youtube player response: %w", err)
 	}
 
 	var playerResp ytPlayerResponse
 	if err := json.Unmarshal(body, &playerResp); err != nil {
-		return TrackLyrics{}, fmt.Errorf("lyrics: decode youtube player response: %w", err)
+		return TrackLyrics{}, 0, fmt.Errorf("lyrics: decode youtube player response: %w", err)
+	}
+
+	var videoDuration float64
+	if sec, parseErr := strconv.ParseFloat(strings.TrimSpace(playerResp.VideoDetails.LengthSeconds), 64); parseErr == nil && sec > 0 && !math.IsNaN(sec) && !math.IsInf(sec, 0) {
+		videoDuration = sec
 	}
 
 	tracks := playerResp.Captions.PlayerCaptionsTracklistRenderer.CaptionTracks
 	if len(tracks) == 0 {
-		return TrackLyrics{}, ErrNotFound
+		return TrackLyrics{}, videoDuration, ErrNotFound
 	}
 
-	track, ok := selectCaptionTrack(tracks, prefLang)
+	var (
+		track ytCaptionTrack
+		ok    bool
+	)
+	if preferOriginalAudioLang {
+		track, ok = selectCaptionTrackOriginalFirst(tracks, prefLang)
+	} else {
+		track, ok = selectCaptionTrack(tracks, prefLang)
+	}
 	if !ok || strings.TrimSpace(track.BaseURL) == "" {
-		return TrackLyrics{}, ErrNotFound
+		return TrackLyrics{}, videoDuration, ErrNotFound
 	}
 
 	captionURL, err := url.Parse(strings.TrimSpace(track.BaseURL))
 	if err != nil {
-		return TrackLyrics{}, fmt.Errorf("lyrics: invalid caption url: %w", err)
+		return TrackLyrics{}, videoDuration, fmt.Errorf("lyrics: invalid caption url: %w", err)
 	}
 	q := captionURL.Query()
 	q.Set("fmt", "json3")
@@ -175,32 +204,32 @@ func FetchYouTubeCaptions(ctx context.Context, httpClient *http.Client, endpoint
 
 	capReq, err := http.NewRequestWithContext(ctx, http.MethodGet, captionURL.String(), nil)
 	if err != nil {
-		return TrackLyrics{}, fmt.Errorf("lyrics: build caption request: %w", err)
+		return TrackLyrics{}, videoDuration, fmt.Errorf("lyrics: build caption request: %w", err)
 	}
 	capReq.Header.Set("User-Agent", youtubeAndroidUserAgent)
 
 	capResp, err := httpClient.Do(capReq)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return TrackLyrics{}, ctxErr
+			return TrackLyrics{}, videoDuration, ctxErr
 		}
-		return TrackLyrics{}, fmt.Errorf("lyrics: youtube caption request failed: %w", err)
+		return TrackLyrics{}, videoDuration, fmt.Errorf("lyrics: youtube caption request failed: %w", err)
 	}
-	defer capResp.Body.Close()
+	defer func() { _ = capResp.Body.Close() }()
 
 	if capResp.StatusCode == http.StatusNotFound {
-		return TrackLyrics{}, ErrNotFound
+		return TrackLyrics{}, videoDuration, ErrNotFound
 	}
 	if capResp.StatusCode != http.StatusOK {
-		return TrackLyrics{}, fmt.Errorf("lyrics: youtube caption unexpected status %d", capResp.StatusCode)
+		return TrackLyrics{}, videoDuration, fmt.Errorf("lyrics: youtube caption unexpected status %d", capResp.StatusCode)
 	}
 
 	capBody, err := io.ReadAll(io.LimitReader(capResp.Body, maxResponseBytes))
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return TrackLyrics{}, ctxErr
+			return TrackLyrics{}, videoDuration, ctxErr
 		}
-		return TrackLyrics{}, fmt.Errorf("lyrics: read youtube caption response: %w", err)
+		return TrackLyrics{}, videoDuration, fmt.Errorf("lyrics: read youtube caption response: %w", err)
 	}
 
 	lines := ParseYouTubeJSON3(capBody)
@@ -208,17 +237,21 @@ func FetchYouTubeCaptions(ctx context.Context, httpClient *http.Client, endpoint
 		lines = ParseYouTubeTimedTextXML(capBody)
 	}
 	if len(lines) == 0 {
-		return TrackLyrics{}, ErrNotFound
+		return TrackLyrics{}, videoDuration, ErrNotFound
+	}
+
+	source := SourceYouTubeCC
+	if isASRCaptionTrack(track) {
+		source = SourceYouTubeASR
+		lines = coalesceASRLines(lines)
+	}
+	if len(lines) == 0 {
+		return TrackLyrics{}, videoDuration, ErrNotFound
 	}
 
 	plain := make([]string, len(lines))
 	for i, l := range lines {
 		plain[i] = l.Text
-	}
-
-	source := SourceYouTubeCC
-	if strings.EqualFold(strings.TrimSpace(track.Kind), "asr") {
-		source = SourceYouTubeASR
 	}
 
 	return TrackLyrics{
@@ -227,8 +260,25 @@ func FetchYouTubeCaptions(ctx context.Context, httpClient *http.Client, endpoint
 		TrackName:  strings.TrimSpace(playerResp.VideoDetails.Title),
 		ArtistName: strings.TrimSpace(playerResp.VideoDetails.Author),
 		Source:     source,
+		Duration:   videoDuration,
 		Language:   strings.TrimSpace(track.LanguageCode),
-	}, nil
+	}, videoDuration, nil
+}
+
+func isASRCaptionTrack(t ytCaptionTrack) bool {
+	return strings.EqualFold(strings.TrimSpace(t.Kind), "asr") ||
+		strings.HasPrefix(strings.ToLower(strings.TrimSpace(t.VssID)), "a.")
+}
+
+func detectOriginalAudioLang(tracks []ytCaptionTrack) string {
+	for _, t := range tracks {
+		if isASRCaptionTrack(t) {
+			if lang := strings.TrimSpace(t.LanguageCode); lang != "" {
+				return normalizeCaptionLang(lang)
+			}
+		}
+	}
+	return ""
 }
 
 func normalizeCaptionLang(raw string) string {
@@ -253,6 +303,19 @@ func normalizeCaptionLang(raw string) string {
 }
 
 func selectCaptionTrack(tracks []ytCaptionTrack, prefLang string) (ytCaptionTrack, bool) {
+	return selectCaptionTrackWithOrig(tracks, prefLang, "")
+}
+
+// selectCaptionTrackOriginalFirst prefers a manual caption track matching the
+// video's original audio language (detected from the ASR track) over translated
+// subtitles in the UI language (e.g. English manual CC for an English song even
+// when UI language is Spanish).
+func selectCaptionTrackOriginalFirst(tracks []ytCaptionTrack, prefLang string) (ytCaptionTrack, bool) {
+	origLang := detectOriginalAudioLang(tracks)
+	return selectCaptionTrackWithOrig(tracks, prefLang, origLang)
+}
+
+func selectCaptionTrackWithOrig(tracks []ytCaptionTrack, prefLang, origLang string) (ytCaptionTrack, bool) {
 	pref := normalizeCaptionLang(prefLang)
 
 	bestScore := -1
@@ -264,6 +327,9 @@ func selectCaptionTrack(tracks []ytCaptionTrack, prefLang string) (ytCaptionTrac
 			continue
 		}
 		score := scoreCaptionTrack(t, pref)
+		if origLang != "" && !isASRCaptionTrack(t) && captionLangMatches(t.LanguageCode, origLang) {
+			score = 110
+		}
 		if !found || score > bestScore {
 			best = t
 			bestScore = score
@@ -274,7 +340,7 @@ func selectCaptionTrack(tracks []ytCaptionTrack, prefLang string) (ytCaptionTrac
 }
 
 func scoreCaptionTrack(t ytCaptionTrack, prefLang string) int {
-	isASR := strings.EqualFold(strings.TrimSpace(t.Kind), "asr")
+	isASR := isASRCaptionTrack(t)
 	matchesPref := captionLangMatches(t.LanguageCode, prefLang)
 	matchesEn := captionLangMatches(t.LanguageCode, "en")
 
@@ -306,7 +372,7 @@ func captionLangMatches(trackLang, targetLang string) bool {
 	return tl == pl || strings.HasPrefix(tl, pl+"-")
 }
 
-// ParseYouTubeJSON3 parses YouTube's json3 caption payload into normalized,
+// ParseYouTubeJSON3 parses YouTube's json3 caption payload into sanitized,
 // chronologically sorted timestamped lines.
 func ParseYouTubeJSON3(raw []byte) []Line {
 	if len(bytes.TrimSpace(raw)) == 0 {
@@ -328,13 +394,19 @@ func ParseYouTubeJSON3(raw []byte) []Line {
 		for _, seg := range ev.Segs {
 			sb.WriteString(seg.UTF8)
 		}
-		text := collapseSpaces(html.UnescapeString(sb.String()))
+		text := sanitizeLyricLine(html.UnescapeString(sb.String()))
 		if text == "" {
 			continue
 		}
+		startSec := float64(ev.TStartMs) / 1000.0
+		var endSec float64
+		if ev.DDurationMs > 0 {
+			endSec = float64(ev.TStartMs+ev.DDurationMs) / 1000.0
+		}
 		lines = append(lines, Line{
-			Time: float64(ev.TStartMs) / 1000.0,
-			Text: text,
+			Time:    startSec,
+			EndTime: endSec,
+			Text:    text,
 		})
 	}
 
@@ -354,6 +426,7 @@ func ParseYouTubeTimedTextXML(raw []byte) []Line {
 	inCue := false
 	cueDepth := 0
 	cueTime := 0.0
+	cueEnd := 0.0
 
 	for {
 		tok, err := dec.Token()
@@ -364,10 +437,11 @@ func ParseYouTubeTimedTextXML(raw []byte) []Line {
 		switch t := tok.(type) {
 		case xml.StartElement:
 			if !inCue {
-				if ts, ok := parseXMLCueStart(t); ok {
+				if ts, end, ok := parseXMLCueBounds(t); ok {
 					inCue = true
 					cueDepth = 1
 					cueTime = ts
+					cueEnd = end
 					buf.Reset()
 				}
 				continue
@@ -389,11 +463,12 @@ func ParseYouTubeTimedTextXML(raw []byte) []Line {
 			cueDepth--
 			if cueDepth == 0 {
 				inCue = false
-				text := collapseSpaces(html.UnescapeString(buf.String()))
+				text := sanitizeLyricLine(html.UnescapeString(buf.String()))
 				if text != "" {
 					lines = append(lines, Line{
-						Time: cueTime,
-						Text: text,
+						Time:    cueTime,
+						EndTime: cueEnd,
+						Text:    text,
 					})
 				}
 			}
@@ -403,28 +478,48 @@ func ParseYouTubeTimedTextXML(raw []byte) []Line {
 	return normalizeCaptionLines(lines)
 }
 
-func parseXMLCueStart(el xml.StartElement) (float64, bool) {
+func parseXMLCueBounds(el xml.StartElement) (startSec, endSec float64, ok bool) {
 	switch strings.ToLower(el.Name.Local) {
 	case "p":
+		var durMs float64
 		for _, attr := range el.Attr {
-			if strings.EqualFold(attr.Name.Local, "t") {
-				ms, err := strconv.ParseFloat(strings.TrimSpace(attr.Value), 64)
-				if err == nil && !math.IsNaN(ms) && !math.IsInf(ms, 0) {
-					return ms / 1000.0, true
+			switch strings.ToLower(attr.Name.Local) {
+			case "t":
+				if ms, err := strconv.ParseFloat(strings.TrimSpace(attr.Value), 64); err == nil && !math.IsNaN(ms) && !math.IsInf(ms, 0) {
+					startSec = ms / 1000.0
+					ok = true
+				}
+			case "d":
+				if d, err := strconv.ParseFloat(strings.TrimSpace(attr.Value), 64); err == nil && d > 0 && !math.IsNaN(d) && !math.IsInf(d, 0) {
+					durMs = d
 				}
 			}
 		}
+		if ok && durMs > 0 {
+			endSec = startSec + durMs/1000.0
+		}
+		return startSec, endSec, ok
 	case "text":
+		var durSec float64
 		for _, attr := range el.Attr {
-			if strings.EqualFold(attr.Name.Local, "start") {
-				sec, err := strconv.ParseFloat(strings.TrimSpace(attr.Value), 64)
-				if err == nil && !math.IsNaN(sec) && !math.IsInf(sec, 0) {
-					return sec, true
+			switch strings.ToLower(attr.Name.Local) {
+			case "start":
+				if sec, err := strconv.ParseFloat(strings.TrimSpace(attr.Value), 64); err == nil && !math.IsNaN(sec) && !math.IsInf(sec, 0) {
+					startSec = sec
+					ok = true
+				}
+			case "dur":
+				if d, err := strconv.ParseFloat(strings.TrimSpace(attr.Value), 64); err == nil && d > 0 && !math.IsNaN(d) && !math.IsInf(d, 0) {
+					durSec = d
 				}
 			}
 		}
+		if ok && durSec > 0 {
+			endSec = startSec + durSec
+		}
+		return startSec, endSec, ok
 	}
-	return 0, false
+	return 0, 0, false
 }
 
 func normalizeCaptionLines(lines []Line) []Line {
@@ -438,8 +533,16 @@ func normalizeCaptionLines(lines []Line) []Line {
 
 	out := make([]Line, 0, len(lines))
 	for _, l := range lines {
-		if len(out) > 0 && out[len(out)-1].Text == l.Text {
-			continue
+		if len(out) > 0 {
+			prev := &out[len(out)-1]
+			// Deduplicate overlapping/adjacent identical cues (within 1.5s),
+			// while preserving legitimate repeated chorus lines further apart.
+			if strings.EqualFold(prev.Text, l.Text) && (l.Time-prev.Time) <= 1.5 {
+				if l.EndTime > prev.EndTime {
+					prev.EndTime = l.EndTime
+				}
+				continue
+			}
 		}
 		out = append(out, l)
 	}
@@ -447,4 +550,43 @@ func normalizeCaptionLines(lines []Line) []Line {
 		return nil
 	}
 	return out
+}
+
+// coalesceASRLines merges choppy 1-2 word YouTube ASR fragments separated by
+// short gaps into natural readable lyric phrases.
+func coalesceASRLines(lines []Line) []Line {
+	if len(lines) <= 1 {
+		return lines
+	}
+	out := make([]Line, 0, len(lines))
+	for _, l := range lines {
+		if len(out) == 0 {
+			out = append(out, l)
+			continue
+		}
+		prev := &out[len(out)-1]
+		prevWords := len(strings.Fields(prev.Text))
+		curWords := len(strings.Fields(l.Text))
+		gap := l.Time - prev.Time
+		combinedLen := len([]rune(prev.Text)) + 1 + len([]rune(l.Text))
+
+		// Merge when either side is a tiny 1-2 word fragment and timing is tight.
+		if (prevWords <= 2 || curWords <= 2) && gap >= 0 && gap <= 1.6 && combinedLen <= 54 && !endsWithSentencePunct(prev.Text) {
+			prev.Text = prev.Text + " " + l.Text
+			if l.EndTime > prev.EndTime {
+				prev.EndTime = l.EndTime
+			}
+			continue
+		}
+		out = append(out, l)
+	}
+	return out
+}
+
+func endsWithSentencePunct(s string) bool {
+	if s == "" {
+		return false
+	}
+	last := s[len(s)-1]
+	return last == '.' || last == '!' || last == '?'
 }
