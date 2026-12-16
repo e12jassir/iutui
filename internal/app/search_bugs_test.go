@@ -201,7 +201,7 @@ func TestPlayVideoSingleNotificationAcrossMPVStartupStatusTicks(t *testing.T) {
 	// 2. Simulate mpv emitting transient VideoID="" with raw URL, then em-dash formatted title, then resolved VideoID.
 	s, _ = s.Update(PlayerStatusMsg{Status: player.Status{IsRunning: true, VideoID: "", Title: "videoplayback?expire=123"}})
 	s, _ = s.Update(PlayerStatusMsg{Status: player.Status{IsRunning: true, VideoID: "", Title: "Diomedes Díaz — Tu Cumpleaños"}})
-	s, _ = s.Update(PlayerStatusMsg{Status: player.Status{IsRunning: true, VideoID: "9sz2AwRD6P0", Title: "Diomedes Díaz — Tu Cumpleaños", Duration: 247}})
+	_, _ = s.Update(PlayerStatusMsg{Status: player.Status{IsRunning: true, VideoID: "9sz2AwRD6P0", Title: "Diomedes Díaz — Tu Cumpleaños", Duration: 247}})
 
 	deadline := time.Now().Add(200 * time.Millisecond)
 	for time.Now().Before(deadline) && sys.count() < 1 {
@@ -346,7 +346,7 @@ func TestPlayPlaylistTrackSerializesPlayBeforeEnqueue(t *testing.T) {
 	s.PlaylistIdx = 0
 
 	var cmd tea.Cmd
-	s, cmd = s.PlayPlaylistTrack("auto")
+	_, cmd = s.PlayPlaylistTrack("auto")
 	runTeaCmdRecursive(t, cmd)
 
 	eng.mu.Lock()

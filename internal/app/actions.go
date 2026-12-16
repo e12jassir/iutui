@@ -359,12 +359,6 @@ func (s *State) toastCmd(msg string) tea.Cmd {
 	})
 }
 
-func (s *State) tickCmd() tea.Cmd {
-	return tea.Tick(uiTickRate, func(t time.Time) tea.Msg {
-		return TickMsg(t)
-	})
-}
-
 func (s *State) animTickCmd() tea.Cmd {
 	return tea.Tick(animTickRate, func(t time.Time) tea.Msg {
 		return AnimTickMsg(t)

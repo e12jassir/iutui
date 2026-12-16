@@ -409,10 +409,6 @@ func isMusicEligibleVideo(v model.Video, stats map[string]store.TrackStat) bool 
 	return strings.TrimSpace(v.Title) != ""
 }
 
-func pickLocalSeeds(eligible, liked []model.Video, stats map[string]store.TrackStat, maxSeeds int) []model.Video {
-	return pickLocalSeedsRotated(eligible, liked, stats, maxSeeds, 0)
-}
-
 func pickLocalSeedsRotated(eligible, liked []model.Video, stats map[string]store.TrackStat, maxSeeds, offset int) []model.Video {
 	likedIDs := make(map[string]bool, len(liked))
 	for _, v := range liked {
@@ -560,7 +556,7 @@ func fetchCookielessYTMusicRadio(ctx context.Context, hc *http.Client, baseURL, 
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("ytmusic local next HTTP %d", resp.StatusCode)
 	}

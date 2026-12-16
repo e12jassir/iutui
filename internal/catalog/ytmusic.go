@@ -150,7 +150,7 @@ func (c *YTDLPCatalog) fetchYTMusicHome(ctx context.Context) (videos []model.Vid
 	if err != nil {
 		return nil, false, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, false, fmt.Errorf("ytmusic browse HTTP %d", resp.StatusCode)

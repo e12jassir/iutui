@@ -92,7 +92,7 @@ func (c *SuggestClient) Suggest(ctx context.Context, query string) ([]string, er
 	if err != nil {
 		return nil, fmt.Errorf("catalog: suggest request: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))

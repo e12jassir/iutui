@@ -457,7 +457,7 @@ func (m *Manager) runWithProgress(ctx context.Context, bin string, item *Item, a
 	var errLines []string
 	go func() {
 		defer close(scanDone)
-		defer pr.Close()
+		defer func() { _ = pr.Close() }()
 		scanner := bufio.NewScanner(pr)
 		scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 		for scanner.Scan() {

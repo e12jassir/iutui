@@ -348,7 +348,7 @@ func (m *MetadataEnricher) fetchSingle(ctx context.Context, videoID string) (Vid
 	if err != nil {
 		return VideoMeta{}, false
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
 		return VideoMeta{}, false

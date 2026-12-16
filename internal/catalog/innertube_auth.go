@@ -223,7 +223,7 @@ func (c *YTDLPCatalog) resolveAccountSession(ctx context.Context, auth youtubeAu
 	if err != nil {
 		return fallback
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fallback

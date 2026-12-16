@@ -16,6 +16,9 @@ linters:
         linters:
           - errcheck
           - bodyclose
+      - path: internal/i18n/
+        linters:
+          - misspell
 
 run:
   timeout: 3m

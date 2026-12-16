@@ -914,7 +914,7 @@ func (c *RadioClient) doNextPost(ctx context.Context, baseURL string, payload ma
 	if err != nil {
 		return nil, 0, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	return raw, resp.StatusCode, err

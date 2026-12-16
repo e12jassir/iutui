@@ -442,7 +442,7 @@ func extractBrowserLoginCookies(ctx context.Context, cacheDir, ytdlpBin, spec st
 		return nil, err
 	}
 	rawPath := rawFile.Name()
-	defer os.Remove(rawPath)
+	defer func() { _ = os.Remove(rawPath) }()
 
 	if err := rawFile.Chmod(0o600); err != nil {
 		_ = rawFile.Close()

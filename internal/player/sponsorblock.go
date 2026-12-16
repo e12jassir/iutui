@@ -102,7 +102,7 @@ func (c *SponsorBlockClient) FetchSegments(ctx context.Context, videoID string) 
 	if err != nil {
 		return nil, fmt.Errorf("sponsorblock: request failed: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode == http.StatusNotFound {
 		c.setCache(id, []Segment{})

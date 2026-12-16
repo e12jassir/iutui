@@ -4320,7 +4320,7 @@ func (b *batchEnqueueSpyEngine) EnqueueBatch(ctx context.Context, videos []model
 	b.batches = append(b.batches, cp)
 	b.mu.Unlock()
 	for _, v := range videos {
-		_ = b.FakeEngine.Enqueue(ctx, v)
+		_ = b.Enqueue(ctx, v)
 	}
 	return nil
 }

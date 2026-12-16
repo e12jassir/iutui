@@ -172,7 +172,7 @@ func FetchRSSFeed(ctx context.Context, client *http.Client, feedURL string) ([]m
 		}
 		return nil, fmt.Errorf("rss: fetch %s: %w", feedURL, err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("rss: unexpected status %d for %s", resp.StatusCode, feedURL)

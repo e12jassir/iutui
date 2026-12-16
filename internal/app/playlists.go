@@ -2,7 +2,6 @@ package app
 
 import (
 	"context"
-	"fmt"
 	"strings"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -214,9 +213,7 @@ func (s *State) PlayPlaylistTrack(mode string) (*State, tea.Cmd) {
 	}
 	next, playCmd := s.playVideoWithFollowUp(selected, mode, rest)
 	if _, ok := s.Deps.Engine.(batchEnqueuer); !ok {
-		for _, item := range rest {
-			next.Queue = append(next.Queue, item)
-		}
+		next.Queue = append(next.Queue, rest...)
 	}
 	return next, playCmd
 }
@@ -507,8 +504,4 @@ type ChannelMoreDoneMsg struct {
 	Videos       []model.Video
 	Continuation string
 	Err          error
-}
-
-func formatTabCountLabel(n int) string {
-	return fmt.Sprintf("%d", n)
 }

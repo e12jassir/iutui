@@ -130,7 +130,7 @@ func (c *YTDLPCatalog) fetchYouTubeAuthHome(ctx context.Context) (videos []model
 		c.markHomeAuthFailed(authKey, jarFP)
 		return nil, false, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		c.markHomeAuthFailed(authKey, jarFP)
@@ -250,7 +250,7 @@ func (c *YTDLPCatalog) fetchYouTubeAuthSubscriptions(ctx context.Context) (video
 	if err != nil {
 		return nil, false, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, false, fmt.Errorf("youtube subs HTTP %d", resp.StatusCode)
@@ -334,10 +334,6 @@ func (c *YTDLPCatalog) HomeChips() []HomeChip {
 		}
 	}
 	return nil
-}
-
-func (c *YTDLPCatalog) storeHomeChips(chips []HomeChip) {
-	c.storeHomeChipsWithAuth(chips, c.currentHomeAuthKey())
 }
 
 func (c *YTDLPCatalog) storeHomeChipsWithAuth(chips []HomeChip, authKey string) {
@@ -784,7 +780,7 @@ func fetchYouTubeHomeContinuation(
 	if err != nil {
 		return nil, "", false, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, "", false, fmt.Errorf("youtube home continuation HTTP %d", resp.StatusCode)
@@ -847,9 +843,10 @@ func sliceBalancedJSONObject(s string) (string, bool) {
 				escaped = false
 				continue
 			}
-			if c == '\\' {
+			switch c {
+			case '\\':
 				escaped = true
-			} else if c == '"' {
+			case '"':
 				inString = false
 			}
 			continue

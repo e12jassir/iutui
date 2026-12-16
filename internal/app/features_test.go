@@ -28,7 +28,7 @@ func (f *fakeExtendedCatalog) SearchFiltered(_ context.Context, query string, fi
 	if p, ok := f.searchPages[query]; ok {
 		return p, nil
 	}
-	res, err := f.FakeCatalog.Search(context.Background(), query)
+	res, err := f.Search(context.Background(), query)
 	return catalog.SearchPage{Videos: res, Continuation: "SRCH_CONT_2"}, err
 }
 
@@ -175,7 +175,7 @@ func TestChannelTabsAndPagination(t *testing.T) {
 
 	s := NewState(Dependencies{Catalog: ext, Engine: player.NewFakeEngine()})
 	defer s.Close()
-	s.Feeds[model.TabHome] = ext.FakeCatalog.Feeds[model.TabHome]
+	s.Feeds[model.TabHome] = ext.Feeds[model.TabHome]
 
 	// Press 'g' to open highlighted channel
 	s, cmd := s.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("g")})

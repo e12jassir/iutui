@@ -96,7 +96,7 @@ func SendCommand(args ...any) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 
 	reader := bufio.NewReaderSize(conn, 64*1024)
 	return sendCommandOnConn(conn, reader, args...)
@@ -193,7 +193,7 @@ func GetStatus() (Status, error) {
 		}
 		return Status{IsRunning: false, PlaylistPos: -1}, nil
 	}
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 
 	reader := bufio.NewReaderSize(conn, 64*1024)
 

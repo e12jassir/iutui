@@ -715,7 +715,7 @@ func TestLyricsFullscreenProgramFilterHoverAfterAsyncLoadAndTimeAdvance(t *testi
 	for i := range synced {
 		synced[i] = lyrics.Line{
 			Time: float64(i * 10),
-			Text: "Verso interactivo número",
+			Text: "Verso sincronizado",
 		}
 	}
 	s, _ = s.Update(LyricsLoadedMsg{

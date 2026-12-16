@@ -583,9 +583,10 @@ func parseCommentsResponse(doc map[string]any) CommentsPage {
 						if tok == "" {
 							continue
 						}
-						if i == 0 {
+						switch i {
+						case 0:
 							page.SortTokens["top"] = tok
-						} else if i == 1 {
+						case 1:
 							page.SortTokens["newest"] = tok
 						}
 					}

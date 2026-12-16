@@ -31,6 +31,11 @@ jobs:
         run: |
           bash -n install.sh
           if command -v shellcheck >/dev/null 2>&1; then shellcheck install.sh; fi
+      - name: golangci-lint
+        if: runner.os == 'Linux'
+        uses: golangci/golangci-lint-action@v7
+        with:
+          version: latest
       - name: go vet and race tests
         run: |
           go vet ./...
