@@ -171,20 +171,20 @@ func buildLyricsContent(s *app.State, innerW, bodyH int, pal renderPalette) []st
 	if s.LyricsLoading {
 		return []string{
 			"",
-			" " + lipgloss.NewStyle().Foreground(pal.spotAccent).Bold(true).Render(loadingSpinner(s.AnimFrame)+" "+vs.LyricsSearching),
-			" " + lipgloss.NewStyle().Foreground(pal.muted).Render(truncatePlain(s.LyricsTrack, max(1, innerW-2))),
+			" " + pal.stAccentBold.Render(loadingSpinner(s.AnimFrame)+" "+vs.LyricsSearching),
+			" " + pal.stMuted.Render(truncatePlain(s.LyricsTrack, max(1, innerW-2))),
 		}
 	}
 	if s.LyricsErr != "" {
 		rows := []string{""}
 		if trk := strings.TrimSpace(s.LyricsTrack); trk != "" {
-			rows = append(rows, " "+lipgloss.NewStyle().Foreground(pal.white).Bold(true).Render(truncatePlain(trk, max(1, innerW-2))))
+			rows = append(rows, " "+pal.stWhiteBold.Render(truncatePlain(trk, max(1, innerW-2))))
 			rows = append(rows, "")
 		}
 		rows = append(rows,
-			" "+lipgloss.NewStyle().Foreground(pal.muted).Render(truncatePlain(s.LyricsErr, max(1, innerW-2))),
+			" "+pal.stMuted.Render(truncatePlain(s.LyricsErr, max(1, innerW-2))),
 			"",
-			" "+lipgloss.NewStyle().Foreground(pal.dim).Render(truncatePlain(vs.LyricsTryAltHint, max(1, innerW-2))),
+			" "+pal.stDim.Render(truncatePlain(vs.LyricsTryAltHint, max(1, innerW-2))),
 		)
 		return rows
 	}
@@ -192,7 +192,7 @@ func buildLyricsContent(s *app.State, innerW, bodyH int, pal renderPalette) []st
 	title, artist := lyricsHeaderParts(s)
 	var lines []string
 	if title != "" {
-		lines = append(lines, " "+lipgloss.NewStyle().Foreground(pal.white).Bold(true).Render(truncatePlain(title, max(1, innerW-2))))
+		lines = append(lines, " "+pal.stWhiteBold.Render(truncatePlain(title, max(1, innerW-2))))
 	}
 	metaParts := make([]string, 0, 3)
 	if artist != "" {
@@ -205,11 +205,11 @@ func buildLyricsContent(s *app.State, innerW, bodyH int, pal renderPalette) []st
 		metaParts = append(metaParts, vs.LyricsManualScrollTag)
 	}
 	if len(metaParts) > 0 {
-		lines = append(lines, " "+lipgloss.NewStyle().Foreground(pal.muted).Render(truncatePlain(strings.Join(metaParts, " · "), max(1, innerW-2))))
+		lines = append(lines, " "+pal.stMuted.Render(truncatePlain(strings.Join(metaParts, " · "), max(1, innerW-2))))
 	}
 	if len(lines) > 0 {
 		ruleW := max(4, innerW-2)
-		lines = append(lines, " "+lipgloss.NewStyle().Foreground(pal.spotBorder).Render(strings.Repeat("─", ruleW)))
+		lines = append(lines, " "+pal.stBorder.Render(strings.Repeat("─", ruleW)))
 	}
 
 	availLines := max(1, bodyH-len(lines))
@@ -220,10 +220,10 @@ func buildLyricsContent(s *app.State, innerW, bodyH int, pal renderPalette) []st
 		breakLabel := lyricsBreakLabel(vs.LyricsInstrumental, s.Lyrics.Synced, active, effectivePos)
 
 		wrapW := max(8, innerW-4)
-		activeStyle := lipgloss.NewStyle().Foreground(pal.spotAccent).Bold(true)
-		nextStyle := lipgloss.NewStyle().Foreground(pal.text)
-		futureStyle := lipgloss.NewStyle().Foreground(pal.muted)
-		pastStyle := lipgloss.NewStyle().Foreground(pal.dim)
+		activeStyle := pal.stAccentBold
+		nextStyle := pal.stText
+		futureStyle := pal.stMuted
+		pastStyle := pal.stDim
 
 		var displayRows []string
 		activeStartRow := 0
@@ -263,7 +263,7 @@ func buildLyricsContent(s *app.State, innerW, bodyH int, pal renderPalette) []st
 			}
 		}
 		if len(displayRows) == 0 {
-			return append(lines, " "+lipgloss.NewStyle().Foreground(pal.muted).Render(vs.LyricsUnavailable))
+			return append(lines, " "+pal.stMuted.Render(vs.LyricsUnavailable))
 		}
 		maxStart := max(0, len(displayRows)-availLines)
 		start := activeStartRow - availLines/3 + s.LyricsScroll
@@ -279,7 +279,7 @@ func buildLyricsContent(s *app.State, innerW, bodyH int, pal renderPalette) []st
 
 	if len(s.Lyrics.Plain) > 0 {
 		wrapW := max(8, innerW-3)
-		plainStyle := lipgloss.NewStyle().Foreground(pal.text)
+		plainStyle := pal.stText
 		var displayRows []string
 		for _, l := range s.Lyrics.Plain {
 			for _, wline := range wrapLyricLine(l, wrapW) {
@@ -287,7 +287,7 @@ func buildLyricsContent(s *app.State, innerW, bodyH int, pal renderPalette) []st
 			}
 		}
 		if len(displayRows) == 0 {
-			return append(lines, " "+lipgloss.NewStyle().Foreground(pal.muted).Render(vs.LyricsUnavailable))
+			return append(lines, " "+pal.stMuted.Render(vs.LyricsUnavailable))
 		}
 		maxStart := max(0, len(displayRows)-availLines)
 		start := s.LyricsScroll
@@ -311,7 +311,7 @@ func buildLyricsContent(s *app.State, innerW, bodyH int, pal renderPalette) []st
 		return append(lines, displayRows[start:end]...)
 	}
 
-	return append(lines, " "+lipgloss.NewStyle().Foreground(pal.muted).Render(vs.LyricsUnavailable))
+	return append(lines, " "+pal.stMuted.Render(vs.LyricsUnavailable))
 }
 
 func wrapLyricLine(text string, maxW int) []string {
@@ -329,20 +329,20 @@ func renderLyricsOverlay(s *app.State, width, height int, th theme.Theme, pal re
 	vs := s.Catalog().Views
 	_, _, boxW, boxH := s.LyricsOverlayBounds()
 	innerW := boxW - 4
-	content := append([]string{lipgloss.NewStyle().Foreground(pal.spotAccent).Bold(true).Render(vs.LyricsPanelTitle)}, buildLyricsContent(s, innerW, boxH-3, pal)...)
+	content := append([]string{pal.stAccentBold.Render(vs.LyricsPanelTitle)}, buildLyricsContent(s, innerW, boxH-3, pal)...)
 	modal := th.Toast.BorderForeground(pal.spotAccent).Width(boxW - 2).Render(strings.Join(content, "\n"))
 	return lipgloss.Place(width, height, lipgloss.Center, lipgloss.Center, modal)
 }
 
 func renderLyricsProgressDock(s *app.State, maxW int, pal renderPalette) string {
 	if s.Toast != "" {
-		return lipgloss.NewStyle().Foreground(pal.spotAccent).Bold(true).Render(truncatePlain(s.Toast, maxW))
+		return pal.stAccentBold.Render(truncatePlain(s.Toast, maxW))
 	}
 	icon := "󰎈"
-	iconCol := pal.spotAccent
+	iconSt := pal.stAccentBold
 	if s.PlayerStatus.Paused {
 		icon = "󰏤"
-		iconCol = pal.yellow
+		iconSt = pal.stYellowBold
 	}
 	posStr := formatClock(s.PlayerStatus.TimePos)
 	durStr := formatClock(s.PlayerStatus.Duration)
@@ -363,15 +363,15 @@ func renderLyricsProgressDock(s *app.State, maxW int, pal renderPalette) string 
 	empty := max(0, barW-filled)
 	var bar string
 	if filled > 0 {
-		bar = lipgloss.NewStyle().Foreground(pal.spotAccent).Render(strings.Repeat("━", max(0, filled-1))+"●") +
-			lipgloss.NewStyle().Foreground(pal.spotBorder).Render(strings.Repeat("─", empty))
+		bar = pal.stAccent.Render(strings.Repeat("━", max(0, filled-1))+"●") +
+			pal.stBorder.Render(strings.Repeat("─", empty))
 	} else {
-		bar = lipgloss.NewStyle().Foreground(pal.spotBorder).Render(strings.Repeat("─", barW))
+		bar = pal.stBorder.Render(strings.Repeat("─", barW))
 	}
-	return lipgloss.NewStyle().Foreground(iconCol).Bold(true).Render(icon) + "  " +
-		lipgloss.NewStyle().Foreground(pal.muted).Render(posStr) + "  " +
+	return iconSt.Render(icon) + "  " +
+		pal.stMuted.Render(posStr) + "  " +
 		bar + "  " +
-		lipgloss.NewStyle().Foreground(pal.dim).Render(durStr)
+		pal.stDim.Render(durStr)
 }
 
 func buildFullscreenLyricsStage(s *app.State, stageW, stageH int, centered bool, pal renderPalette) []string {
@@ -394,16 +394,16 @@ func buildFullscreenLyricsStage(s *app.State, stageW, stageH int, centered bool,
 		for i := 0; i < padTop; i++ {
 			stageRows = append(stageRows, "")
 		}
-		stageRows = append(stageRows, align(lipgloss.NewStyle().Foreground(pal.spotAccent).Bold(true).Render(loadingSpinner(s.AnimFrame)+" "+vs.LyricsSearching)))
+		stageRows = append(stageRows, align(pal.stAccentBold.Render(loadingSpinner(s.AnimFrame)+" "+vs.LyricsSearching)))
 
 	case s.LyricsErr != "":
 		padTop := max(0, (stageH-3)/2)
 		for i := 0; i < padTop; i++ {
 			stageRows = append(stageRows, "")
 		}
-		stageRows = append(stageRows, align(lipgloss.NewStyle().Foreground(pal.muted).Render(truncatePlain(s.LyricsErr, stageW-4))))
+		stageRows = append(stageRows, align(pal.stMuted.Render(truncatePlain(s.LyricsErr, stageW-4))))
 		stageRows = append(stageRows, "")
-		stageRows = append(stageRows, align(lipgloss.NewStyle().Foreground(pal.dim).Render(truncatePlain(vs.LyricsTryAltHint, stageW-4))))
+		stageRows = append(stageRows, align(pal.stDim.Render(truncatePlain(vs.LyricsTryAltHint, stageW-4))))
 
 	case len(s.Lyrics.Synced) > 0:
 		effectivePos := s.PlayerStatus.TimePos + s.LyricsOffset
@@ -421,13 +421,13 @@ func buildFullscreenLyricsStage(s *app.State, stageW, stageH int, centered bool,
 		}
 
 		wrapW := max(16, stageW-8)
-		sungStyle := lipgloss.NewStyle().Foreground(pal.spotAccent).Bold(true)
-		unsungStyle := lipgloss.NewStyle().Foreground(pal.white).Bold(true)
-		cursorStyle := lipgloss.NewStyle().Foreground(pal.white).Background(pal.surf).Bold(true).Padding(0, 1)
-		hoverStyle := lipgloss.NewStyle().Foreground(pal.white).Background(pal.surf).Bold(true).Padding(0, 1)
-		nextStyle := lipgloss.NewStyle().Foreground(pal.text)
-		nearFutureStyle := lipgloss.NewStyle().Foreground(pal.muted)
-		farStyle := lipgloss.NewStyle().Foreground(pal.dim)
+		sungStyle := pal.stAccentBold
+		unsungStyle := pal.stWhiteBold
+		cursorStyle := pal.stWhiteSurfB.Padding(0, 1)
+		hoverStyle := cursorStyle
+		nextStyle := pal.stText
+		nearFutureStyle := pal.stMuted
+		farStyle := pal.stDim
 
 		// Generous 1-line breathing rhythm between verses when terminal has vertical room.
 		airy := stageH >= 18
@@ -551,7 +551,7 @@ func buildFullscreenLyricsStage(s *app.State, stageW, stageH int, centered bool,
 
 	case len(s.Lyrics.Plain) > 0:
 		wrapW := max(16, stageW-6)
-		plainStyle := lipgloss.NewStyle().Foreground(pal.text)
+		plainStyle := pal.stText
 		var allRows []string
 		for _, l := range s.Lyrics.Plain {
 			for _, wline := range wrapLyricLine(l, wrapW) {
@@ -583,7 +583,7 @@ func buildFullscreenLyricsStage(s *app.State, stageW, stageH int, centered bool,
 		for i := 0; i < padTop; i++ {
 			stageRows = append(stageRows, "")
 		}
-		stageRows = append(stageRows, align(lipgloss.NewStyle().Foreground(pal.muted).Render(vs.LyricsUnavailable)))
+		stageRows = append(stageRows, align(pal.stMuted.Render(vs.LyricsUnavailable)))
 	}
 
 	for len(stageRows) < stageH {
@@ -599,8 +599,8 @@ func renderLyricsActionPills(geom app.LyricsFullscreenGeom, width int, pal rende
 	if len(geom.Pills) == 0 {
 		return ""
 	}
-	pillSt := lipgloss.NewStyle().Foreground(pal.muted).Background(pal.surf)
-	closeSt := lipgloss.NewStyle().Foreground(pal.spotAccent).Background(pal.surf).Bold(true)
+	pillSt := pal.stMutedSurf
+	closeSt := pal.stAccentSurfB
 	var b strings.Builder
 	col := 0
 	for _, p := range geom.Pills {
@@ -685,19 +685,19 @@ func renderLyricsFullscreen(s *app.State, width, height int, th theme.Theme, tr 
 			}
 			prefix := ""
 			if i == 0 {
-				prefix = lipgloss.NewStyle().Foreground(pal.spotAccent).Bold(true).Render("♫ ")
+				prefix = pal.stAccentBold.Render("♫ ")
 			}
-			leftContent = append(leftContent, centerLeft(prefix+lipgloss.NewStyle().Foreground(pal.white).Bold(true).Render(tl)))
+			leftContent = append(leftContent, centerLeft(prefix+pal.stWhiteBold.Render(tl)))
 		}
 		if subText != "" {
-			leftContent = append(leftContent, centerLeft(lipgloss.NewStyle().Foreground(pal.muted).Render(truncatePlain(subText, max(14, leftColW-4)))))
+			leftContent = append(leftContent, centerLeft(pal.stMuted.Render(truncatePlain(subText, max(14, leftColW-4)))))
 		}
 		if !geom.DockedPlayer {
 			leftContent = append(leftContent, "", centerLeft(renderLyricsProgressDock(s, max(18, leftColW-2), pal)))
 		}
 		if nextTitle := s.NextUpTrackTitle(); nextTitle != "" && bodyH >= 20 {
 			upNext := vs.LyricsUpNextPrefix + " · " + nextTitle
-			leftContent = append(leftContent, "", centerLeft(lipgloss.NewStyle().Foreground(pal.dim).Render(truncatePlain(upNext, max(16, leftColW-2)))))
+			leftContent = append(leftContent, "", centerLeft(pal.stDim.Render(truncatePlain(upNext, max(16, leftColW-2)))))
 		}
 
 		var leftPadded []string
@@ -722,11 +722,11 @@ func renderLyricsFullscreen(s *app.State, width, height int, th theme.Theme, tr 
 		}
 
 		// Clean vertical divider with gentle breathing gap.
-		divStyle := lipgloss.NewStyle().Foreground(pal.spotBorder)
+		divGlyph := "  " + pal.stBorder.Render("│") + " "
 		divLines := make([]string, bodyH)
 		for i := range divLines {
 			if i >= 2 && i < bodyH-2 {
-				divLines[i] = "  " + divStyle.Render("│") + " "
+				divLines[i] = divGlyph
 			} else {
 				divLines[i] = "    "
 			}
@@ -744,8 +744,8 @@ func renderLyricsFullscreen(s *app.State, width, height int, th theme.Theme, tr 
 	} else {
 		// Centered Pure-Lyrics Zen Layout (default — scales cleanly even when zoomed via Ctrl++).
 		stageW := min(74, max(22, width-4))
-		titleRow := lipgloss.NewStyle().Foreground(pal.spotAccent).Bold(true).Render("♫ ") +
-			lipgloss.NewStyle().Foreground(pal.white).Bold(true).Render(truncatePlain(title, max(10, stageW-4)))
+		titleRow := pal.stAccentBold.Render("♫ ") +
+			pal.stWhiteBold.Render(truncatePlain(title, max(10, stageW-4)))
 
 		var header []string
 		if canvasH >= 11 {
@@ -756,11 +756,11 @@ func renderLyricsFullscreen(s *app.State, width, height int, th theme.Theme, tr 
 			}
 			header = append(header, centerFull(titleRow))
 			if subText != "" && canvasH >= 12 {
-				header = append(header, centerFull(lipgloss.NewStyle().Foreground(pal.muted).Render(truncatePlain(subText, stageW))))
+				header = append(header, centerFull(pal.stMuted.Render(truncatePlain(subText, stageW))))
 			}
 			if canvasH >= 14 {
 				ruleW := min(stageW, max(14, stageW*2/3))
-				header = append(header, centerFull(lipgloss.NewStyle().Foreground(pal.spotBorder).Render(strings.Repeat("─", ruleW))))
+				header = append(header, centerFull(pal.stBorder.Render(strings.Repeat("─", ruleW))))
 				header = append(header, "")
 			}
 		} else {
@@ -768,7 +768,7 @@ func renderLyricsFullscreen(s *app.State, width, height int, th theme.Theme, tr 
 			if len(geom.Pills) > 0 {
 				header = append(header, renderLyricsActionPills(geom, width, pal))
 			} else if subText != "" && canvasH >= 10 {
-				header = append(header, centerFull(lipgloss.NewStyle().Foreground(pal.muted).Render(truncatePlain(subText, stageW))))
+				header = append(header, centerFull(pal.stMuted.Render(truncatePlain(subText, stageW))))
 			}
 		}
 

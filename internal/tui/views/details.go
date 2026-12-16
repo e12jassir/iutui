@@ -33,8 +33,8 @@ func buildDetailsContent(s *app.State, _ theme.Theme, innerW, bodyH int, pal ren
 	// Row 1: Tab strip + close button
 	tabs := []string{
 		vs.DetailsTabInfo,
-		fmt.Sprintf("%s", vs.DetailsTabComments),
-		fmt.Sprintf("%s", vs.DetailsTabRelated),
+		vs.DetailsTabComments,
+		vs.DetailsTabRelated,
 	}
 	if len(s.Comments) > 0 {
 		tabs[1] = fmt.Sprintf("%s (%d)", vs.DetailsTabComments, len(s.Comments))
@@ -43,27 +43,30 @@ func buildDetailsContent(s *app.State, _ theme.Theme, innerW, bodyH int, pal ren
 		tabs[2] = fmt.Sprintf("%s (%d)", vs.DetailsTabRelated, len(s.Details.Related))
 	}
 
+	tabInactiveSt := pal.stMuted.Padding(0, 1)
+	tabActiveSt := pal.stAccentSurfB.Padding(0, 1)
 	var tabParts []string
 	for i, lbl := range tabs {
-		st := lipgloss.NewStyle().Foreground(pal.muted).Padding(0, 1)
+		st := tabInactiveSt
 		if i == s.DetailsTab {
-			st = lipgloss.NewStyle().Foreground(pal.spotAccent).Background(pal.surf).Bold(true).Padding(0, 1)
+			st = tabActiveSt
 			lbl = "▸ " + lbl
 		}
 		tabParts = append(tabParts, st.Render(lbl))
 	}
 	scrollBadge := ""
 	if (s.DetailsTab == 0 && s.DetailsScroll > 0) || (s.DetailsTab == 1 && s.CommentsScroll > 0) {
-		scrollBadge = lipgloss.NewStyle().Foreground(pal.dim).Render("⇅ ")
+		scrollBadge = pal.stDim.Render("⇅ ")
 	}
-	closeBtn := scrollBadge + lipgloss.NewStyle().Foreground(pal.muted).Bold(true).Render("[✕]")
+	closeBtn := scrollBadge + pal.stMutedBold.Render("[✕]")
+	closeBtnW := lipgloss.Width(closeBtn)
 	tabStrip := strings.Join(tabParts, " ")
-	maxTabW := max(8, innerW-lipgloss.Width(closeBtn)-2)
+	maxTabW := max(8, innerW-closeBtnW-2)
 	tabStrip = truncateStyledLine(tabStrip, maxTabW)
-	gap := max(1, innerW-lipgloss.Width(tabStrip)-lipgloss.Width(closeBtn)-1)
+	gap := max(1, innerW-lipgloss.Width(tabStrip)-closeBtnW-1)
 	lines = append(lines, " "+tabStrip+strings.Repeat(" ", gap-1)+closeBtn+" ")
 
-	divider := lipgloss.NewStyle().Foreground(pal.spotBorder).Render(" " + strings.Repeat("─", max(1, innerW-2)))
+	divider := pal.stBorder.Render(" " + strings.Repeat("─", max(1, innerW-2)))
 	lines = append(lines, divider)
 
 	areaH := max(1, bodyH-3) // header + divider + footer
@@ -90,7 +93,7 @@ func buildDetailsContent(s *app.State, _ theme.Theme, innerW, bodyH int, pal ren
 		}
 	}
 
-	footer := " " + lipgloss.NewStyle().Foreground(pal.dim).Render(truncatePlain(footerText, max(6, innerW-2)))
+	footer := " " + pal.stDim.Render(truncatePlain(footerText, max(6, innerW-2)))
 	lines = append(lines, footer)
 	return lines
 }
@@ -98,10 +101,10 @@ func buildDetailsContent(s *app.State, _ theme.Theme, innerW, bodyH int, pal ren
 func buildDetailsInfoBody(s *app.State, innerW, areaH int, pal renderPalette) []string {
 	vs := s.Catalog().Views
 	if s.DetailsLoading && s.Details.Description == "" && len(s.Details.Timestamps) == 0 {
-		return []string{" " + lipgloss.NewStyle().Foreground(pal.spotAccent).Bold(true).Render(loadingSpinner(s.AnimFrame)+" "+vs.DetailsLoading)}
+		return []string{" " + pal.stAccentBold.Render(loadingSpinner(s.AnimFrame)+" "+vs.DetailsLoading)}
 	}
 	if s.DetailsErr != "" && s.Details.Description == "" {
-		return []string{" " + lipgloss.NewStyle().Foreground(pal.red).Render(truncatePlain(s.DetailsErr, max(6, innerW-2)))}
+		return []string{" " + pal.stRed.Render(truncatePlain(s.DetailsErr, max(6, innerW-2)))}
 	}
 
 	var all []string
@@ -109,7 +112,7 @@ func buildDetailsInfoBody(s *app.State, innerW, areaH int, pal renderPalette) []
 	if title == "" {
 		title = strings.TrimSpace(s.DetailsVideo.Title)
 	}
-	titleSt := lipgloss.NewStyle().Foreground(pal.white).Bold(true)
+	titleSt := pal.stWhiteBold
 	wrapW := max(8, innerW-2)
 	for _, wl := range wrapLyricLine(title, wrapW) {
 		all = append(all, " "+titleSt.Render(wl))
@@ -123,7 +126,7 @@ func buildDetailsInfoBody(s *app.State, innerW, areaH int, pal renderPalette) []
 		ch = ch + " · " + s.Details.Subscribers
 	}
 	if ch != "" {
-		all = append(all, " "+lipgloss.NewStyle().Foreground(pal.spotAccent).Render(truncatePlain(ch, wrapW)))
+		all = append(all, " "+pal.stAccent.Render(truncatePlain(ch, wrapW)))
 	}
 
 	var stats []string
@@ -139,22 +142,22 @@ func buildDetailsInfoBody(s *app.State, innerW, areaH int, pal renderPalette) []
 		stats = append(stats, s.Details.Published)
 	}
 	if len(stats) > 0 {
-		all = append(all, " "+lipgloss.NewStyle().Foreground(pal.muted).Render(truncatePlain(strings.Join(stats, " · "), wrapW)))
+		all = append(all, " "+pal.stMuted.Render(truncatePlain(strings.Join(stats, " · "), wrapW)))
 	}
-	all = append(all, " "+lipgloss.NewStyle().Foreground(pal.spotBorder).Render(strings.Repeat("─", max(4, wrapW))))
+	all = append(all, " "+pal.stBorder.Render(strings.Repeat("─", max(4, wrapW))))
 
 	if len(s.Details.Timestamps) > 0 {
-		all = append(all, " "+lipgloss.NewStyle().Foreground(pal.ctrlBtn).Bold(true).Render(truncatePlain(vs.DetailsTimestampsHdr, wrapW)))
+		all = append(all, " "+pal.stCtrlBtnBold.Render(truncatePlain(vs.DetailsTimestampsHdr, wrapW)))
 		maxShow := min(len(s.Details.Timestamps), 8)
 		for i := 0; i < maxShow; i++ {
 			ts := s.Details.Timestamps[i]
 			if i == s.DetailsTimestampIdx {
 				row := truncatePlain(fmt.Sprintf(" ▶ ⏱ %s  %s", ts.Label, ts.Title), innerW)
 				pad := max(0, innerW-runewidth.StringWidth(row))
-				all = append(all, lipgloss.NewStyle().Foreground(pal.white).Background(pal.surf).Bold(true).Render(row+strings.Repeat(" ", pad)))
+				all = append(all, pal.stWhiteSurfB.Render(row+strings.Repeat(" ", pad)))
 			} else {
-				lbl := lipgloss.NewStyle().Foreground(pal.ctrlBtn).Bold(true).Render("⏱ " + ts.Label)
-				ttl := lipgloss.NewStyle().Foreground(pal.text).Render(truncatePlain(ts.Title, max(4, wrapW-runewidth.StringWidth(ts.Label)-5)))
+				lbl := pal.stCtrlBtnBold.Render("⏱ " + ts.Label)
+				ttl := pal.stText.Render(truncatePlain(ts.Title, max(4, wrapW-runewidth.StringWidth(ts.Label)-5)))
 				all = append(all, "   "+lbl+"  "+ttl)
 			}
 		}
@@ -163,9 +166,9 @@ func buildDetailsInfoBody(s *app.State, innerW, areaH int, pal renderPalette) []
 
 	desc := strings.TrimSpace(s.Details.Description)
 	if desc == "" {
-		all = append(all, " "+lipgloss.NewStyle().Foreground(pal.dim).Render(vs.DetailsNoDesc))
+		all = append(all, " "+pal.stDim.Render(vs.DetailsNoDesc))
 	} else {
-		descSt := lipgloss.NewStyle().Foreground(pal.text)
+		descSt := pal.stText
 		for _, rawLine := range strings.Split(desc, "\n") {
 			rawLine = strings.TrimSpace(rawLine)
 			if rawLine == "" {
@@ -199,53 +202,54 @@ func buildDetailsCommentsBody(s *app.State, innerW, areaH int, pal renderPalette
 	if totalTxt == "" {
 		totalTxt = fmt.Sprintf("%d", len(s.Comments))
 	}
-	hdrLeft := lipgloss.NewStyle().Foreground(pal.muted).Render(" " + truncatePlain(totalTxt, max(6, wrapW-16)))
-	hdrRight := lipgloss.NewStyle().Foreground(pal.ctrlBtn).Bold(true).Render("[s: " + sortLabel + "]")
+	hdrLeft := pal.stMuted.Render(" " + truncatePlain(totalTxt, max(6, wrapW-16)))
+	hdrRight := pal.stCtrlBtnBold.Render("[s: " + sortLabel + "]")
 	gap := max(1, innerW-lipgloss.Width(hdrLeft)-lipgloss.Width(hdrRight)-1)
 	topRow := hdrLeft + strings.Repeat(" ", gap) + hdrRight
 
 	if s.CommentsLoading && len(s.Comments) == 0 {
-		return []string{topRow, " " + lipgloss.NewStyle().Foreground(pal.spotAccent).Bold(true).Render(loadingSpinner(s.AnimFrame)+" "+vs.DetailsCommentsLoad)}
+		return []string{topRow, " " + pal.stAccentBold.Render(loadingSpinner(s.AnimFrame)+" "+vs.DetailsCommentsLoad)}
 	}
 	if s.CommentsErr != "" && len(s.Comments) == 0 {
-		return []string{topRow, " " + lipgloss.NewStyle().Foreground(pal.red).Render(truncatePlain(s.CommentsErr, wrapW))}
+		return []string{topRow, " " + pal.stRed.Render(truncatePlain(s.CommentsErr, wrapW))}
 	}
 	if len(s.Comments) == 0 {
-		return []string{topRow, " " + lipgloss.NewStyle().Foreground(pal.muted).Render(vs.DetailsCommentsEmpty)}
+		return []string{topRow, " " + pal.stMuted.Render(vs.DetailsCommentsEmpty)}
 	}
 
 	var rows []string
+	borderRail := pal.stBorder.Render("▎")
+	accentRail := pal.stAccent.Render("▎")
 	for _, c := range s.Comments {
-		railCol := pal.spotBorder
+		rail := borderRail
 		if c.IsPinned || c.IsCreator {
-			railCol = pal.spotAccent
+			rail = accentRail
 		}
-		rail := lipgloss.NewStyle().Foreground(railCol).Render("▎")
 
 		var tags []string
 		if c.IsPinned {
-			tags = append(tags, lipgloss.NewStyle().Foreground(pal.ctrlBtn).Bold(true).Render("📌 "+vs.DetailsPinned))
+			tags = append(tags, pal.stCtrlBtnBold.Render("📌 "+vs.DetailsPinned))
 		}
 		if c.IsCreator {
-			tags = append(tags, lipgloss.NewStyle().Foreground(pal.yellow).Bold(true).Render("★ "+vs.DetailsCreator))
+			tags = append(tags, pal.stYellowBold.Render("★ "+vs.DetailsCreator))
 		}
 		if c.IsHearted {
-			tags = append(tags, lipgloss.NewStyle().Foreground(pal.red).Bold(true).Render("❤"))
+			tags = append(tags, pal.stRedBold.Render("❤"))
 		}
-		authorSt := lipgloss.NewStyle().Foreground(pal.spotAccent).Bold(true)
+		authorSt := pal.stAccentBold
 		if c.IsCreator {
-			authorSt = lipgloss.NewStyle().Foreground(pal.yellow).Bold(true)
+			authorSt = pal.stYellowBold
 		}
 		hdr := " " + rail + " " + authorSt.Render(truncatePlain(c.Author, max(6, wrapW-12)))
 		if c.Published != "" {
-			hdr += lipgloss.NewStyle().Foreground(pal.dim).Render(" · " + truncatePlain(c.Published, 18))
+			hdr += pal.stDim.Render(" · " + truncatePlain(c.Published, 18))
 		}
 		if len(tags) > 0 {
 			hdr += "  " + strings.Join(tags, " ")
 		}
 		rows = append(rows, truncateStyledLine(hdr, innerW))
 
-		textSt := lipgloss.NewStyle().Foreground(pal.text)
+		textSt := pal.stText
 		textWrap := max(8, wrapW-3)
 		for _, para := range strings.Split(c.Text, "\n") {
 			para = strings.TrimSpace(para)
@@ -265,15 +269,15 @@ func buildDetailsCommentsBody(s *app.State, innerW, areaH int, pal renderPalette
 			foot = append(foot, "💬 "+c.ReplyCount)
 		}
 		if len(foot) > 0 {
-			rows = append(rows, " "+rail+" "+lipgloss.NewStyle().Foreground(pal.dim).Render(strings.Join(foot, "   ")))
+			rows = append(rows, " "+rail+" "+pal.stDim.Render(strings.Join(foot, "   ")))
 		}
 		rows = append(rows, "")
 	}
 
 	if s.CommentsMoreLoading {
-		rows = append(rows, " "+lipgloss.NewStyle().Foreground(pal.spotAccent).Render(loadingSpinner(s.AnimFrame)+" "+vs.DetailsLoadingMore))
+		rows = append(rows, " "+pal.stAccent.Render(loadingSpinner(s.AnimFrame)+" "+vs.DetailsLoadingMore))
 	} else if s.CommentsNextToken != "" {
-		rows = append(rows, " "+lipgloss.NewStyle().Foreground(pal.ctrlBtn).Bold(true).Render(vs.DetailsLoadMoreHint))
+		rows = append(rows, " "+pal.stCtrlBtnBold.Render(vs.DetailsLoadMoreHint))
 	}
 
 	bodySpace := max(1, areaH-1)
@@ -290,10 +294,10 @@ func buildDetailsRelatedBody(s *app.State, innerW, areaH int, pal renderPalette)
 	vs := s.Catalog().Views
 	wrapW := max(8, innerW-2)
 	if s.DetailsLoading && len(s.Details.Related) == 0 {
-		return []string{" " + lipgloss.NewStyle().Foreground(pal.spotAccent).Bold(true).Render(loadingSpinner(s.AnimFrame)+" "+vs.DetailsLoading)}
+		return []string{" " + pal.stAccentBold.Render(loadingSpinner(s.AnimFrame)+" "+vs.DetailsLoading)}
 	}
 	if len(s.Details.Related) == 0 {
-		return []string{" " + lipgloss.NewStyle().Foreground(pal.muted).Render(vs.DetailsRelatedEmpty)}
+		return []string{" " + pal.stMuted.Render(vs.DetailsRelatedEmpty)}
 	}
 
 	visItems := max(1, areaH/3)
@@ -311,11 +315,11 @@ func buildDetailsRelatedBody(s *app.State, innerW, areaH int, pal renderPalette)
 		if sel {
 			prefix = " ▸ "
 		}
-		tSt := lipgloss.NewStyle().Foreground(pal.text).Bold(sel)
-		mSt := lipgloss.NewStyle().Foreground(pal.muted)
+		tSt := pal.stText
+		mSt := pal.stMuted
 		if sel {
-			tSt = lipgloss.NewStyle().Foreground(pal.white).Background(pal.surf).Bold(true)
-			mSt = lipgloss.NewStyle().Foreground(pal.spotAccent).Background(pal.surf)
+			tSt = pal.stWhiteSurfB
+			mSt = pal.stAccentSurf
 		}
 		line1 := tSt.Render(truncatePlain(prefix+v.Title, innerW))
 		meta := cleanChannelName(v.Channel)
@@ -331,10 +335,10 @@ func buildDetailsRelatedBody(s *app.State, innerW, areaH int, pal renderPalette)
 		line2 := mSt.Render(truncatePlain("    "+meta, innerW))
 		if sel {
 			if rem := max(0, innerW-lipgloss.Width(line1)); rem > 0 {
-				line1 += lipgloss.NewStyle().Background(pal.surf).Render(strings.Repeat(" ", rem))
+				line1 += pal.stSurf.Render(strings.Repeat(" ", rem))
 			}
 			if rem := max(0, innerW-lipgloss.Width(line2)); rem > 0 {
-				line2 += lipgloss.NewStyle().Background(pal.surf).Render(strings.Repeat(" ", rem))
+				line2 += pal.stSurf.Render(strings.Repeat(" ", rem))
 			}
 		}
 		out = append(out, line1, line2, "")

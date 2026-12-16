@@ -62,6 +62,8 @@ func resetThumbTestState() {
 	SetOnThumbReady(nil)
 	setTTYWriter(nil)
 	setTTYOpener(nil)
+	setKittyUploadSize(0, 0)
+	kittyTransmitted.Store(false)
 
 	thumbCacheLRU.clear()
 	kittyLRU.clear()
@@ -91,7 +93,15 @@ func setupThumbTest(t *testing.T) string {
 	resetThumbTestState()
 	SetThumbCacheDir(cacheDir)
 
-	t.Cleanup(resetThumbTestState)
+	// Default to a local 404 server so tests never hit live i.ytimg.com.
+	fallbackSrv := httptest.NewServer(http.NotFoundHandler())
+	SetThumbBaseURL(fallbackSrv.URL)
+	SetThumbHTTPClient(fallbackSrv.Client())
+
+	t.Cleanup(func() {
+		resetThumbTestState()
+		fallbackSrv.Close()
+	})
 	return cacheDir
 }
 
@@ -151,6 +161,8 @@ func TestCleanThumbIDVariants(t *testing.T) {
 		{name: "RDMM my mix prefix stripped", in: "RDMMdQw4w9WgXcQ", want: "dQw4w9WgXcQ"},
 		{name: "non-video RDCLAK playlist rejected", in: "RDCLAK5uy_abc12345", want: ""},
 		{name: "non-video PL playlist rejected", in: "PLrAXtmErZgOeiKm4", want: ""},
+		{name: "non-video localpl playlist rejected", in: "localpl:favorites", want: ""},
+		{name: "non-video local-pl playlist rejected", in: "local-pl:legacy", want: ""},
 		{name: "RD mix prefix with whitespace", in: "  RDabcde12345  ", want: "abcde12345"},
 		{name: "short RD preserved", in: "RD12345", want: "RD12345"},
 		{name: "empty whitespace", in: "   ", want: ""},
@@ -439,6 +451,9 @@ func TestRenderThumbnailANSIBlockModeAndLetterboxCrop(t *testing.T) {
 	writeThumbFixture(t, cacheDir, "jpg16x9v", "maxresdefault", jpg16x9)
 
 	out16x9 := RenderThumbnailANSI("jpg16x9v", 12, 6)
+	if !strings.Contains(out16x9, "YouTube 16:9") {
+		t.Fatalf("expected placeholder on initial async 16:9 render, got:\n%s", out16x9)
+	}
 	asyncWG.Wait()
 	out16x9 = RenderThumbnailANSI("jpg16x9v", 12, 6)
 	lines16x9 := strings.Split(out16x9, "\n")
@@ -470,6 +485,9 @@ func TestRenderThumbnailANSIBlockModeAndLetterboxCrop(t *testing.T) {
 	writeThumbFixture(t, cacheDir, "png4x3vid", "hqdefault", png4x3)
 
 	out4x3 := RenderThumbnailANSI("png4x3vid", 12, 6)
+	if !strings.Contains(out4x3, "YouTube 16:9") {
+		t.Fatalf("expected placeholder on initial async 4:3 render, got:\n%s", out4x3)
+	}
 	asyncWG.Wait()
 	out4x3 = RenderThumbnailANSI("png4x3vid", 12, 6)
 	if strings.Contains(out4x3, "YouTube 16:9") {
@@ -543,6 +561,7 @@ func TestKittyModeUploadPlaceholdersAndLRUEviction(t *testing.T) {
 	cacheDir := setupThumbTest(t)
 	t.Setenv("TERM", "xterm-kitty")
 	t.Setenv("YT_PREVIEW", "kitty")
+	setKittyUploadSize(32, 18)
 
 	if !isKittyGraphicsSupported() {
 		t.Fatal("expected isKittyGraphicsSupported() == true in kitty mode")
@@ -645,6 +664,7 @@ func TestKittyModeUploadPlaceholdersAndLRUEviction(t *testing.T) {
 func TestKittyUploadTTYAvailabilityAndErrors(t *testing.T) {
 	cacheDir := setupThumbTest(t)
 	t.Setenv("TERM", "xterm-kitty")
+	setKittyUploadSize(32, 18)
 
 	// Inject failing TTY opener (no ttyWriter) to verify uploadKittyImage aborts cleanly without touching /dev/tty.
 	setTTYWriter(nil)
@@ -717,6 +737,7 @@ func TestSetThumbQualityAndClearThumbCache(t *testing.T) {
 	setTTYWriter(ttyBuf)
 	t.Setenv("KITTY_WINDOW_ID", "1")
 	t.Setenv("TERM", "xterm-kitty")
+	setKittyUploadSize(32, 18)
 
 	pngThumb := makeTestPNG(t, 32, 18, func(x, y int) color.RGBA {
 		return color.RGBA{R: 120, G: 90, B: 200, A: 255}
@@ -795,5 +816,104 @@ func TestFetchThumbnailAsyncSkipsExistingCacheAndCooldownsFailures(t *testing.T)
 	asyncWG.Wait()
 	if got := reqCount.Load(); got <= firstAttempts {
 		t.Fatalf("expected ClearThumbCache to reset cooldown and allow retry, got %d <= %d", got, firstAttempts)
+	}
+}
+
+func TestFetchThumbnailAsyncSkipsLocalPlaylists(t *testing.T) {
+	_ = setupThumbTest(t)
+
+	var reqCount atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reqCount.Add(1)
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	SetThumbBaseURL(srv.URL)
+	SetThumbHTTPClient(srv.Client())
+
+	for _, id := range []string{"localpl:favorites", "localpl:12345678", "local-pl:legacy123"} {
+		FetchThumbnailAsync(id)
+	}
+	asyncWG.Wait()
+
+	if got := reqCount.Load(); got != 0 {
+		t.Fatalf("expected 0 HTTP requests for local playlists, got %d", got)
+	}
+}
+
+func TestClearKittyGraphics(t *testing.T) {
+	cacheDir := setupThumbTest(t)
+	t.Setenv("TERM", "xterm-kitty")
+	t.Setenv("YT_PREVIEW", "kitty")
+
+	const deleteAllSeq = "\x1b_Ga=d,d=A,q=2\x1b\\"
+	setKittyUploadSize(32, 18)
+
+	ttyBuf := &safeTTYBuffer{}
+	setTTYWriter(ttyBuf)
+
+	// 1. No-op when no Kitty graphics were ever transmitted.
+	ClearKittyGraphics()
+	if got := ttyBuf.String(); got != "" {
+		t.Fatalf("expected no output when no Kitty graphics were transmitted, got %q", got)
+	}
+
+	// 2. Transmitting a Kitty image enables ClearKittyGraphics cleanup.
+	pngThumb := makeTestPNG(t, 32, 18, func(x, y int) color.RGBA {
+		return color.RGBA{R: 50, G: 180, B: 220, A: 255}
+	})
+	vidPath := writeThumbFixture(t, cacheDir, "kittyclean1", "maxresdefault", pngThumb)
+	if _, _, err := renderKittyPlaceholder("kittyclean1", vidPath, 8, 4); err != nil {
+		t.Fatalf("renderKittyPlaceholder: %v", err)
+	}
+	ttyBuf.Reset()
+
+	ClearKittyGraphics()
+	if got := ttyBuf.String(); got != deleteAllSeq {
+		t.Fatalf("ClearKittyGraphics wrote %q, want %q", got, deleteAllSeq)
+	}
+	if got := kittyLRU.len(); got != 0 {
+		t.Fatalf("expected kittyLRU to be empty after ClearKittyGraphics, got %d", got)
+	}
+
+	// Second call is a no-op since state was reset.
+	ttyBuf.Reset()
+	ClearKittyGraphics()
+	if got := ttyBuf.String(); got != "" {
+		t.Fatalf("expected second ClearKittyGraphics to be a no-op, got %q", got)
+	}
+
+	// 3. Non-TTY regular *os.File writer must not be polluted by ClearKittyGraphics.
+	nonTTYFile, err := os.CreateTemp(t.TempDir(), "not-a-tty-*")
+	if err != nil {
+		t.Fatalf("CreateTemp: %v", err)
+	}
+	defer func() { _ = nonTTYFile.Close() }()
+
+	setTTYWriter(ttyBuf)
+	if _, _, err := renderKittyPlaceholder("kittyclean2", vidPath, 8, 4); err != nil {
+		t.Fatalf("renderKittyPlaceholder(2): %v", err)
+	}
+	setTTYWriter(nonTTYFile)
+	ClearKittyGraphics()
+	data, err := os.ReadFile(nonTTYFile.Name())
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	if len(data) != 0 {
+		t.Fatalf("expected ClearKittyGraphics not to pollute non-TTY file, got %q", string(data))
+	}
+
+	// 4. SetTTYWriter(nil) flushes ClearKittyGraphics before detaching the writer.
+	ttyBuf.Reset()
+	setTTYWriter(ttyBuf)
+	if _, _, err := renderKittyPlaceholder("kittyclean3", vidPath, 8, 4); err != nil {
+		t.Fatalf("renderKittyPlaceholder(3): %v", err)
+	}
+	ttyBuf.Reset()
+	SetTTYWriter(nil)
+	if got := ttyBuf.String(); got != deleteAllSeq {
+		t.Fatalf("SetTTYWriter(nil) wrote %q, want %q", got, deleteAllSeq)
 	}
 }

@@ -110,18 +110,18 @@ func renderCard(v model.Video, selected, saved, liked, watched, subbed, playing 
 		badgeParts = append(badgeParts, th.BadgeDuration.Render(dur))
 	}
 	if liked {
-		badgeParts = append(badgeParts, lipgloss.NewStyle().Foreground(lipgloss.Color("#1DB954")).Bold(true).Render("󰋑"))
+		badgeParts = append(badgeParts, pal.stGreenBold.Render("󰋑"))
 	}
 	if saved {
-		badgeParts = append(badgeParts, lipgloss.NewStyle().Foreground(pal.yellow).Bold(true).Render("󰥔"))
+		badgeParts = append(badgeParts, pal.stYellowBold.Render("󰥔"))
 	}
 	if playing {
-		badgeParts = append(badgeParts, lipgloss.NewStyle().Foreground(pal.spotAccent).Bold(true).Render(vs.BadgePlaying))
+		badgeParts = append(badgeParts, pal.stAccentBold.Render(vs.BadgePlaying))
 	} else if watched && progress <= 0 {
-		badgeParts = append(badgeParts, lipgloss.NewStyle().Foreground(pal.dim).Render("󰄬"))
+		badgeParts = append(badgeParts, pal.stDim.Render("󰄬"))
 	}
 	if dlBadge != "" {
-		badgeParts = append(badgeParts, lipgloss.NewStyle().Foreground(pal.spotAccent).Bold(true).Render(dlBadge))
+		badgeParts = append(badgeParts, pal.stAccentBold.Render(dlBadge))
 	}
 	joinedBadges := strings.Join(badgeParts, " ")
 	if progress > 0 && !v.IsLive {
@@ -135,8 +135,8 @@ func renderCard(v model.Video, selected, saved, liked, watched, subbed, playing 
 			if filled > barW {
 				filled = barW
 			}
-			redBar := lipgloss.NewStyle().Foreground(pal.red).Render(strings.Repeat("━", filled))
-			dimBar := lipgloss.NewStyle().Foreground(pal.spotBorder).Render(strings.Repeat("─", barW-filled))
+			redBar := pal.stRed.Render(strings.Repeat("━", filled))
+			dimBar := pal.stBorder.Render(strings.Repeat("─", barW-filled))
 			joinedBadges = joinedBadges + " " + redBar + dimBar
 		}
 	}
@@ -144,9 +144,9 @@ func renderCard(v model.Video, selected, saved, liked, watched, subbed, playing 
 
 	// 3. Symmetric 2-line title + clean channel + views (no avatar box).
 	titleLines := wrapTwoLines(v.Title, innerW)
-	titleStyle := lipgloss.NewStyle().Foreground(pal.text).Bold(true)
+	titleStyle := pal.stTextBold
 	if selected {
-		titleStyle = titleStyle.Foreground(pal.white)
+		titleStyle = pal.stWhiteBold
 	}
 	line1 := titleLines[0]
 	if line1 == "" {
@@ -163,32 +163,28 @@ func renderCard(v model.Video, selected, saved, liked, watched, subbed, playing 
 	chName := cleanChannelName(v.Channel)
 	var ch string
 	if chName == "" {
-		ch = lipgloss.NewStyle().Foreground(pal.dim).Render("-")
-	} else if subbed {
-		chFg := pal.muted
-		if selected {
-			chFg = pal.text
-		}
-		ch = lipgloss.NewStyle().Foreground(pal.spotAccent).Bold(true).Render("★ ") +
-			lipgloss.NewStyle().Foreground(chFg).Render(truncatePlain(chName, max(1, innerW-2)))
+		ch = pal.stDim.Render("-")
 	} else {
-		chFg := pal.muted
+		chSt := pal.stMuted
 		if selected {
-			chFg = pal.text
+			chSt = pal.stText
 		}
-		ch = lipgloss.NewStyle().Foreground(pal.dim).Render("󰀄 ") +
-			lipgloss.NewStyle().Foreground(chFg).Render(truncatePlain(chName, max(1, innerW-2)))
+		if subbed {
+			ch = pal.stAccentBold.Render("★ ") + chSt.Render(truncatePlain(chName, max(1, innerW-2)))
+		} else {
+			ch = pal.stDim.Render("󰀄 ") + chSt.Render(truncatePlain(chName, max(1, innerW-2)))
+		}
 	}
 
 	vwText := strings.TrimSpace(formatViewsLine(v, vs))
 	if vwText == "" {
 		vwText = " "
 	}
-	vwFg := pal.dim
+	vwSt := pal.stDim
 	if selected {
-		vwFg = pal.muted
+		vwSt = pal.stMuted
 	}
-	vw := lipgloss.NewStyle().Foreground(vwFg).Render(truncatePlain(vwText, innerW))
+	vw := vwSt.Render(truncatePlain(vwText, innerW))
 
 	body := strings.Join([]string{thumbStr, metaRow, t1, t2, ch, vw}, "\n")
 	style := th.Card
@@ -254,36 +250,32 @@ func renderSearchRow(v model.Video, selected, saved, liked, watched, subbed, pla
 	thumbStr := tr.Render(v.ID, tw, searchThumbH)
 
 	infoW := max(8, innerW-tw-2)
-	titleStyle := lipgloss.NewStyle().Foreground(pal.text).Bold(true)
+	titleStyle := pal.stTextBold
 	if selected {
-		titleStyle = titleStyle.Foreground(pal.white)
+		titleStyle = pal.stWhiteBold
 	}
 	titleLines := wrapTwoLines(v.Title, infoW)
 	t1 := titleStyle.Render(titleLines[0])
 	t2 := titleStyle.Render(titleLines[1])
-	vwFg := pal.dim
+	vwSt := pal.stDim
 	if selected {
-		vwFg = pal.muted
+		vwSt = pal.stMuted
 	}
-	views := lipgloss.NewStyle().Foreground(vwFg).Render(truncatePlain(formatViewsLine(v, vs), infoW))
+	views := vwSt.Render(truncatePlain(formatViewsLine(v, vs), infoW))
 	chName := cleanChannelName(v.Channel)
 	var chLine string
 	if chName == "" {
-		chLine = lipgloss.NewStyle().Foreground(pal.dim).Render("-")
-	} else if subbed {
-		chFg := pal.muted
-		if selected {
-			chFg = pal.text
-		}
-		chLine = lipgloss.NewStyle().Foreground(pal.spotAccent).Bold(true).Render("★ ") +
-			lipgloss.NewStyle().Foreground(chFg).Render(truncatePlain(chName, max(1, infoW-2)))
+		chLine = pal.stDim.Render("-")
 	} else {
-		chFg := pal.muted
+		chSt := pal.stMuted
 		if selected {
-			chFg = pal.text
+			chSt = pal.stText
 		}
-		chLine = lipgloss.NewStyle().Foreground(pal.dim).Render("󰀄 ") +
-			lipgloss.NewStyle().Foreground(chFg).Render(truncatePlain(chName, max(1, infoW-2)))
+		if subbed {
+			chLine = pal.stAccentBold.Render("★ ") + chSt.Render(truncatePlain(chName, max(1, infoW-2)))
+		} else {
+			chLine = pal.stDim.Render("󰀄 ") + chSt.Render(truncatePlain(chName, max(1, infoW-2)))
+		}
 	}
 
 	var badges []string
@@ -297,18 +289,18 @@ func renderSearchRow(v model.Video, selected, saved, liked, watched, subbed, pla
 		badges = append(badges, th.BadgeDuration.Render(dur))
 	}
 	if liked {
-		badges = append(badges, lipgloss.NewStyle().Foreground(lipgloss.Color("#1DB954")).Bold(true).Render("󰋑"))
+		badges = append(badges, pal.stGreenBold.Render("󰋑"))
 	}
 	if saved {
-		badges = append(badges, lipgloss.NewStyle().Foreground(pal.yellow).Bold(true).Render(vs.BadgeSaved))
+		badges = append(badges, pal.stYellowBold.Render(vs.BadgeSaved))
 	}
 	if playing {
-		badges = append(badges, lipgloss.NewStyle().Foreground(pal.spotAccent).Bold(true).Render(vs.BadgePlaying))
+		badges = append(badges, pal.stAccentBold.Render(vs.BadgePlaying))
 	} else if watched && progress <= 0 {
-		badges = append(badges, lipgloss.NewStyle().Foreground(pal.dim).Render("󰄬"))
+		badges = append(badges, pal.stDim.Render("󰄬"))
 	}
 	if dlBadge != "" {
-		badges = append(badges, lipgloss.NewStyle().Foreground(pal.spotAccent).Bold(true).Render(dlBadge))
+		badges = append(badges, pal.stAccentBold.Render(dlBadge))
 	}
 	joinedBadges := strings.Join(badges, " ")
 	if progress > 0 && !v.IsLive {
@@ -322,8 +314,8 @@ func renderSearchRow(v model.Video, selected, saved, liked, watched, subbed, pla
 			if filled > barW {
 				filled = barW
 			}
-			redBar := lipgloss.NewStyle().Foreground(pal.red).Render(strings.Repeat("━", filled))
-			dimBar := lipgloss.NewStyle().Foreground(pal.spotBorder).Render(strings.Repeat("─", barW-filled))
+			redBar := pal.stRed.Render(strings.Repeat("━", filled))
+			dimBar := pal.stBorder.Render(strings.Repeat("─", barW-filled))
 			joinedBadges = joinedBadges + " " + redBar + dimBar
 		}
 	}
@@ -343,8 +335,8 @@ func renderSearchRow(v model.Video, selected, saved, liked, watched, subbed, pla
 
 func renderEmptyState(icon, msg string, width, height int, pal renderPalette) string {
 	maxW := max(1, width-6)
-	ic := lipgloss.NewStyle().Foreground(pal.spotAccent).Bold(true).Render(icon)
-	txt := lipgloss.NewStyle().Foreground(pal.muted).Render(truncatePlain(msg, maxW))
+	ic := pal.stAccentBold.Render(icon)
+	txt := pal.stMuted.Render(truncatePlain(msg, maxW))
 	block := lipgloss.JoinVertical(lipgloss.Center, ic, txt)
 	if height < 4 {
 		block = txt

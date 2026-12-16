@@ -18,6 +18,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/charmbracelet/lipgloss"
@@ -31,6 +32,8 @@ const (
 	maxThumbDiskFiles    = 400
 	defaultThumbBaseURL  = "https://i.ytimg.com/vi"
 	maxThumbBytes        = 10 << 20
+	defaultKittyUploadW  = 480
+	defaultKittyUploadH  = 270
 )
 
 type thumbCacheValue struct {
@@ -212,6 +215,9 @@ var (
 	thumbHTTPClient        = defaultThumbHTTPClient
 	thumbBaseURL           = defaultThumbBaseURL
 	onThumbReady           func(videoID string)
+	kittyUploadW           = defaultKittyUploadW
+	kittyUploadH           = defaultKittyUploadH
+	kittyTransmitted       atomic.Bool
 
 	ttyWriteMu sync.Mutex
 	ttyWriter  io.Writer
@@ -483,8 +489,72 @@ func notifyThumbReady(videoID string) {
 
 // SetTTYWriter overrides the destination writer used for Kitty graphics APC
 // sequences, allowing the TUI to share a synchronized writer with Bubble Tea.
+// Passing nil flushes ClearKittyGraphics() first so terminal textures are released on exit.
 func SetTTYWriter(w io.Writer) {
+	if w == nil {
+		ClearKittyGraphics()
+	}
 	setTTYWriter(w)
+}
+
+type statableWriter interface {
+	Stat() (os.FileInfo, error)
+}
+
+func isTTYWriterInteractive() bool {
+	ttyWriteMu.Lock()
+	w := ttyWriter
+	ttyWriteMu.Unlock()
+	if w == nil {
+		return true
+	}
+	if sw, ok := w.(statableWriter); ok {
+		info, err := sw.Stat()
+		if err != nil {
+			return false
+		}
+		return info.Mode()&os.ModeCharDevice != 0
+	}
+	return true
+}
+
+// ClearKittyGraphics deletes all uploaded Kitty graphics images from the terminal
+// if any were transmitted during this session, preventing terminal GPU memory leaks
+// on exit. It is a no-op when no Kitty graphics were transmitted or when the active
+// writer is a non-TTY file.
+func ClearKittyGraphics() {
+	wasTransmitted := kittyTransmitted.Swap(false)
+	hasCached := kittyLRU.len() > 0
+	kittyLRU.clear()
+	if !wasTransmitted && !hasCached {
+		return
+	}
+	if !isTTYWriterInteractive() {
+		return
+	}
+	_ = writeTTY([]byte("\x1b_Ga=d,d=A,q=2\x1b\\"))
+}
+
+func setKittyUploadSize(w, h int) {
+	thumbCfgMu.Lock()
+	if w < 2 || h < 2 {
+		kittyUploadW = defaultKittyUploadW
+		kittyUploadH = defaultKittyUploadH
+	} else {
+		kittyUploadW = w
+		kittyUploadH = h
+	}
+	thumbCfgMu.Unlock()
+}
+
+func getKittyUploadSize() (int, int) {
+	thumbCfgMu.RLock()
+	w, h := kittyUploadW, kittyUploadH
+	thumbCfgMu.RUnlock()
+	if w < 2 || h < 2 {
+		return defaultKittyUploadW, defaultKittyUploadH
+	}
+	return w, h
 }
 
 func setTTYWriter(w io.Writer) {
@@ -529,7 +599,7 @@ func writeTTY(b []byte) error {
 	if err != nil {
 		return err
 	}
-	defer tty.Close()
+	defer func() { _ = tty.Close() }()
 	_, err = tty.Write(b)
 	return err
 }
@@ -563,7 +633,7 @@ func isKittyGraphicsSupported() bool {
 // i.ytimg.com returns a valid video thumbnail, and rejects non-video playlist IDs.
 func cleanThumbID(id string) string {
 	id = strings.TrimSpace(id)
-	for _, nonVideoPrefix := range []string{"RDCLAK5uy_", "RDEM", "OLAK5uy_", "PL", "UU", "FL", "LP", "local-pl:"} {
+	for _, nonVideoPrefix := range []string{"RDCLAK5uy_", "RDEM", "OLAK5uy_", "PL", "UU", "FL", "LP", "localpl:", "local-pl:"} {
 		if strings.HasPrefix(id, nonVideoPrefix) {
 			return ""
 		}
@@ -714,7 +784,7 @@ func downloadThumbToFile(cleanID, variant, targetPath string, minBytes int64) er
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("unexpected status %d for %s", resp.StatusCode, url)
@@ -960,7 +1030,7 @@ func uploadKittyImage(imgID uint32, path string, cols, rows int) error {
 	if err != nil {
 		return err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	srcImg, _, err := image.Decode(f)
 	if err != nil {
@@ -968,7 +1038,7 @@ func uploadKittyImage(imgID uint32, path string, cols, rows int) error {
 	}
 
 	// Scale to 480x270 (16:9 HD thumbnail) with bilinear filtering so cards look crisp in Ghostty/Kitty.
-	const dstW, dstH = 480, 270
+	dstW, dstH := getKittyUploadSize()
 	bounds := srcImg.Bounds()
 	srcW := bounds.Dx()
 	srcH := bounds.Dy()
@@ -1087,7 +1157,11 @@ func transmitKittyPNG(imgID uint32, pngBytes []byte, cols, rows int) error {
 		}
 	}
 
-	return writeTTY(out.Bytes())
+	if err := writeTTY(out.Bytes()); err != nil {
+		return err
+	}
+	kittyTransmitted.Store(true)
+	return nil
 }
 
 // renderHighDefBlocks decodes the thumbnail image in pure Go, performs area-averaged subpixel downsampling
@@ -1097,7 +1171,7 @@ func renderHighDefBlocks(path string, cols, rows int) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	img, _, err := image.Decode(f)
 	if err != nil {

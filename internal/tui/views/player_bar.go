@@ -44,35 +44,34 @@ func renderPlayerPanel(s *app.State, _ theme.Theme, width int, pal renderPalette
 
 	// Row 1: active track cleanly on left, toast or clickable Queue badge on right.
 	rightText := s.Toast
-	rightColor := pal.spotAccent
-	rightBold := s.Toast != ""
+	rightSt := pal.stAccentBold
 	if rightText == "" && layout.HasQueue {
 		rightText = layout.QueueText
 		if s.ShowQueue {
-			rightColor = pal.spotAccent
-			rightBold = true
+			rightSt = pal.stAccentBold
 		} else {
-			rightColor = pal.muted
-			rightBold = false
+			rightSt = pal.stMuted
 		}
 	}
 	rightStyled := ""
+	rightW := 0
 	if rightText != "" {
-		rightStyled = lipgloss.NewStyle().Foreground(rightColor).Bold(rightBold).Render(" " + truncatePlain(rightText, max(10, innerW/3)) + " ")
+		rightStyled = rightSt.Render(" " + truncatePlain(rightText, max(10, innerW/3)) + " ")
+		rightW = lipgloss.Width(rightStyled)
 	}
 
-	availLeft := max(8, innerW-lipgloss.Width(rightStyled)-1)
+	availLeft := max(8, innerW-rightW-1)
 	var leftStyled string
 	if s.PlayLoading && s.PlayLoadingTitle != "" {
 		trackLabel := loadingSpinner(s.AnimFrame) + " " + i18n.Format(vs.PlayerOpeningInMPV, map[string]string{"title": s.PlayLoadingTitle})
-		leftStyled = lipgloss.NewStyle().Foreground(pal.spotAccent).Bold(true).Render(" " + truncatePlain(trackLabel, availLeft))
+		leftStyled = pal.stAccentBold.Render(" " + truncatePlain(trackLabel, availLeft))
 	} else if strings.TrimSpace(s.PlayerStatus.Title) != "" {
 		title := strings.TrimSpace(s.PlayerStatus.Title)
 		icon := "󰎈"
-		iconCol := pal.spotAccent
+		iconSt := pal.stAccentBold
 		if s.PlayerStatus.Paused {
 			icon = "󰏤"
-			iconCol = pal.yellow
+			iconSt = pal.stYellowBold
 		}
 		ch := findChannelForActive(s, title)
 		if ch != "" && strings.Contains(strings.ToLower(title), strings.ToLower(ch)) {
@@ -83,26 +82,25 @@ func renderPlayerPanel(s *app.State, _ theme.Theme, width int, pal renderPalette
 			fullPlain += " · " + ch
 		}
 		if runewidth.StringWidth(fullPlain) <= availLeft {
-			leftStyled = " " + lipgloss.NewStyle().Foreground(iconCol).Bold(true).Render(icon) + " " +
-				lipgloss.NewStyle().Foreground(pal.white).Bold(true).Render(title)
+			leftStyled = " " + iconSt.Render(icon) + " " + pal.stWhiteBold.Render(title)
 			if ch != "" {
-				leftStyled += lipgloss.NewStyle().Foreground(pal.muted).Render(" · " + ch)
+				leftStyled += pal.stMuted.Render(" · " + ch)
 			}
 		} else {
 			titleBudget := max(4, availLeft-runewidth.StringWidth(icon)-1)
-			leftStyled = " " + lipgloss.NewStyle().Foreground(iconCol).Bold(true).Render(icon) + " " +
-				lipgloss.NewStyle().Foreground(pal.white).Bold(true).Render(truncatePlain(fullPlain[len(icon)+1:], titleBudget))
+			leftStyled = " " + iconSt.Render(icon) + " " +
+				pal.stWhiteBold.Render(truncatePlain(fullPlain[len(icon)+1:], titleBudget))
 		}
 	} else if v, ok := s.SelectedVideo(); ok {
 		trackLabel := i18n.Format(vs.PlayerSelected, map[string]string{"title": v.Title})
 		if ch := cleanChannelName(v.Channel); ch != "" && !strings.Contains(strings.ToLower(v.Title), strings.ToLower(ch)) {
 			trackLabel += " · " + ch
 		}
-		leftStyled = lipgloss.NewStyle().Foreground(pal.text).Render(" " + truncatePlain(trackLabel, availLeft))
+		leftStyled = pal.stText.Render(" " + truncatePlain(trackLabel, availLeft))
 	} else {
-		leftStyled = lipgloss.NewStyle().Foreground(pal.muted).Render(" " + truncatePlain(vs.PlayerNothingPlaying, availLeft))
+		leftStyled = pal.stMuted.Render(" " + truncatePlain(vs.PlayerNothingPlaying, availLeft))
 	}
-	spacer1 := max(0, innerW-lipgloss.Width(leftStyled)-lipgloss.Width(rightStyled))
+	spacer1 := max(0, innerW-lipgloss.Width(leftStyled)-rightW)
 	row1 := leftStyled + strings.Repeat(" ", spacer1) + rightStyled
 
 	// Row 2: clock + progress bar + duration.
@@ -111,7 +109,7 @@ func renderPlayerPanel(s *app.State, _ theme.Theme, width int, pal renderPalette
 	barW := max(8, innerW-len(posStr)-len(durStr)-6)
 	var progBar string
 	if !s.PlayerStatus.IsRunning && s.PlayLoading {
-		progBar = lipgloss.NewStyle().Foreground(pal.spotBorder).Render(strings.Repeat("─", barW))
+		progBar = pal.stBorder.Render(strings.Repeat("─", barW))
 	} else {
 		ratio := 0.0
 		if s.PlayerStatus.IsRunning && s.PlayerStatus.Duration > 0 {
@@ -128,14 +126,14 @@ func renderPlayerPanel(s *app.State, _ theme.Theme, width int, pal renderPalette
 			filled = barW
 		}
 		if filled > 0 && filled < barW {
-			progBar = lipgloss.NewStyle().Foreground(pal.spotAccent).Render(strings.Repeat("━", filled-1)+"●") +
-				lipgloss.NewStyle().Foreground(pal.spotBorder).Render(strings.Repeat("─", barW-filled))
+			progBar = pal.stAccent.Render(strings.Repeat("━", filled-1)+"●") +
+				pal.stBorder.Render(strings.Repeat("─", barW-filled))
 		} else {
-			progBar = lipgloss.NewStyle().Foreground(pal.spotAccent).Render(strings.Repeat("━", filled)) +
-				lipgloss.NewStyle().Foreground(pal.spotBorder).Render(strings.Repeat("─", barW-filled))
+			progBar = pal.stAccent.Render(strings.Repeat("━", filled)) +
+				pal.stBorder.Render(strings.Repeat("─", barW-filled))
 		}
 	}
-	row2 := " " + lipgloss.NewStyle().Foreground(pal.muted).Render(posStr) + "  " + progBar + "  " + lipgloss.NewStyle().Foreground(pal.muted).Render(durStr)
+	row2 := " " + pal.stMuted.Render(posStr) + "  " + progBar + "  " + pal.stMuted.Render(durStr)
 
 	// Row 3: Nerd Font Studio 3-zone transport aligned identically to layout hitboxes.
 	activeID := s.CurrentPlaying.ID
@@ -144,9 +142,9 @@ func renderPlayerPanel(s *app.State, _ theme.Theme, width int, pal renderPalette
 			activeID = v.ID
 		}
 	}
-	btnStyle := lipgloss.NewStyle().Foreground(pal.ctrlBtn).Bold(true)
-	accentBtnStyle := lipgloss.NewStyle().Foreground(pal.spotAccent).Bold(true)
-	spotifyGreenStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("#1DB954")).Bold(true)
+	btnStyle := pal.stCtrlBtnBold
+	accentBtnStyle := pal.stAccentBold
+	spotifyGreenStyle := pal.stGreenBold
 
 	likeGlyph := "󰋕"
 	likeStyle := btnStyle
@@ -171,7 +169,7 @@ func renderPlayerPanel(s *app.State, _ theme.Theme, width int, pal renderPalette
 		playGlyph = "󰏤"
 	}
 	centerZone := btnStyle.Render("󰒮") + "  " + btnStyle.Render("󰑟") + "  " +
-		lipgloss.NewStyle().Foreground(pal.white).Bold(true).Render(playGlyph) + "  " +
+		pal.stWhiteBold.Render(playGlyph) + "  " +
 		btnStyle.Render("󰈑") + "  " + btnStyle.Render("󰒭")
 
 	leftW := runewidth.StringWidth(" " + likeGlyph + "  󰥔  " + subLabel)
@@ -197,7 +195,7 @@ func renderPlayerPanel(s *app.State, _ theme.Theme, width int, pal renderPalette
 			}
 			rightZone = lrcSt.Render("󰲹") + "  " + fsSt.Render("󰊓") + "  " + loopSt.Render("󰑖") + "   "
 		}
-		rightZone += btnStyle.Render("󰖀") + "  " + lipgloss.NewStyle().Foreground(pal.muted).Render(layout.VolStr) + "  " + btnStyle.Render("󰕾") + " "
+		rightZone += btnStyle.Render("󰖀") + "  " + pal.stMuted.Render(layout.VolStr) + "  " + btnStyle.Render("󰕾") + " "
 		row3Plain += strings.Repeat(" ", padRight) + rightZone
 	}
 	row3 := truncateStyledLine(row3Plain, innerW)

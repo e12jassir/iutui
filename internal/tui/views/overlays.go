@@ -18,9 +18,10 @@ func renderQualityOverlay(s *app.State, width, height int, th theme.Theme, pal r
 	vs := s.Catalog().Views
 	_, _, boxW, _, _ := s.QualityModalBounds()
 	innerW := max(12, boxW-4)
-	title := lipgloss.NewStyle().Foreground(pal.spotAccent).Bold(true).Render(vs.QualityTitle)
+	title := pal.stAccentBold.Render(vs.QualityTitle)
 	rows := []string{title, ""}
 
+	selStyle := pal.stWhiteSurfB.Width(innerW)
 	for i, opt := range s.QualityOptions() {
 		isActive := (!s.AudioOnly && !opt.AudioOnly && s.Quality == opt.Quality) || (s.AudioOnly && opt.AudioOnly)
 		marker := "  "
@@ -34,14 +35,14 @@ func renderQualityOverlay(s *app.State, width, height int, th theme.Theme, pal r
 		lineText := fmt.Sprintf("%s%d. %s%s — %s", marker, i+1, badge, opt.Label, opt.Desc)
 		lineText = truncatePlain(lineText, innerW)
 		if i == s.QualityIdx {
-			rows = append(rows, lipgloss.NewStyle().Foreground(pal.white).Background(pal.surf).Bold(true).Width(innerW).Render(lineText))
+			rows = append(rows, selStyle.Render(lineText))
 		} else if isActive {
-			rows = append(rows, lipgloss.NewStyle().Foreground(pal.spotAccent).Bold(true).Render(lineText))
+			rows = append(rows, pal.stAccentBold.Render(lineText))
 		} else {
-			rows = append(rows, lipgloss.NewStyle().Foreground(pal.text).Render(lineText))
+			rows = append(rows, pal.stText.Render(lineText))
 		}
 	}
-	rows = append(rows, "", lipgloss.NewStyle().Foreground(pal.dim).Render(truncatePlain(vs.QualityFooter, innerW)))
+	rows = append(rows, "", pal.stDim.Render(truncatePlain(vs.QualityFooter, innerW)))
 	modal := th.Toast.BorderForeground(pal.spotAccent).Width(boxW - 2).Render(strings.Join(rows, "\n"))
 	return lipgloss.Place(width, height, lipgloss.Center, lipgloss.Center, modal)
 }
@@ -59,7 +60,8 @@ func renderSettingsOverlay(s *app.State, width, height int, th theme.Theme, pal 
 		selIdx = 0
 	}
 
-	titleLeft := lipgloss.NewStyle().Foreground(pal.spotAccent).Bold(true).Render(vs.SettingsHeader)
+	titleLeft := pal.stAccentBold.Render(vs.SettingsHeader)
+	titleLeftW := lipgloss.Width(titleLeft)
 	scrollInd := ""
 	if len(layout) > visBodyH {
 		hasAbove := scroll > 0
@@ -74,12 +76,12 @@ func renderSettingsOverlay(s *app.State, width, height int, th theme.Theme, pal 
 		}
 	}
 	tagPlain := fmt.Sprintf("%s · %d/%d%s ", s.ThemeName, selIdx+1, len(rows), scrollInd)
-	maxTag := max(4, innerW-lipgloss.Width(titleLeft)-1)
-	rightTag := lipgloss.NewStyle().Foreground(pal.muted).Render(truncatePlain(tagPlain, maxTag))
-	hdrGap := max(1, innerW-lipgloss.Width(titleLeft)-lipgloss.Width(rightTag))
+	maxTag := max(4, innerW-titleLeftW-1)
+	rightTag := pal.stMuted.Render(truncatePlain(tagPlain, maxTag))
+	hdrGap := max(1, innerW-titleLeftW-lipgloss.Width(rightTag))
 	hdrLine := titleLeft + strings.Repeat(" ", hdrGap) + rightTag
 
-	divider := lipgloss.NewStyle().Foreground(pal.spotBorder).Render(" " + strings.Repeat("─", max(1, innerW-2)))
+	divider := pal.stBorder.Render(" " + strings.Repeat("─", max(1, innerW-2)))
 
 	renderSettingRow := func(r app.SettingRow) string {
 		sel := r.Index == selIdx
@@ -116,22 +118,22 @@ func renderSettingsOverlay(s *app.State, width, height int, th theme.Theme, pal 
 		leftW := runewidth.StringWidth(marker) + runewidth.StringWidth(lblText) + runewidth.StringWidth(badge)
 		gapW := max(1, innerW-1-leftW-rightW)
 
-		markerSt := lipgloss.NewStyle().Foreground(pal.text)
-		lblSt := lipgloss.NewStyle().Foreground(pal.text)
-		badgeSt := lipgloss.NewStyle().Foreground(pal.dim)
-		valSt := lipgloss.NewStyle().Foreground(pal.muted)
+		markerSt := pal.stText
+		lblSt := pal.stText
+		badgeSt := pal.stDim
+		valSt := pal.stMuted
 		bgSt := lipgloss.NewStyle()
 		if r.IsBool && r.Enabled {
-			valSt = lipgloss.NewStyle().Foreground(pal.ctrlBtn).Bold(true)
+			valSt = pal.stCtrlBtnBold
 		} else if r.IsBool {
-			valSt = lipgloss.NewStyle().Foreground(pal.dim)
+			valSt = pal.stDim
 		}
 		if sel {
-			markerSt = lipgloss.NewStyle().Foreground(pal.spotAccent).Background(pal.surf).Bold(true)
-			lblSt = lipgloss.NewStyle().Foreground(pal.white).Background(pal.surf).Bold(true)
-			badgeSt = lipgloss.NewStyle().Foreground(pal.muted).Background(pal.surf)
-			valSt = lipgloss.NewStyle().Foreground(pal.spotAccent).Background(pal.surf).Bold(true)
-			bgSt = lipgloss.NewStyle().Background(pal.surf)
+			markerSt = pal.stAccentSurfB
+			lblSt = pal.stWhiteSurfB
+			badgeSt = pal.stMutedSurf
+			valSt = pal.stAccentSurfB
+			bgSt = pal.stSurf
 		}
 
 		row := markerSt.Render(marker) + lblSt.Render(lblText)
@@ -154,11 +156,11 @@ func renderSettingsOverlay(s *app.State, width, height int, th theme.Theme, pal 
 		case line.IsSpacer:
 			content = append(content, "")
 		case line.IsSection:
-			accentSym := lipgloss.NewStyle().Foreground(pal.spotAccent).Bold(true).Render("◆")
-			secTxt := lipgloss.NewStyle().Foreground(pal.dim).Bold(true).Render(line.Section)
+			accentSym := pal.stAccentBold.Render("◆")
+			secTxt := pal.stDimBold.Render(line.Section)
 			used := 2 + 1 + 1 + runewidth.StringWidth(line.Section) + 1
 			rem := max(1, innerW-used-1)
-			rule := lipgloss.NewStyle().Foreground(pal.spotBorder).Render(strings.Repeat("─", rem))
+			rule := pal.stBorder.Render(strings.Repeat("─", rem))
 			content = append(content, truncateStyledLine("  "+accentSym+" "+secTxt+" "+rule, innerW))
 		case line.SettingIdx >= 0 && line.SettingIdx < len(rows):
 			content = append(content, renderSettingRow(rows[line.SettingIdx]))
@@ -167,9 +169,9 @@ func renderSettingsOverlay(s *app.State, width, height int, th theme.Theme, pal 
 		}
 	}
 
-	descBar := " " + lipgloss.NewStyle().Foreground(pal.ctrlBtn).Bold(true).Render("ⓘ") + " " +
-		lipgloss.NewStyle().Foreground(pal.muted).Render(truncatePlain(rows[selIdx].Desc, max(8, innerW-4)))
-	footer := " " + lipgloss.NewStyle().Foreground(pal.dim).Render(
+	descBar := " " + pal.stCtrlBtnBold.Render("ⓘ") + " " +
+		pal.stMuted.Render(truncatePlain(rows[selIdx].Desc, max(8, innerW-4)))
+	footer := " " + pal.stDim.Render(
 		truncatePlain(vs.SettingsFooter, max(10, innerW-2)),
 	)
 
@@ -181,7 +183,7 @@ func renderSettingsOverlay(s *app.State, width, height int, th theme.Theme, pal 
 
 func renderStillWatchingOverlay(s *app.State, width, height int, th theme.Theme, pal renderPalette) string {
 	vs := s.Catalog().Views
-	title := lipgloss.NewStyle().Foreground(pal.spotAccent).Bold(true).Render(vs.StillWatchingTitle)
+	title := pal.stAccentBold.Render(vs.StillWatchingTitle)
 	track := strings.TrimSpace(s.PlayerStatus.Title)
 	if track == "" {
 		track = strings.TrimSpace(s.PlayLoadingTitle)
@@ -221,11 +223,11 @@ type helpSection struct {
 
 func renderHelpColumn(sections []helpSection, colW, keyColW int, withSpacers bool, pal renderPalette) []string {
 	var lines []string
-	keyStyle := lipgloss.NewStyle().Foreground(pal.ctrlBtn).Bold(true)
-	descStyle := lipgloss.NewStyle().Foreground(pal.text)
-	accentStyle := lipgloss.NewStyle().Foreground(pal.spotAccent).Bold(true)
-	secStyle := lipgloss.NewStyle().Foreground(pal.dim).Bold(true)
-	ruleStyle := lipgloss.NewStyle().Foreground(pal.spotBorder)
+	keyStyle := pal.stCtrlBtnBold
+	descStyle := pal.stText
+	accentStyle := pal.stAccentBold
+	secStyle := pal.stDimBold
+	ruleStyle := pal.stBorder
 
 	for si, sec := range sections {
 		if si > 0 && withSpacers {
@@ -306,7 +308,8 @@ func renderHelpOverlay(s *app.State, width, height int, _ theme.Theme, pal rende
 	}
 	innerW := max(24, boxW-2)
 
-	hdrLeft := lipgloss.NewStyle().Foreground(pal.spotAccent).Bold(true).Render(vs.HelpHeader)
+	hdrLeft := pal.stAccentBold.Render(vs.HelpHeader)
+	hdrLeftW := lipgloss.Width(hdrLeft)
 	verTag := ""
 	if s != nil {
 		if ver := strings.TrimSpace(s.AppVersion); ver != "" {
@@ -318,13 +321,13 @@ func renderHelpOverlay(s *app.State, width, height int, _ theme.Theme, pal rende
 	}
 	hdrLine := hdrLeft
 	if verTag != "" {
-		hdrRight := lipgloss.NewStyle().Foreground(pal.muted).Render(truncatePlain(verTag+" ", max(2, innerW-lipgloss.Width(hdrLeft)-1)))
-		hdrGap := max(1, innerW-lipgloss.Width(hdrLeft)-lipgloss.Width(hdrRight))
+		hdrRight := pal.stMuted.Render(truncatePlain(verTag+" ", max(2, innerW-hdrLeftW-1)))
+		hdrGap := max(1, innerW-hdrLeftW-lipgloss.Width(hdrRight))
 		hdrLine = hdrLeft + strings.Repeat(" ", hdrGap) + hdrRight
 	}
 
-	divider := lipgloss.NewStyle().Foreground(pal.spotBorder).Render(" " + strings.Repeat("─", max(1, innerW-2)))
-	footer := " " + lipgloss.NewStyle().Foreground(pal.dim).Render(
+	divider := pal.stBorder.Render(" " + strings.Repeat("─", max(1, innerW-2)))
+	footer := " " + pal.stDim.Render(
 		truncatePlain(vs.HelpFooter, max(10, innerW-2)),
 	)
 
@@ -338,7 +341,7 @@ func renderHelpOverlay(s *app.State, width, height int, _ theme.Theme, pal rende
 		leftLines := renderHelpColumn(leftSections, leftW, 10, true, pal)
 		rightLines := renderHelpColumn(rightSections, rightW, 13, true, pal)
 		nRows := max(len(leftLines), len(rightLines))
-		div := lipgloss.NewStyle().Foreground(pal.spotBorder).Render(" │ ")
+		div := pal.stBorder.Render(" │ ")
 		for i := 0; i < nRows; i++ {
 			l := ""
 			if i < len(leftLines) {
@@ -377,13 +380,13 @@ func renderQueueOverlay(s *app.State, width, height int, th theme.Theme, pal ren
 	vs := s.Catalog().Views
 	start, end, boxW, _, _, _, _ := s.QueueModalWindow()
 	innerW := boxW - 4
-	title := lipgloss.NewStyle().Foreground(pal.spotAccent).Bold(true).Render(
+	title := pal.stAccentBold.Render(
 		i18n.Format(vs.QueueTitle, map[string]string{"n": strconv.Itoa(len(s.MPVPlaylist))}),
 	)
 	rows := []string{title, ""}
 
 	if len(s.MPVPlaylist) == 0 {
-		rows = append(rows, lipgloss.NewStyle().Foreground(pal.muted).Render(vs.QueueEmpty))
+		rows = append(rows, pal.stMuted.Render(vs.QueueEmpty))
 	} else {
 		for i := start; i < end; i++ {
 			it := s.MPVPlaylist[i]
@@ -403,18 +406,18 @@ func renderQueueOverlay(s *app.State, width, height int, th theme.Theme, pal ren
 				cursor = "▸ "
 			}
 			line := fmt.Sprintf("%s%s%d. %s", cursor, marker, i+1, name)
-			st := lipgloss.NewStyle().Foreground(pal.text)
+			st := pal.stText
 			if i == s.QueueIdx {
-				st = lipgloss.NewStyle().Foreground(pal.white).Bold(true)
+				st = pal.stWhiteBold
 			} else if it.Current {
-				st = lipgloss.NewStyle().Foreground(pal.spotAccent).Bold(true)
+				st = pal.stAccentBold
 			}
 			rows = append(rows, st.Render(truncatePlain(line, innerW)))
 		}
 	}
 
 	footer := vs.QueueFooter
-	rows = append(rows, "", lipgloss.NewStyle().Foreground(pal.dim).Render(truncatePlain(footer, innerW)))
+	rows = append(rows, "", pal.stDim.Render(truncatePlain(footer, innerW)))
 	modal := th.Toast.BorderForeground(pal.spotAccent).Width(boxW - 2).Render(strings.Join(rows, "\n"))
 	return lipgloss.Place(width, height, lipgloss.Center, lipgloss.Center, modal)
 }
@@ -500,11 +503,11 @@ func renderQueueSidePanel(s *app.State, _ theme.Theme, tr thumbs.Renderer, width
 	hdrTitleTxt := i18n.Format(vs.QueueSideTitle, map[string]string{"n": strconv.Itoa(total)})
 	closeTxt := "[✕]"
 	maxTitleW := max(6, innerW-runewidth.StringWidth(closeTxt)-2)
-	hdrTitle := lipgloss.NewStyle().Foreground(pal.spotAccent).Bold(true).Render(truncatePlain(hdrTitleTxt, maxTitleW))
-	closeBtn := lipgloss.NewStyle().Foreground(pal.muted).Bold(true).Render(closeTxt)
+	hdrTitle := pal.stAccentBold.Render(truncatePlain(hdrTitleTxt, maxTitleW))
+	closeBtn := pal.stMutedBold.Render(closeTxt)
 	hdrGap := max(1, innerW-lipgloss.Width(hdrTitle)-lipgloss.Width(closeBtn)-1)
 	hdrRow := hdrTitle + strings.Repeat(" ", hdrGap) + closeBtn + " "
-	divider := lipgloss.NewStyle().Foreground(pal.spotBorder).Render(" " + strings.Repeat("─", max(1, innerW-2)))
+	divider := pal.stBorder.Render(" " + strings.Repeat("─", max(1, innerW-2)))
 
 	lines := make([]string, 0, bodyH)
 	lines = append(lines, hdrRow, divider)
@@ -518,12 +521,14 @@ func renderQueueSidePanel(s *app.State, _ theme.Theme, tr thumbs.Renderer, width
 
 	var itemRows []string
 	if total == 0 {
-		emptyMsg := " " + lipgloss.NewStyle().Foreground(pal.muted).Render(truncatePlain(vs.QueueSideEmpty, max(4, contentW-2)))
+		emptyMsg := " " + pal.stMuted.Render(truncatePlain(vs.QueueSideEmpty, max(4, contentW-2)))
 		itemRows = append(itemRows, emptyMsg)
 	} else {
 		showCover := tr != nil && contentW >= 24
 		const coverW = 10
 		const coverH = 3
+		selRail := pal.stAccentBold.Render("▎")
+		curRail := pal.stGreenBold.Render("▎")
 
 		for i := start; i < end; i++ {
 			if len(itemRows) >= itemAreaH {
@@ -566,23 +571,23 @@ func renderQueueSidePanel(s *app.State, _ theme.Theme, tr thumbs.Renderer, width
 
 			rail := " "
 			if selected {
-				rail = lipgloss.NewStyle().Foreground(pal.spotAccent).Bold(true).Render("▎")
+				rail = selRail
 			} else if it.Current {
-				rail = lipgloss.NewStyle().Foreground(lipgloss.Color("#1DB954")).Bold(true).Render("▎")
+				rail = curRail
 			}
 
-			titleSt := lipgloss.NewStyle().Foreground(pal.text)
-			artistSt := lipgloss.NewStyle().Foreground(pal.muted)
-			metaSt := lipgloss.NewStyle().Foreground(pal.dim)
+			titleSt := pal.stText
+			artistSt := pal.stMuted
+			metaSt := pal.stDim
 			if it.Current {
-				titleSt = lipgloss.NewStyle().Foreground(pal.spotAccent).Bold(true)
-				metaSt = lipgloss.NewStyle().Foreground(lipgloss.Color("#1DB954")).Bold(true)
+				titleSt = pal.stAccentBold
+				metaSt = pal.stGreenBold
 			}
 			if selected {
-				titleSt = lipgloss.NewStyle().Foreground(pal.white).Bold(true)
-				artistSt = lipgloss.NewStyle().Foreground(pal.text)
+				titleSt = pal.stWhiteBold
+				artistSt = pal.stText
 				if !it.Current {
-					metaSt = lipgloss.NewStyle().Foreground(pal.spotAccent)
+					metaSt = pal.stAccent
 				}
 			}
 
@@ -631,8 +636,8 @@ func renderQueueSidePanel(s *app.State, _ theme.Theme, tr thumbs.Renderer, width
 		thumbH := max(1, itemAreaH*vis/max(1, total))
 		maxStart := max(1, total-vis)
 		thumbTop := min(itemAreaH-thumbH, start*(itemAreaH-thumbH)/maxStart)
-		trackGlyph := lipgloss.NewStyle().Foreground(pal.spotBorder).Render("│")
-		thumbGlyph := lipgloss.NewStyle().Foreground(pal.spotAccent).Bold(true).Render("┃")
+		trackGlyph := pal.stBorder.Render("│")
+		thumbGlyph := pal.stAccentBold.Render("┃")
 		for r := 0; r < itemAreaH; r++ {
 			row := truncateStyledLine(itemRows[r], contentW)
 			pad := max(0, contentW-lipgloss.Width(row))
@@ -664,10 +669,10 @@ func renderQueueSidePanel(s *app.State, _ theme.Theme, tr thumbs.Renderer, width
 			}
 		}
 	}
-	leftRendered := lipgloss.NewStyle().Foreground(pal.dim).Render(truncatePlain(footerLeft, availLeft))
+	leftRendered := pal.stDim.Render(truncatePlain(footerLeft, availLeft))
 	footer := " " + leftRendered
 	if footerRight != "" {
-		rightRendered := lipgloss.NewStyle().Foreground(pal.spotAccent).Bold(true).Render(footerRight)
+		rightRendered := pal.stAccentBold.Render(footerRight)
 		gap := max(1, innerW-2-lipgloss.Width(leftRendered)-lipgloss.Width(rightRendered))
 		footer = " " + leftRendered + strings.Repeat(" ", gap) + rightRendered
 	}
@@ -678,7 +683,7 @@ func renderQueueSidePanel(s *app.State, _ theme.Theme, tr thumbs.Renderer, width
 
 func renderChaptersOverlay(s *app.State, width, height int, th theme.Theme, pal renderPalette) string {
 	vs := s.Catalog().Views
-	title := lipgloss.NewStyle().Foreground(pal.spotAccent).Bold(true).Render(vs.ChaptersTitle)
+	title := pal.stAccentBold.Render(vs.ChaptersTitle)
 	rows := []string{title, ""}
 
 	start, end, boxW, _, _, _, _ := s.ChaptersModalWindow()
@@ -689,12 +694,12 @@ func renderChaptersOverlay(s *app.State, width, height int, th theme.Theme, pal 
 		label := fmt.Sprintf("  %s  %s", ts, ch.Title)
 		if i == s.ChapterIdx {
 			label = fmt.Sprintf("▶ %s  %s", ts, ch.Title)
-			rows = append(rows, lipgloss.NewStyle().Foreground(pal.white).Bold(true).Render(truncatePlain(label, innerW)))
+			rows = append(rows, pal.stWhiteBold.Render(truncatePlain(label, innerW)))
 		} else {
-			rows = append(rows, lipgloss.NewStyle().Foreground(pal.text).Render(truncatePlain(label, innerW)))
+			rows = append(rows, pal.stText.Render(truncatePlain(label, innerW)))
 		}
 	}
-	rows = append(rows, "", lipgloss.NewStyle().Foreground(pal.dim).Render(vs.ChaptersFooter))
+	rows = append(rows, "", pal.stDim.Render(vs.ChaptersFooter))
 	modal := th.Toast.BorderForeground(pal.spotAccent).Width(boxW - 2).Render(strings.Join(rows, "\n"))
 	return lipgloss.Place(width, height, lipgloss.Center, lipgloss.Center, modal)
 }
@@ -703,8 +708,9 @@ func renderSearchFiltersOverlay(s *app.State, width, height int, th theme.Theme,
 	vs := s.Catalog().Views
 	_, _, boxW, _ := s.SearchFiltersModalBounds()
 	innerW := max(16, boxW-4)
-	title := lipgloss.NewStyle().Foreground(pal.spotAccent).Bold(true).Render(vs.FilterModalTitle)
+	title := pal.stAccentBold.Render(vs.FilterModalTitle)
 	rows := []string{title, ""}
+	selStyle := pal.stWhiteSurfB.Width(innerW)
 
 	opts := s.SearchFilterOptionLabels()
 	for i, pair := range opts {
@@ -722,9 +728,9 @@ func renderSearchFiltersOverlay(s *app.State, width, height int, th theme.Theme,
 		gap := max(1, innerW-lblW-valW)
 		if sel {
 			line := prefix + pair[0] + strings.Repeat(" ", gap) + valTxt
-			rows = append(rows, lipgloss.NewStyle().Foreground(pal.white).Background(pal.surf).Bold(true).Width(innerW).Render(truncatePlain(line, innerW)))
+			rows = append(rows, selStyle.Render(truncatePlain(line, innerW)))
 		} else {
-			line := lipgloss.NewStyle().Foreground(pal.text).Render(prefix+pair[0]) + strings.Repeat(" ", gap) + lipgloss.NewStyle().Foreground(pal.ctrlBtn).Render(valTxt)
+			line := pal.stText.Render(prefix+pair[0]) + strings.Repeat(" ", gap) + pal.stCtrlBtn.Render(valTxt)
 			rows = append(rows, truncateStyledLine(line, innerW))
 		}
 	}
@@ -739,13 +745,15 @@ func renderSearchFiltersOverlay(s *app.State, width, height int, th theme.Theme,
 		}
 		txt := prefix + label + " ]"
 		if sel {
-			rows = append(rows, lipgloss.NewStyle().Foreground(pal.white).Background(pal.surf).Bold(true).Width(innerW).Render(truncatePlain(txt, innerW)))
+			rows = append(rows, selStyle.Render(truncatePlain(txt, innerW)))
+		} else if bi == 0 {
+			rows = append(rows, pal.stAccentBold.Render(truncatePlain(txt, innerW)))
 		} else {
-			rows = append(rows, lipgloss.NewStyle().Foreground(pal.spotAccent).Bold(bi == 0).Render(truncatePlain(txt, innerW)))
+			rows = append(rows, pal.stAccent.Render(truncatePlain(txt, innerW)))
 		}
 	}
 
-	rows = append(rows, "", lipgloss.NewStyle().Foreground(pal.dim).Render(truncatePlain(vs.FilterModalFooter, innerW)))
+	rows = append(rows, "", pal.stDim.Render(truncatePlain(vs.FilterModalFooter, innerW)))
 	modal := th.Toast.BorderForeground(pal.spotAccent).Width(boxW - 2).Render(strings.Join(rows, "\n"))
 	return lipgloss.Place(width, height, lipgloss.Center, lipgloss.Center, modal)
 }
@@ -754,15 +762,16 @@ func renderPlaylistModal(s *app.State, width, height int, th theme.Theme, pal re
 	vs := s.Catalog().Views
 	_, _, boxW, _, _ := s.PlaylistModalBounds()
 	innerW := max(16, boxW-4)
-	title := lipgloss.NewStyle().Foreground(pal.spotAccent).Bold(true).Render(vs.PlaylistModalTitle)
+	title := pal.stAccentBold.Render(vs.PlaylistModalTitle)
 	rows := []string{title, ""}
+	selStyle := pal.stWhiteSurfB.Width(innerW)
 
 	if s.PlaylistCreating {
 		rows = append(rows,
-			lipgloss.NewStyle().Foreground(pal.text).Render(truncatePlain(vs.PlaylistModalPrompt, innerW)),
-			lipgloss.NewStyle().Foreground(pal.white).Background(pal.surf).Bold(true).Width(innerW).Render(truncatePlain(" "+s.PlaylistNewName+"█", innerW)),
+			pal.stText.Render(truncatePlain(vs.PlaylistModalPrompt, innerW)),
+			selStyle.Render(truncatePlain(" "+s.PlaylistNewName+"█", innerW)),
 			"",
-			lipgloss.NewStyle().Foreground(pal.dim).Render(truncatePlain(vs.PlaylistModalFooter, innerW)),
+			pal.stDim.Render(truncatePlain(vs.PlaylistModalFooter, innerW)),
 		)
 		modal := th.Toast.BorderForeground(pal.spotAccent).Width(boxW - 2).Render(strings.Join(rows, "\n"))
 		return lipgloss.Place(width, height, lipgloss.Center, lipgloss.Center, modal)
@@ -795,15 +804,15 @@ func renderPlaylistModal(s *app.State, width, height int, th theme.Theme, pal re
 			line = prefix + vs.PlaylistModalCreate
 		}
 		if sel {
-			rows = append(rows, lipgloss.NewStyle().Foreground(pal.white).Background(pal.surf).Bold(true).Width(innerW).Render(truncatePlain(line, innerW)))
+			rows = append(rows, selStyle.Render(truncatePlain(line, innerW)))
 		} else if i == len(s.PlaylistModalItems) {
-			rows = append(rows, lipgloss.NewStyle().Foreground(pal.ctrlBtn).Bold(true).Render(truncatePlain(line, innerW)))
+			rows = append(rows, pal.stCtrlBtnBold.Render(truncatePlain(line, innerW)))
 		} else {
-			rows = append(rows, lipgloss.NewStyle().Foreground(pal.text).Render(truncatePlain(line, innerW)))
+			rows = append(rows, pal.stText.Render(truncatePlain(line, innerW)))
 		}
 	}
 
-	rows = append(rows, "", lipgloss.NewStyle().Foreground(pal.dim).Render(truncatePlain(vs.PlaylistModalFooter, innerW)))
+	rows = append(rows, "", pal.stDim.Render(truncatePlain(vs.PlaylistModalFooter, innerW)))
 	modal := th.Toast.BorderForeground(pal.spotAccent).Width(boxW - 2).Render(strings.Join(rows, "\n"))
 	return lipgloss.Place(width, height, lipgloss.Center, lipgloss.Center, modal)
 }
@@ -812,18 +821,19 @@ func renderPaletteOverlay(s *app.State, width, height int, th theme.Theme, pal r
 	vs := s.Catalog().Views
 	_, _, boxW, _, _ := s.PaletteModalBounds()
 	innerW := max(20, boxW-4)
-	title := lipgloss.NewStyle().Foreground(pal.spotAccent).Bold(true).Render(truncatePlain(vs.PaletteTitle, innerW))
+	title := pal.stAccentBold.Render(truncatePlain(vs.PaletteTitle, innerW))
+	selStyle := pal.stWhiteSurfB.Width(innerW)
 
 	inputText := "> " + s.PaletteQuery + "█"
 	if strings.TrimSpace(s.PaletteQuery) == "" {
 		inputText = "> █  " + vs.PalettePlaceholder
 	}
-	inputLine := lipgloss.NewStyle().Foreground(pal.white).Background(pal.surf).Bold(true).Width(innerW).Render(truncatePlain(inputText, innerW))
+	inputLine := selStyle.Render(truncatePlain(inputText, innerW))
 	rows := []string{title, inputLine, ""}
 
 	cmds := s.FilteredPaletteCommands()
 	if len(cmds) == 0 {
-		rows = append(rows, lipgloss.NewStyle().Foreground(pal.muted).Render(truncatePlain(vs.PaletteEmpty, innerW)))
+		rows = append(rows, pal.stMuted.Render(truncatePlain(vs.PaletteEmpty, innerW)))
 	} else {
 		maxVis := min(10, len(cmds))
 		start := 0
@@ -844,16 +854,16 @@ func renderPaletteOverlay(s *app.State, width, height int, th theme.Theme, pal r
 			gap := max(1, innerW-runewidth.StringWidth(prefix+lbl)-runewidth.StringWidth(shortcut))
 			if sel {
 				line := prefix + lbl + strings.Repeat(" ", gap) + shortcut
-				rows = append(rows, lipgloss.NewStyle().Foreground(pal.white).Background(pal.surf).Bold(true).Width(innerW).Render(truncatePlain(line, innerW)))
+				rows = append(rows, selStyle.Render(truncatePlain(line, innerW)))
 			} else {
-				left := lipgloss.NewStyle().Foreground(pal.text).Render(prefix + lbl)
-				right := lipgloss.NewStyle().Foreground(pal.spotAccent).Bold(true).Render(shortcut)
+				left := pal.stText.Render(prefix + lbl)
+				right := pal.stAccentBold.Render(shortcut)
 				rows = append(rows, truncateStyledLine(left+strings.Repeat(" ", gap)+right, innerW))
 			}
 		}
 	}
 
-	rows = append(rows, "", lipgloss.NewStyle().Foreground(pal.dim).Render(truncatePlain(vs.PaletteFooter, innerW)))
+	rows = append(rows, "", pal.stDim.Render(truncatePlain(vs.PaletteFooter, innerW)))
 	modal := th.Toast.BorderForeground(pal.spotAccent).Width(boxW - 2).Render(strings.Join(rows, "\n"))
 	return lipgloss.Place(width, height, lipgloss.Center, lipgloss.Center, modal)
 }

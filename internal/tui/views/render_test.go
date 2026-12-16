@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"unicode/utf8"
 
@@ -1684,4 +1685,67 @@ func TestRenderQualityOverlayLocalizedAndCleanQueueUTF8(t *testing.T) {
 			t.Fatalf("cleanQueueSongAndArtist(%q, %q) song = %q, want %q", tc.rawTitle, tc.rawArtist, song, tc.wantSong)
 		}
 	}
+}
+
+func TestResolveRenderPaletteCacheAndPrecompiledStyles(t *testing.T) {
+	cases := []struct {
+		name      string
+		themeName string
+		noColor   string
+	}{
+		{name: "default_youtube_dark", themeName: "youtube-dark", noColor: ""},
+		{name: "custom_catppuccin", themeName: "catppuccin", noColor: ""},
+		{name: "no_color_enabled", themeName: "youtube-dark", noColor: "1"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("NO_COLOR", tc.noColor)
+			pal := resolveRenderPalette(tc.themeName)
+			pal2 := resolveRenderPalette(tc.themeName)
+
+			checks := []struct {
+				label string
+				got   string
+				want  string
+			}{
+				{"stBorder", pal.stBorder.Render("│"), lipgloss.NewStyle().Foreground(pal.spotBorder).Render("│")},
+				{"stBorderFocus", pal.stBorderFocus.Render("│"), lipgloss.NewStyle().Foreground(pal.spotAccent).Bold(true).Render("│")},
+				{"stTitle", pal.stTitle.Render("Title"), lipgloss.NewStyle().Foreground(pal.spotTitle).Render("Title")},
+				{"stTitleFocus", pal.stTitleFocus.Render("Title"), lipgloss.NewStyle().Foreground(pal.spotAccent).Bold(true).Render("Title")},
+				{"stWhite", pal.stWhite.Render("W"), lipgloss.NewStyle().Foreground(pal.white).Render("W")},
+				{"stWhiteBold", pal.stWhiteBold.Render("W"), lipgloss.NewStyle().Foreground(pal.white).Bold(true).Render("W")},
+				{"stText", pal.stText.Render("T"), lipgloss.NewStyle().Foreground(pal.text).Render("T")},
+				{"stMuted", pal.stMuted.Render("M"), lipgloss.NewStyle().Foreground(pal.muted).Render("M")},
+				{"stDim", pal.stDim.Render("D"), lipgloss.NewStyle().Foreground(pal.dim).Render("D")},
+				{"stAccent", pal.stAccent.Render("A"), lipgloss.NewStyle().Foreground(pal.spotAccent).Render("A")},
+				{"stAccentBold", pal.stAccentBold.Render("A"), lipgloss.NewStyle().Foreground(pal.spotAccent).Bold(true).Render("A")},
+				{"stRedBold", pal.stRedBold.Render("R"), lipgloss.NewStyle().Foreground(pal.red).Bold(true).Render("R")},
+				{"stYellowBold", pal.stYellowBold.Render("Y"), lipgloss.NewStyle().Foreground(pal.yellow).Bold(true).Render("Y")},
+				{"stCtrlBtn", pal.stCtrlBtn.Render("C"), lipgloss.NewStyle().Foreground(pal.ctrlBtn).Render("C")},
+				{"cached_repeat", pal2.stAccentBold.Render("A"), pal.stAccentBold.Render("A")},
+			}
+			for _, ck := range checks {
+				if ck.got != ck.want {
+					t.Errorf("%s: got %q, want %q", ck.label, ck.got, ck.want)
+				}
+			}
+		})
+	}
+
+	t.Run("concurrent_access", func(t *testing.T) {
+		themes := []string{"", "youtube-dark", "catppuccin", "gruvbox", "terminal"}
+		var wg sync.WaitGroup
+		for i := 0; i < 8; i++ {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				for j := 0; j < 20; j++ {
+					p := resolveRenderPalette(themes[(id+j)%len(themes)])
+					_ = p.stAccentBold.Render("ok")
+				}
+			}(i)
+		}
+		wg.Wait()
+	})
 }
