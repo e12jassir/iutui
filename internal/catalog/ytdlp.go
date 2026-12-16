@@ -130,14 +130,22 @@ type YTDLPCatalog struct {
 	BrowseEndpoint   string
 	HTTPClient       *http.Client
 
-	searchMu        sync.RWMutex
-	searchCache     map[string]searchCacheEntry
-	feedMu          sync.Mutex
-	feedGeneration  map[model.Tab]uint64
-	cfgMu           sync.RWMutex
-	cacheDisabled   bool
-	musicEndpoint   string
-	musicHTTPClient *http.Client
+	searchMu         sync.RWMutex
+	searchCache      map[string]searchCacheEntry
+	feedMu           sync.Mutex
+	feedGeneration   map[model.Tab]uint64
+	cfgMu            sync.RWMutex
+	cacheDisabled    bool
+	musicEndpoint    string
+	musicHTTPClient  *http.Client
+	homeEndpoint     string
+	subsEndpoint     string
+	homeHTTPClient   *http.Client
+	homeSessionMu    sync.Mutex
+	homeSession      homeAuthSession
+	accountSession   youtubeAccountSession
+	homeChips        []HomeChip
+	homeChipsAuthKey string
 
 	wg sync.WaitGroup
 }
@@ -235,14 +243,37 @@ func (c *YTDLPCatalog) cacheTTLConfig() (time.Duration, bool) {
 	return ttl, disabled
 }
 
-// SetCookieJar updates the cookie jar path used for authenticated feed and channel requests.
+// SetCookieJar updates the cookie jar path used for authenticated feed and channel requests,
+// clearing cached account/home sessions and filter chips and bumping feed generations.
 func (c *YTDLPCatalog) SetCookieJar(path string) {
 	if c == nil {
 		return
 	}
+	trimmed := strings.TrimSpace(path)
+
 	c.cfgMu.Lock()
-	c.CookieJarPath = strings.TrimSpace(path)
+	c.CookieJarPath = trimmed
 	c.cfgMu.Unlock()
+
+	c.homeSessionMu.Lock()
+	c.accountSession = youtubeAccountSession{}
+	c.homeSession = homeAuthSession{}
+	c.homeChips = nil
+	c.homeChipsAuthKey = ""
+	c.homeSessionMu.Unlock()
+
+	if chipsPath := c.cacheFilePath(homeChipsCacheFile); chipsPath != "" {
+		_ = os.Remove(chipsPath)
+	}
+
+	c.feedMu.Lock()
+	if c.feedGeneration == nil {
+		c.feedGeneration = make(map[model.Tab]uint64)
+	}
+	c.feedGeneration[model.TabHome]++
+	c.feedGeneration[model.TabMusic]++
+	c.feedGeneration[model.TabSubscriptions]++
+	c.feedMu.Unlock()
 }
 
 // CookieJar returns the configured cookie jar path in a thread-safe manner.
@@ -395,8 +426,30 @@ func (c *YTDLPCatalog) Feed(ctx context.Context, tab model.Tab) ([]model.Video, 
 
 	cachePath := c.cacheFilePath(cacheFile)
 	ttl, cacheDisabled := c.cacheTTLConfig()
+	wantAuthKey := guestHomeAuthKey
+	if tab == model.TabHome {
+		wantAuthKey = c.currentHomeAuthKey()
+	}
 	if cachePath != "" && !cacheDisabled {
-		if videos, modTime, err := readCacheFile(cachePath); err == nil && len(videos) > 0 {
+		var (
+			videos   []model.Video
+			modTime  time.Time
+			cacheHit bool
+		)
+		if tab == model.TabHome {
+			if env, mtime, err := readHomeCacheFile(cachePath); err == nil && len(env.Videos) > 0 && (env.isLegacy || env.AuthKey == wantAuthKey) {
+				c.restoreWarmHomeCache(env, mtime)
+				videos = env.Videos
+				modTime = mtime
+				cacheHit = true
+			}
+		} else if cached, mtime, err := readCacheFile(cachePath); err == nil && len(cached) > 0 {
+			videos = cached
+			modTime = mtime
+			cacheHit = true
+		}
+
+		if cacheHit {
 			c.applyCachedMeta(videos)
 			if ttl > 0 && time.Since(modTime) <= ttl {
 				return videos, nil
@@ -409,9 +462,20 @@ func (c *YTDLPCatalog) Feed(ctx context.Context, tab model.Tab) ([]model.Video, 
 				defer cancel()
 				if fresh, err := c.fetchTabVideos(bgCtx, tab, target); err == nil && len(fresh) > 0 {
 					if _, bgDisabled := c.cacheTTLConfig(); !bgDisabled {
+						if tab == model.TabHome && c.currentHomeAuthKey() != wantAuthKey {
+							return
+						}
+						env := homeCacheEnvelope{}
+						if tab == model.TabHome {
+							env = c.buildHomeCacheEnvelope(fresh)
+						}
 						c.feedMu.Lock()
 						if c.feedGeneration[tab] == generation {
-							_ = writeCacheFile(cachePath, fresh)
+							if tab == model.TabHome {
+								_ = writeHomeCacheFile(cachePath, env)
+							} else {
+								_ = writeCacheFile(cachePath, fresh)
+							}
 						}
 						c.feedMu.Unlock()
 					}
@@ -427,9 +491,17 @@ func (c *YTDLPCatalog) Feed(ctx context.Context, tab model.Tab) ([]model.Video, 
 	}
 	c.applyCachedMeta(videos)
 	if cachePath != "" && !cacheDisabled && len(videos) > 0 {
+		var env homeCacheEnvelope
+		if tab == model.TabHome {
+			env = c.buildHomeCacheEnvelope(videos)
+		}
 		c.feedMu.Lock()
 		if c.feedGeneration[tab] == generation {
-			_ = writeCacheFile(cachePath, videos)
+			if tab == model.TabHome {
+				_ = writeHomeCacheFile(cachePath, env)
+			} else {
+				_ = writeCacheFile(cachePath, videos)
+			}
 		}
 		c.feedMu.Unlock()
 	}
@@ -464,9 +536,17 @@ func (c *YTDLPCatalog) RefreshFeed(ctx context.Context, tab model.Tab) ([]model.
 	cachePath := c.cacheFilePath(cacheFile)
 	_, cacheDisabled := c.cacheTTLConfig()
 	if cachePath != "" && !cacheDisabled && len(videos) > 0 {
+		var env homeCacheEnvelope
+		if tab == model.TabHome {
+			env = c.buildHomeCacheEnvelope(videos)
+		}
 		c.feedMu.Lock()
 		if c.feedGeneration[tab] == generation {
-			_ = writeCacheFile(cachePath, videos)
+			if tab == model.TabHome {
+				_ = writeHomeCacheFile(cachePath, env)
+			} else {
+				_ = writeCacheFile(cachePath, videos)
+			}
 		}
 		c.feedMu.Unlock()
 	}
@@ -753,7 +833,7 @@ func (c *YTDLPCatalog) fetchTarget(ctx context.Context, target string) ([]model.
 	if extra := c.extraArgs(); len(extra) > 0 {
 		args = append(args, extra...)
 	}
-	args = append(args, target)
+	args = append(args, "--", target)
 
 	out, err := c.runYTDLP(ctx, args...)
 	if err != nil {
@@ -822,6 +902,30 @@ const (
 // fetchTabVideos fetches target for tab and falls back to public discovery
 // when logged-out TabHome or TabMusic returns zero videos without error.
 func (c *YTDLPCatalog) fetchTabVideos(ctx context.Context, tab model.Tab, target string) ([]model.Video, error) {
+	if tab == model.TabHome && c.cookieJarPath() != "" {
+		videos, loggedOut, homeErr := c.fetchYouTubeAuthHome(ctx)
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if homeErr == nil && len(videos) > 0 {
+			return videos, nil
+		}
+		if loggedOut {
+			c.notifyCookiesStale()
+		}
+	}
+	if tab == model.TabSubscriptions && c.cookieJarPath() != "" {
+		videos, loggedOut, subsErr := c.fetchYouTubeAuthSubscriptions(ctx)
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if subsErr == nil && len(videos) > 0 {
+			return videos, nil
+		}
+		if loggedOut {
+			c.notifyCookiesStale()
+		}
+	}
 	if tab == model.TabMusic && c.cookieJarPath() != "" {
 		videos, loggedOut, musicErr := c.fetchYTMusicHome(ctx)
 		if ctx.Err() != nil {
@@ -867,29 +971,67 @@ func ytdlpTabTarget(tab model.Tab) (cacheFile, target string, ok bool) {
 	}
 }
 
-func readCacheFile(path string) ([]model.Video, time.Time, error) {
+func readHomeCacheFile(path string) (homeCacheEnvelope, time.Time, error) {
 	info, err := os.Stat(path)
 	if err != nil {
-		return nil, time.Time{}, err
+		return homeCacheEnvelope{}, time.Time{}, err
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
+		return homeCacheEnvelope{}, time.Time{}, err
+	}
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 {
+		return homeCacheEnvelope{}, time.Time{}, errors.New("empty cache file")
+	}
+	if trimmed[0] == '[' {
+		var videos []model.Video
+		if err := json.Unmarshal(trimmed, &videos); err != nil {
+			return homeCacheEnvelope{}, time.Time{}, err
+		}
+		return homeCacheEnvelope{Videos: videos, isLegacy: true}, info.ModTime(), nil
+	}
+	var env homeCacheEnvelope
+	if err := json.Unmarshal(trimmed, &env); err != nil {
+		return homeCacheEnvelope{}, time.Time{}, err
+	}
+	return env, info.ModTime(), nil
+}
+
+func readCacheFile(path string) ([]model.Video, time.Time, error) {
+	env, modTime, err := readHomeCacheFile(path)
+	if err != nil {
 		return nil, time.Time{}, err
 	}
-	var videos []model.Video
-	if err := json.Unmarshal(data, &videos); err != nil {
-		return nil, time.Time{}, err
+	return env.Videos, modTime, nil
+}
+
+func (c *YTDLPCatalog) writeTabCacheFile(tab model.Tab, path string, videos []model.Video) error {
+	if tab == model.TabHome {
+		return writeHomeCacheFile(path, c.buildHomeCacheEnvelope(videos))
 	}
-	return videos, info.ModTime(), nil
+	return writeCacheFile(path, videos)
+}
+
+func writeHomeCacheFile(path string, env homeCacheEnvelope) error {
+	data, err := json.Marshal(env)
+	if err != nil {
+		return err
+	}
+	return writeAtomicCacheBytes(path, data)
 }
 
 func writeCacheFile(path string, videos []model.Video) error {
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
-	}
 	data, err := json.Marshal(videos)
 	if err != nil {
+		return err
+	}
+	return writeAtomicCacheBytes(path, data)
+}
+
+func writeAtomicCacheBytes(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
 	tmp, err := os.CreateTemp(dir, ".ytdlp-cache-*.tmp")

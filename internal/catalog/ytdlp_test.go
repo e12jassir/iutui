@@ -507,8 +507,8 @@ func TestYTDLPCatalog_FetchArgs(t *testing.T) {
 			} else if slices.Contains(args, "-f") {
 				t.Errorf("args %v unexpectedly contains -f", args)
 			}
-			if len(args) == 0 || args[len(args)-1] != tc.wantTarget {
-				t.Errorf("args %v last arg = %q, want %q", args, lastArg(args), tc.wantTarget)
+			if len(args) < 2 || args[len(args)-2] != "--" || args[len(args)-1] != tc.wantTarget {
+				t.Errorf("args %v tail = %v, want [-- %q]", args, args[max(0, len(args)-2):], tc.wantTarget)
 			}
 		})
 	}

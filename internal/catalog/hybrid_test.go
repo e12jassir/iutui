@@ -965,7 +965,7 @@ func TestResolveChannelReference(t *testing.T) {
 				t.Fatalf("ResolveChannelReference(%q) = (%q, %q), want (UCsodaStereo111111111111, Soda Stereo)", tc.raw, cid, label)
 			}
 			args := readRecordedArgs(t, argsFile)
-			wantFlags := []string{"--no-warnings", "--playlist-items", "1", "--flat-playlist", "--dump-single-json", tc.wantURL}
+			wantFlags := []string{"--no-warnings", "--playlist-items", "1", "--flat-playlist", "--dump-single-json", "--", tc.wantURL}
 			if !slices.Equal(args, wantFlags) {
 				t.Fatalf("ResolveChannelReference(%q) args = %v, want %v", tc.raw, args, wantFlags)
 			}

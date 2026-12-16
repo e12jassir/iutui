@@ -87,7 +87,7 @@ func fetchChannelVideos(
 		args = append(args, extraArgs...)
 	}
 
-	args = append(args, target)
+	args = append(args, "--", target)
 
 	runner := &YTDLPCatalog{BinPath: bin}
 	out, err := runner.runYTDLP(ctx, args...)
@@ -156,6 +156,7 @@ func ResolveChannelReference(ctx context.Context, ytdlpBin, rawRef string) (chan
 		"--playlist-items", "1",
 		"--flat-playlist",
 		"--dump-single-json",
+		"--",
 		channelURL,
 	}
 

@@ -107,7 +107,7 @@ func (c *YTDLPCatalog) fetchYTMusicHome(ctx context.Context) (videos []model.Vid
 		return nil, false, nil
 	}
 
-	cookieHeader, sapisid, ok := parseYouTubeCookies(jar)
+	auth, ok := parseYouTubeAuthCookies(jar)
 	if !ok {
 		return nil, false, nil
 	}
@@ -117,12 +117,15 @@ func (c *YTDLPCatalog) fetchYTMusicHome(ctx context.Context) (videos []model.Vid
 	client := c.musicHTTPClient
 	c.cfgMu.RUnlock()
 
+	isCustomEndpoint := endpoint != "" && endpoint != defaultYTMusicBrowseURL
 	if endpoint == "" {
 		endpoint = defaultYTMusicBrowseURL
 	}
 	if client == nil {
 		client = &http.Client{Timeout: 12 * time.Second}
 	}
+
+	acct := c.resolveAccountSession(ctx, auth, isCustomEndpoint)
 
 	payload := []byte(`{"context":{"client":{"clientName":"WEB_REMIX","clientVersion":"` + defaultYTMusicClientVersion + `"}},"browseId":"FEmusic_home"}`)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
@@ -134,11 +137,14 @@ func (c *YTDLPCatalog) fetchYTMusicHome(ctx context.Context) (videos []model.Vid
 	req.Header.Set("Origin", defaultYTMusicOrigin)
 	req.Header.Set("Referer", defaultYTMusicOrigin+"/")
 	req.Header.Set("X-Origin", defaultYTMusicOrigin)
-	req.Header.Set("X-Goog-AuthUser", "0")
+	req.Header.Set("X-Goog-AuthUser", acct.sessionIndex)
+	if acct.delegatedID != "" {
+		req.Header.Set("X-Goog-PageId", acct.delegatedID)
+	}
 	req.Header.Set("X-YouTube-Client-Name", "67")
 	req.Header.Set("X-YouTube-Client-Version", defaultYTMusicClientVersion)
-	req.Header.Set("Authorization", buildSAPISIDHash(time.Now().Unix(), sapisid, defaultYTMusicOrigin))
-	req.Header.Set("Cookie", cookieHeader)
+	req.Header.Set("Authorization", buildYouTubeSAPISIDAuth(time.Now().Unix(), auth, defaultYTMusicOrigin))
+	req.Header.Set("Cookie", auth.header)
 
 	resp, err := client.Do(req)
 	if err != nil {

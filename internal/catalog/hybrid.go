@@ -114,7 +114,26 @@ func (h *HybridCatalog) loadFeed(ctx context.Context, tab model.Tab, refresh boo
 	return h.fallbackBashFeed(ctx, tab, refresh, directErr)
 }
 
+// HasValidAuthCookies reports whether cookie-authenticated YouTube requests are
+// enabled and backed by a cookie jar with valid SAPISID authentication cookies.
+func (h *HybridCatalog) HasValidAuthCookies() bool {
+	return h != nil && !h.disableCookieAuthSubs() && h.Direct != nil && h.Direct.HasValidAuthCookies()
+}
+
 func (h *HybridCatalog) homeFeed(ctx context.Context, refresh bool) ([]model.Video, error) {
+	// Priority 1: When authenticated YouTube cookies are active (and not disabled in Settings),
+	// sync the user's real YouTube Home feed (tech, gaming, subscriptions, true YT algorithm)
+	// instead of overriding Home with local iutui music history.
+	if h.HasValidAuthCookies() {
+		rawVideos, err := h.directFeed(ctx, model.TabHome, refresh)
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if err == nil && len(rawVideos) > 0 {
+			return rawVideos, nil
+		}
+	}
+
 	offset := 0
 	if refresh {
 		offset = int(h.homeRotation.Add(1))
@@ -174,8 +193,8 @@ func (h *HybridCatalog) buildSmartHome(ctx context.Context, refresh bool, seedOf
 		}
 		feedSize = h.Direct.FeedSizeLimit()
 		if cacheDir != "" {
-			if cachedDirect, _, readErr := readCacheFile(filepath.Join(cacheDir, "feed_home.json")); readErr == nil && len(cachedDirect) > 0 {
-				extra = filterCleanHomeVideos(cachedDirect)
+			if env, _, readErr := readHomeCacheFile(filepath.Join(cacheDir, "feed_home.json")); readErr == nil && len(env.Videos) > 0 && (env.isLegacy || env.AuthKey == "" || env.AuthKey == guestHomeAuthKey) {
+				extra = filterCleanHomeVideos(env.Videos)
 			}
 		}
 	}
@@ -223,6 +242,21 @@ func (h *HybridCatalog) FeedMore(ctx context.Context, tab model.Tab, excludeIDs 
 	}
 	switch tab {
 	case model.TabHome:
+		if h.HasValidAuthCookies() {
+			more, authHandled, err := h.Direct.feedMoreAuthHome(ctx, ex)
+			if err != nil {
+				return nil, err
+			}
+			if authHandled {
+				if len(more) > 0 {
+					h.Direct.applyCachedMeta(more)
+				}
+				return more, nil
+			}
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+		}
 		offset := int(h.homeRotation.Add(1))
 		videos, handled, err := h.buildSmartHome(ctx, true, offset, ex)
 		if err != nil {
@@ -474,6 +508,22 @@ func hasValidCookieFile(path string) bool {
 	}
 	info, err := os.Stat(p)
 	return err == nil && !info.IsDir() && info.Size() > 0
+}
+
+// HomeChips returns dynamic YouTube Home filter chips when authenticated Home is active.
+func (h *HybridCatalog) HomeChips() []HomeChip {
+	if !h.HasValidAuthCookies() {
+		return nil
+	}
+	return h.Direct.HomeChips()
+}
+
+// FeedByChip fetches a filtered YouTube Home page for a dynamic chip continuation token.
+func (h *HybridCatalog) FeedByChip(ctx context.Context, token string) ([]model.Video, error) {
+	if h == nil || h.Direct == nil || h.disableCookieAuthSubs() {
+		return nil, nil
+	}
+	return h.Direct.FeedByChip(ctx, token)
 }
 
 // Search queries YouTube directly via yt-dlp (~2s) and falls back to BashCatalog only if it yields results.

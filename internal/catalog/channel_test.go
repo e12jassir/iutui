@@ -164,8 +164,8 @@ func TestFetchChannelVideos_TargetAndArgs(t *testing.T) {
 			} else if slices.Contains(args, "--cookies") {
 				t.Errorf("args %v unexpectedly contains --cookies", args)
 			}
-			if gotTarget := lastArg(args); gotTarget != tc.wantTarget {
-				t.Errorf("last arg = %q, want %q (all args: %v)", gotTarget, tc.wantTarget, args)
+			if len(args) < 2 || args[len(args)-2] != "--" || lastArg(args) != tc.wantTarget {
+				t.Errorf("tail args = %v, want [-- %q] (all args: %v)", args[max(0, len(args)-2):], tc.wantTarget, args)
 			}
 		})
 	}
