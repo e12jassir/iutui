@@ -191,15 +191,14 @@ func (c *IPCClient) ensureAudibleGain() {
 	if c.fadeDuration <= 0 {
 		return
 	}
-	if c.pendingFadeIn.Swap(false) {
-		fseq, fctx := c.beginFade()
-		c.spawnFadeIn(fctx, fseq, c.fadeInDuration())
+	c.fadeMu.Lock()
+	outFading := c.endFadeTrack != ""
+	needRestore := !c.fadingIn && !outFading && c.fadeGain < -0.5
+	c.fadeMu.Unlock()
+	if outFading {
 		return
 	}
-	c.fadeMu.Lock()
-	needRestore := !c.fadingIn && c.endFadeTrack == "" && c.fadeGain < -0.5
-	c.fadeMu.Unlock()
-	if needRestore {
+	if c.pendingFadeIn.Swap(false) || needRestore {
 		fseq, fctx := c.beginFade()
 		c.spawnFadeIn(fctx, fseq, c.fadeInDuration())
 	}

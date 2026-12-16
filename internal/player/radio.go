@@ -512,6 +512,8 @@ func WithRadioYouTubeBaseURL(baseURL string) RadioClientOption {
 }
 
 // WithRadioCookiesPath sets a Netscape cookies.txt path for SAPISIDHASH auth.
+// Passing an empty path explicitly disables cookie authentication without falling
+// back to the ambient cache cookies.txt file.
 func WithRadioCookiesPath(path string) RadioClientOption {
 	return func(c *RadioClient) {
 		c.SetCookiesPath(path)
@@ -522,11 +524,12 @@ func WithRadioCookiesPath(path string) RadioClientOption {
 // endpoint in pure Go, falling back to standard YouTube RD<id> when a seed
 // video is non-music UGC or Music rejects the seed.
 type RadioClient struct {
-	http        *http.Client
-	ytmBaseURL  string
-	ytBaseURL   string
-	mu          sync.RWMutex
-	cookiesPath string
+	http            *http.Client
+	ytmBaseURL      string
+	ytBaseURL       string
+	mu              sync.RWMutex
+	cookiesPath     string
+	cookiesExplicit bool
 }
 
 // NewRadioClient creates a configured RadioClient.
@@ -540,7 +543,9 @@ func NewRadioClient(opts ...RadioClientOption) *RadioClient {
 		c.cookiesPath = filepath.Join(cacheDir, "cookies.txt")
 	}
 	for _, opt := range opts {
-		opt(c)
+		if opt != nil {
+			opt(c)
+		}
 	}
 	return c
 }
@@ -552,7 +557,17 @@ func (c *RadioClient) SetCookiesPath(path string) {
 	}
 	c.mu.Lock()
 	c.cookiesPath = strings.TrimSpace(path)
+	c.cookiesExplicit = true
 	c.mu.Unlock()
+}
+
+func (c *RadioClient) hasExplicitCookies() bool {
+	if c == nil {
+		return false
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.cookiesExplicit
 }
 
 func (c *RadioClient) getCookiesPath() string {

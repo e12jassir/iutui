@@ -513,3 +513,59 @@ func TestRadioClient_DefaultCacheCookiesAndConcurrentSetCookiesPath(t *testing.T
 		t.Fatal("expected SetCookiesPath to supply SAPISID cookies to FetchRadio")
 	}
 }
+
+func TestRadioClient_ExplicitEmptyCookiesDisablesDefaultCacheFallback(t *testing.T) {
+	cacheHome := t.TempDir()
+	t.Setenv("XDG_CACHE_HOME", cacheHome)
+
+	defaultCookieDir := filepath.Join(cacheHome, "iutui")
+	if err := os.MkdirAll(defaultCookieDir, 0o700); err != nil {
+		t.Fatalf("mkdir cache dir: %v", err)
+	}
+	defaultCookieFile := filepath.Join(defaultCookieDir, "cookies.txt")
+	cookieContent := "# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tSAPISID\tambient_cache_sapisid\n"
+	if err := os.WriteFile(defaultCookieFile, []byte(cookieContent), 0o600); err != nil {
+		t.Fatalf("write ambient cookies: %v", err)
+	}
+
+	var mu sync.Mutex
+	var leakedHeaders []string
+	ytmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if c := r.Header.Get("Cookie"); c != "" {
+			mu.Lock()
+			leakedHeaders = append(leakedHeaders, "Cookie:"+c)
+			mu.Unlock()
+		}
+		if a := r.Header.Get("Authorization"); a != "" {
+			mu.Lock()
+			leakedHeaders = append(leakedHeaders, "Authorization:"+a)
+			mu.Unlock()
+		}
+		_, _ = w.Write([]byte(`{
+			"contents": {"playlistPanelRenderer": {"contents": [
+				{"playlistPanelVideoRenderer": {"videoId": "seedPriv001", "title": {"runs": [{"text": "Song"}]}, "longBylineText": {"runs": [{"text": "Artist"}]}, "lengthText": {"runs": [{"text": "3:30"}]}, "navigationEndpoint": {"watchEndpoint": {"watchEndpointMusicSupportedConfigs": {"watchEndpointMusicConfig": {"musicVideoType": "MUSIC_VIDEO_TYPE_ATV"}}}}}}
+			]}}
+		}`))
+	}))
+	defer ytmSrv.Close()
+
+	rcOff := NewRadioClient(WithRadioBaseURL(ytmSrv.URL), WithRadioCookiesPath(""))
+	if got := rcOff.getCookiesPath(); got != "" {
+		t.Fatalf("NewRadioClient(WithRadioCookiesPath(\"\")) cookiesPath = %q, want empty", got)
+	}
+	if _, err := rcOff.FetchRadio(context.Background(), "seedPriv001", 5); err != nil {
+		t.Fatalf("FetchRadio with cookies off: %v", err)
+	}
+
+	rcCleared := NewRadioClient(WithRadioBaseURL(ytmSrv.URL), WithRadioCookiesPath(defaultCookieFile))
+	rcCleared.SetCookiesPath("")
+	if _, err := rcCleared.FetchRadio(context.Background(), "seedPriv001", 5); err != nil {
+		t.Fatalf("FetchRadio after SetCookiesPath(\"\"): %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(leakedHeaders) > 0 {
+		t.Fatalf("expected zero Cookie/Authorization headers when cookies disabled, got %v", leakedHeaders)
+	}
+}

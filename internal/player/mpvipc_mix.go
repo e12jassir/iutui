@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -175,6 +176,9 @@ func (c *IPCClient) pruneSkippedArtistFromPlaylist(artistKey string) {
 	}
 	ctx, cancel := context.WithTimeout(c.ctx, 1500*time.Millisecond)
 	defer cancel()
+
+	c.playlistOpMu.Lock()
+	defer c.playlistOpMu.Unlock()
 
 	items, err := c.Playlist(ctx)
 	if err != nil || len(items) == 0 {
@@ -408,7 +412,14 @@ func (c *IPCClient) appendMixTracks(mixCtx context.Context, seq uint64, targetUR
 		if !c.isCurrentPlay(seq) || mixCtx.Err() != nil {
 			return
 		}
-		if err := c.appendTrackToMPV(mixCtx, tr, "append"); err != nil {
+		c.playlistOpMu.Lock()
+		if !c.isCurrentPlay(seq) || mixCtx.Err() != nil {
+			c.playlistOpMu.Unlock()
+			return
+		}
+		err := c.appendTrackToMPV(mixCtx, tr, "append")
+		c.playlistOpMu.Unlock()
+		if err != nil {
 			return
 		}
 	}
@@ -472,7 +483,30 @@ func (c *IPCClient) extractTrackVideoID(raw string) string {
 	c.metaMu.RLock()
 	vid := c.resolvedURLToID[trimmed]
 	c.metaMu.RUnlock()
-	return vid
+	if vid != "" {
+		return vid
+	}
+	if c.audioCache != nil && strings.HasPrefix(trimmed, c.audioCache.dir+string(filepath.Separator)) {
+		base := strings.TrimSuffix(filepath.Base(trimmed), filepath.Ext(trimmed))
+		if isSingleYouTubeVideoID(base) {
+			return base
+		}
+	}
+	hlsDir := ""
+	if c.streamCachePath != "" {
+		hlsDir = filepath.Join(filepath.Dir(c.streamCachePath), "hls")
+	} else if c.resolver != nil {
+		c.resolver.mu.RLock()
+		hlsDir = c.resolver.hlsCacheDir
+		c.resolver.mu.RUnlock()
+	}
+	if hlsDir != "" && strings.HasPrefix(trimmed, hlsDir+string(filepath.Separator)) && strings.HasSuffix(strings.ToLower(trimmed), ".m3u8") {
+		base := filepath.Base(trimmed)
+		if len(base) > 12 && base[11] == '-' && isSingleYouTubeVideoID(base[:11]) {
+			return base[:11]
+		}
+	}
+	return ""
 }
 
 func (c *IPCClient) hasResolvedVideoID(videoID string) bool {
@@ -797,7 +831,14 @@ func (c *IPCClient) maybeExtendRadio(activeVideoID string) {
 		if !c.isCurrentPlay(seq) || ctx.Err() != nil {
 			return
 		}
-		if err := c.appendTrackToMPV(ctx, tr, "append"); err != nil {
+		c.playlistOpMu.Lock()
+		if !c.isCurrentPlay(seq) || ctx.Err() != nil {
+			c.playlistOpMu.Unlock()
+			return
+		}
+		err := c.appendTrackToMPV(ctx, tr, "append")
+		c.playlistOpMu.Unlock()
+		if err != nil {
 			return
 		}
 	}
@@ -860,7 +901,7 @@ func (c *IPCClient) fetchPlaylistIDs(ctx context.Context, targetURL string, limi
 	if isValidCookieJar(cookieJar) {
 		args = append(args, "--cookies", cookieJar)
 	}
-	args = append(args, targetURL)
+	args = append(args, "--", targetURL)
 
 	cmd := exec.CommandContext(ctx, ytdlpBin, args...)
 	platform.SetProcessGroup(cmd)
@@ -960,6 +1001,7 @@ func (c *IPCClient) Enqueue(ctx context.Context, v model.Video) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
+	c.ownSession.Store(true)
 
 	vid := ExtractYouTubeID(v.ID)
 	if vid == "" {
@@ -976,11 +1018,14 @@ func (c *IPCClient) Enqueue(ctx context.Context, v model.Video) error {
 		_ = c.tryConnectImmediateCtx(ctx, 150*time.Millisecond)
 	}
 	if c.isConnected() {
+		c.playlistOpMu.Lock()
+		defer c.playlistOpMu.Unlock()
+
 		if err := c.appendTrackToMPV(ctx, tr, "append-play"); err != nil {
 			return err
 		}
 		st := c.Status()
-		if st.PlaylistPos >= 0 && st.PlaylistCount > 1 {
+		if st.PlaylistPos >= 0 {
 			c.playlistMu.Lock()
 			offset := len(c.userQueuedIDs)
 			c.userQueuedIDs = append(c.userQueuedIDs, vid)

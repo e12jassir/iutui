@@ -946,8 +946,8 @@ type innerTubeClientSpec struct {
 	extra     map[string]any
 }
 
-var innerTubeStreamClients = []innerTubeClientSpec{
-	{
+var (
+	visionOSClientSpec = innerTubeClientSpec{
 		name:      "VISIONOS",
 		clientID:  "101",
 		version:   "1.02",
@@ -959,8 +959,8 @@ var innerTubeStreamClients = []innerTubeClientSpec{
 			"osName":      "visionOS",
 			"osVersion":   "26.5.23O471",
 		},
-	},
-	{
+	}
+	androidVRClientSpec = innerTubeClientSpec{
 		name:      "ANDROID_VR",
 		clientID:  "28",
 		version:   "1.60.19",
@@ -972,8 +972,8 @@ var innerTubeStreamClients = []innerTubeClientSpec{
 			"osVersion":         "12L",
 			"androidSdkVersion": 32,
 		},
-	},
-	{
+	}
+	iosClientSpec = innerTubeClientSpec{
 		name:      "IOS",
 		clientID:  "5",
 		version:   "20.10.4",
@@ -984,7 +984,41 @@ var innerTubeStreamClients = []innerTubeClientSpec{
 			"osName":      "iPhone",
 			"osVersion":   "18.3.2.22D82",
 		},
-	},
+	}
+	innerTubeVideoClients = []innerTubeClientSpec{
+		visionOSClientSpec,
+		androidVRClientSpec,
+		iosClientSpec,
+	}
+	innerTubeAudioClients = []innerTubeClientSpec{
+		androidVRClientSpec,
+		visionOSClientSpec,
+		iosClientSpec,
+	}
+)
+
+func innerTubeClientsForMode(audioOnly bool) []innerTubeClientSpec {
+	if audioOnly {
+		return innerTubeAudioClients
+	}
+	return innerTubeVideoClients
+}
+
+func streamClientUserAgent(rawURL string) string {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return ""
+	}
+	switch strings.ToUpper(strings.TrimSpace(u.Query().Get("c"))) {
+	case "ANDROID_VR":
+		return androidVRUserAgent
+	case "IOS":
+		return iosPlayerUserAgent
+	case "VISIONOS":
+		return visionOSUserAgent
+	default:
+		return ""
+	}
 }
 
 func (r *StreamResolver) peekVisitorData() string {
@@ -1110,7 +1144,7 @@ func (r *StreamResolver) resolveViaInnerTube(ctx context.Context, hc *http.Clien
 	}
 	refreshedVisitor := false
 
-	for _, cl := range innerTubeStreamClients {
+	for _, cl := range innerTubeClientsForMode(audioOnly) {
 		for attempt := 0; attempt < 2; attempt++ {
 			if ctx.Err() != nil {
 				return ResolvedStream{}, false
@@ -1170,7 +1204,7 @@ func (r *StreamResolver) resolveViaInnerTube(ctx context.Context, hc *http.Clien
 				break
 			}
 			if parsed.PlayabilityStatus.Status != "" && parsed.PlayabilityStatus.Status != "OK" {
-				if parsed.PlayabilityStatus.Status == "LOGIN_REQUIRED" && !refreshedVisitor && cl.name == "VISIONOS" {
+				if parsed.PlayabilityStatus.Status == "LOGIN_REQUIRED" && !refreshedVisitor {
 					refreshedVisitor = true
 					nextVD := r.getVisitorData(ctx, true)
 					if nextVD != "" && nextVD != visitorData {
@@ -1261,6 +1295,7 @@ func (r *StreamResolver) resolveInnerTubeHLS(ctx context.Context, hc *http.Clien
 
 	masterText := string(raw)
 	audioByGroup := make(map[string]string)
+	audioRankByGroup := make(map[string]int)
 	bestAudioURI := ""
 	bestAudioScore := -1
 
@@ -1283,15 +1318,26 @@ func (r *StreamResolver) resolveInnerTubeHLS(ctx context.Context, hc *http.Clien
 			}
 			uri := resolveRelativeM3U8URL(masterURL, attrs["URI"])
 			gid := attrs["GROUP-ID"]
-			if gid != "" {
+			isDefault := strings.EqualFold(attrs["DEFAULT"], "YES")
+			isAutoSelect := strings.EqualFold(attrs["AUTOSELECT"], "YES")
+			trackRank := 1
+			if isDefault {
+				trackRank = 3
+			} else if isAutoSelect {
+				trackRank = 2
+			}
+			if gid != "" && trackRank > audioRankByGroup[gid] {
 				audioByGroup[gid] = uri
+				audioRankByGroup[gid] = trackRank
 			}
 			score := 100
 			if n, err := strconv.Atoi(gid); err == nil {
 				score = n * 10
 			}
-			if strings.EqualFold(attrs["DEFAULT"], "YES") {
-				score += 5
+			if isDefault {
+				score += 1_000_000
+			} else if isAutoSelect {
+				score += 500_000
 			}
 			if score > bestAudioScore {
 				bestAudioScore = score
@@ -1613,7 +1659,7 @@ func runResolve(ctx context.Context, bin, videoID, fmtStr, cookieJar, extractorA
 	if len(extraArgs) > 0 {
 		args = append(args, extraArgs...)
 	}
-	args = append(args, "-S", "acodec:opus,abr", "-f", fmtStr, "-g", target)
+	args = append(args, "-S", "acodec:opus,abr", "-f", fmtStr, "-g", "--", target)
 
 	cmd := exec.CommandContext(ctx, bin, args...)
 	platform.SetProcessGroup(cmd)

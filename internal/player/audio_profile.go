@@ -56,14 +56,14 @@ func AudioProfileFilter(profile string) string {
 	case AudioProfileDirect:
 		return ""
 	case AudioProfilePunch:
-		return "lavfi=[equalizer=f=65:t=q:w=1.2:g=3.5,equalizer=f=160:t=q:w=1.4:g=2.0,equalizer=f=3200:t=q:w=1.3:g=2.5,equalizer=f=10000:t=q:w=1.0:g=3.0,alimiter=limit=0.95:attack=5:release=50]"
+		return "lavfi=[equalizer=f=65:t=q:w=1.2:g=3.5,equalizer=f=160:t=q:w=1.4:g=2.0,equalizer=f=3200:t=q:w=1.3:g=2.5,equalizer=f=10000:t=q:w=1.0:g=3.0,alimiter=limit=0.95:attack=5:release=50:level=false]"
 	case AudioProfileBass:
-		return "lavfi=[equalizer=f=55:t=q:w=1.1:g=5.5,equalizer=f=120:t=q:w=1.3:g=3.5,equalizer=f=250:t=q:w=1.5:g=-1.5,alimiter=limit=0.95:attack=5:release=50]"
+		return "lavfi=[equalizer=f=55:t=q:w=1.1:g=5.5,equalizer=f=120:t=q:w=1.3:g=3.5,equalizer=f=250:t=q:w=1.5:g=-1.5,alimiter=limit=0.95:attack=5:release=50:level=false]"
 	case AudioProfileVocal:
-		return "lavfi=[highpass=f=80,equalizer=f=250:t=q:w=1.4:g=-2.0,equalizer=f=2800:t=q:w=1.2:g=3.5,equalizer=f=6000:t=q:w=1.2:g=2.0,dynaudnorm=f=150:g=15:p=0.92:m=6.0,alimiter=limit=0.95]"
+		return "lavfi=[highpass=f=80,equalizer=f=250:t=q:w=1.4:g=-2.0,equalizer=f=2800:t=q:w=1.2:g=3.5,equalizer=f=6000:t=q:w=1.2:g=2.0,dynaudnorm=f=150:g=15:p=0.92:m=6.0,alimiter=limit=0.95:level=false]"
 	case AudioProfileAcoustic:
-		return "lavfi=[equalizer=f=80:t=q:w=1.2:g=2.0,equalizer=f=400:t=q:w=1.5:g=-1.0,equalizer=f=3500:t=q:w=1.4:g=2.0,equalizer=f=12000:t=q:w=1.0:g=2.5,alimiter=limit=0.95]"
+		return "lavfi=[equalizer=f=80:t=q:w=1.2:g=2.0,equalizer=f=400:t=q:w=1.5:g=-1.0,equalizer=f=3500:t=q:w=1.4:g=2.0,equalizer=f=12000:t=q:w=1.0:g=2.5,alimiter=limit=0.95:level=false]"
 	default: // AudioProfileStudio: real-time streaming loudness leveling + anti-clipping limiter
-		return "lavfi=[dynaudnorm=f=150:g=15:p=0.92:m=6.0:s=12.0,alimiter=limit=0.95:attack=5:release=50]"
+		return "lavfi=[dynaudnorm=f=150:g=15:p=0.92:m=6.0:s=12.0,alimiter=limit=0.95:attack=5:release=50:level=false]"
 	}
 }

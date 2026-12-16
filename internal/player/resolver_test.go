@@ -743,8 +743,213 @@ func TestStreamResolver_InnerTubeFastPathAndFallback(t *testing.T) {
 		if _, err := os.Stat(markerFile); !os.IsNotExist(err) {
 			t.Fatalf("expected InnerTube fast path to skip yt-dlp binary completely")
 		}
-		if len(gotClients) == 0 || gotClients[0] != "VISIONOS" {
-			t.Fatalf("expected VISIONOS primary InnerTube client, got %v", gotClients)
+		if len(gotClients) < 2 || gotClients[0] != "ANDROID_VR" || gotClients[1] != "VISIONOS" {
+			t.Fatalf("expected ANDROID_VR for audioOnly and VISIONOS for video mode, got %v", gotClients)
+		}
+	})
+
+	t.Run("audioOnly prioritizes ANDROID_VR progressive Opus for AudioDiskCache and falls back to VISIONOS HLS", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		bin := writeFakeYTDLP(t, "exit 1\n")
+		opusPayload := strings.Repeat("OggS-opus-48khz-frame-", 128)
+
+		var srv *httptest.Server
+		srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/audio/itag251.webm":
+				w.Header().Set("Content-Type", "audio/webm")
+				_, _ = w.Write([]byte(opusPayload))
+			case "/hls/master.m3u8":
+				_, _ = fmt.Fprintf(w, "#EXTM3U\n#EXT-X-MEDIA:URI=%q,TYPE=AUDIO,GROUP-ID=\"234\",NAME=\"Original\",DEFAULT=YES\n", srv.URL+"/hls/a234.m3u8")
+			case "/hls/a234.m3u8":
+				_, _ = fmt.Fprintf(w, "#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:4.0,\n%s/seg0.ts\n#EXT-X-ENDLIST\n", srv.URL)
+			default:
+				var req struct {
+					VideoID string `json:"videoId"`
+					Context struct {
+						Client struct {
+							ClientName string `json:"clientName"`
+						} `json:"client"`
+					} `json:"context"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&req)
+				if req.Context.Client.ClientName == "ANDROID_VR" {
+					if req.VideoID == "vrFailVid01" {
+						_, _ = w.Write([]byte(`{"playabilityStatus":{"status":"UNPLAYABLE"}}`))
+						return
+					}
+					_, _ = fmt.Fprintf(w, `{
+						"playabilityStatus":{"status":"OK"},
+						"streamingData":{
+							"adaptiveFormats":[
+								{"url":%q,"mimeType":"audio/mp4; codecs=\"mp4a.40.2\"","bitrate":128000},
+								{"url":%q,"mimeType":"audio/webm; codecs=\"opus\"","bitrate":160000}
+							]
+						}
+					}`, srv.URL+"/audio/itag140.m4a", srv.URL+"/audio/itag251.webm?c=ANDROID_VR")
+					return
+				}
+				if req.Context.Client.ClientName == "VISIONOS" {
+					_, _ = fmt.Fprintf(w, `{"playabilityStatus":{"status":"OK"},"streamingData":{"hlsManifestUrl":%q}}`, srv.URL+"/hls/master.m3u8")
+					return
+				}
+				_, _ = w.Write([]byte(`{"playabilityStatus":{"status":"UNPLAYABLE"}}`))
+			}
+		}))
+		defer srv.Close()
+
+		r := NewStreamResolver(bin, 720)
+		r.SetDiskCachePath(filepath.Join(tmpDir, "streams.json"))
+		r.SetInnerTubeEndpoint(srv.URL + "/player")
+
+		// 1. Progressive Opus 48 kHz from ANDROID_VR wins and caches cleanly in AudioDiskCache.
+		stOpus, ok := r.WaitOrGetForMode(context.Background(), "opusVid0001", true, 2*time.Second)
+		if !ok || !strings.Contains(stOpus.AudioURL, "/audio/itag251.webm") {
+			t.Fatalf("expected ANDROID_VR progressive Opus itag 251 URL, got ok=%v st=%+v", ok, stOpus)
+		}
+		ac := NewAudioDiskCache(filepath.Join(tmpDir, "audiocache"), 250)
+		defer ac.Close()
+		ac.CacheAsync(context.Background(), "opusVid0001", stOpus.AudioURL)
+		var cachedPath string
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if p, hit := ac.Lookup("opusVid0001"); hit {
+				cachedPath = p
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		if cachedPath == "" || filepath.Ext(cachedPath) != ".webm" {
+			t.Fatalf("expected progressive Opus stream to be cached as .webm in AudioDiskCache, got %q", cachedPath)
+		}
+
+		// 2. When ANDROID_VR fails for vrFailVid01, audioOnly falls back to VISIONOS HLS.
+		stHLS, ok := r.WaitOrGetForMode(context.Background(), "vrFailVid01", true, 2*time.Second)
+		if !ok || !strings.HasSuffix(stHLS.AudioURL, ".m3u8") {
+			t.Fatalf("expected fallback to VISIONOS HLS .m3u8 when ANDROID_VR fails, got ok=%v st=%+v", ok, stHLS)
+		}
+	})
+
+	t.Run("multi-audio HLS prefers DEFAULT=YES over trailing auto-dubbed tracks and falls back cleanly", func(t *testing.T) {
+		cases := []struct {
+			name      string
+			mediaTags func(base string) string
+			wantSeg   string
+		}{
+			{
+				name: "DEFAULT=YES first is never overwritten by trailing dubbed tracks in same GROUP-ID",
+				mediaTags: func(base string) string {
+					return fmt.Sprintf(
+						"#EXT-X-MEDIA:URI=%q,TYPE=AUDIO,GROUP-ID=\"234\",LANGUAGE=\"es\",NAME=\"Spanish (Original)\",DEFAULT=YES,AUTOSELECT=YES\n"+
+							"#EXT-X-MEDIA:URI=%q,TYPE=AUDIO,GROUP-ID=\"234\",LANGUAGE=\"en\",NAME=\"English Dub\",DEFAULT=NO,AUTOSELECT=YES\n"+
+							"#EXT-X-MEDIA:URI=%q,TYPE=AUDIO,GROUP-ID=\"234\",LANGUAGE=\"hi\",NAME=\"Hindi Dub\",DEFAULT=NO\n",
+						base+"/hls/a-es.m3u8", base+"/hls/a-en.m3u8", base+"/hls/a-hi.m3u8",
+					)
+				},
+				wantSeg: "/seg-es.ts",
+			},
+			{
+				name: "DEFAULT=YES appearing after non-default track upgrades selection and resists later dubs",
+				mediaTags: func(base string) string {
+					return fmt.Sprintf(
+						"#EXT-X-MEDIA:URI=%q,TYPE=AUDIO,GROUP-ID=\"234\",LANGUAGE=\"en\",NAME=\"English Dub\",DEFAULT=NO\n"+
+							"#EXT-X-MEDIA:URI=%q,TYPE=AUDIO,GROUP-ID=\"234\",LANGUAGE=\"es\",NAME=\"Spanish (Original)\",DEFAULT=YES,AUTOSELECT=YES\n"+
+							"#EXT-X-MEDIA:URI=%q,TYPE=AUDIO,GROUP-ID=\"234\",LANGUAGE=\"pt\",NAME=\"Portuguese Dub\",DEFAULT=NO\n",
+						base+"/hls/a-en.m3u8", base+"/hls/a-es.m3u8", base+"/hls/a-hi.m3u8",
+					)
+				},
+				wantSeg: "/seg-es.ts",
+			},
+			{
+				name: "falls back to AUTOSELECT=YES when no track has DEFAULT=YES",
+				mediaTags: func(base string) string {
+					return fmt.Sprintf(
+						"#EXT-X-MEDIA:URI=%q,TYPE=AUDIO,GROUP-ID=\"234\",LANGUAGE=\"hi\",NAME=\"Hindi Dub\",DEFAULT=NO\n"+
+							"#EXT-X-MEDIA:URI=%q,TYPE=AUDIO,GROUP-ID=\"234\",LANGUAGE=\"es\",NAME=\"Spanish\",DEFAULT=NO,AUTOSELECT=YES\n"+
+							"#EXT-X-MEDIA:URI=%q,TYPE=AUDIO,GROUP-ID=\"234\",LANGUAGE=\"en\",NAME=\"English Dub\",DEFAULT=NO\n",
+						base+"/hls/a-hi.m3u8", base+"/hls/a-es.m3u8", base+"/hls/a-en.m3u8",
+					)
+				},
+				wantSeg: "/seg-es.ts",
+			},
+			{
+				name: "falls back to first track when neither DEFAULT=YES nor AUTOSELECT=YES is present",
+				mediaTags: func(base string) string {
+					return fmt.Sprintf(
+						"#EXT-X-MEDIA:URI=%q,TYPE=AUDIO,GROUP-ID=\"234\",LANGUAGE=\"es\",NAME=\"First Track\"\n"+
+							"#EXT-X-MEDIA:URI=%q,TYPE=AUDIO,GROUP-ID=\"234\",LANGUAGE=\"en\",NAME=\"Second Track\"\n",
+						base+"/hls/a-es.m3u8", base+"/hls/a-en.m3u8",
+					)
+				},
+				wantSeg: "/seg-es.ts",
+			},
+			{
+				name: "DEFAULT=YES in lower GROUP-ID 234 beats DEFAULT=NO AUTOSELECT=YES in higher GROUP-ID 774",
+				mediaTags: func(base string) string {
+					return fmt.Sprintf(
+						"#EXT-X-MEDIA:URI=%q,TYPE=AUDIO,GROUP-ID=\"234\",LANGUAGE=\"es\",NAME=\"Spanish (Original)\",DEFAULT=YES,AUTOSELECT=YES\n"+
+							"#EXT-X-MEDIA:URI=%q,TYPE=AUDIO,GROUP-ID=\"774\",LANGUAGE=\"en\",NAME=\"English 256k Dub\",DEFAULT=NO,AUTOSELECT=YES\n",
+						base+"/hls/a-es.m3u8", base+"/hls/a-en.m3u8",
+					)
+				},
+				wantSeg: "/seg-es.ts",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				tmpDir := t.TempDir()
+				bin := writeFakeYTDLP(t, "exit 1\n")
+				var srv *httptest.Server
+				srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					switch r.URL.Path {
+					case "/guide":
+						_, _ = w.Write([]byte(`{"responseContext":{"visitorData":"vd_multiaudio"}}`))
+					case "/hls/master.m3u8":
+						_, _ = fmt.Fprintf(w, "#EXTM3U\n%s#EXT-X-STREAM-INF:BANDWIDTH=1500000,CODECS=\"avc1.4D401F,mp4a.40.2\",RESOLUTION=1280x720,AUDIO=\"234\"\n%s/hls/v720.m3u8\n",
+							tc.mediaTags(srv.URL), srv.URL)
+					case "/hls/a-es.m3u8":
+						_, _ = fmt.Fprintf(w, "#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:4.0,\n%s/seg-es.ts\n#EXT-X-ENDLIST\n", srv.URL)
+					case "/hls/a-en.m3u8":
+						_, _ = fmt.Fprintf(w, "#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:4.0,\n%s/seg-en.ts\n#EXT-X-ENDLIST\n", srv.URL)
+					case "/hls/a-hi.m3u8":
+						_, _ = fmt.Fprintf(w, "#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:4.0,\n%s/seg-hi.ts\n#EXT-X-ENDLIST\n", srv.URL)
+					case "/hls/v720.m3u8":
+						_, _ = fmt.Fprintf(w, "#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:4.0,\n%s/vseg.ts\n#EXT-X-ENDLIST\n", srv.URL)
+					default:
+						_, _ = fmt.Fprintf(w, `{"playabilityStatus":{"status":"OK"},"streamingData":{"hlsManifestUrl":%q}}`, srv.URL+"/hls/master.m3u8")
+					}
+				}))
+				defer srv.Close()
+
+				r := NewStreamResolver(bin, 720)
+				r.SetDiskCachePath(filepath.Join(tmpDir, "streams.json"))
+				r.SetInnerTubeEndpoint(srv.URL + "/player")
+
+				stVid, ok := r.WaitOrGetForMode(context.Background(), "dubVideo001", false, 2*time.Second)
+				if !ok || stVid.AudioURL == "" {
+					t.Fatalf("expected video+audio HLS resolution, got ok=%v st=%+v", ok, stVid)
+				}
+				rawVidAudio, err := os.ReadFile(stVid.AudioURL)
+				if err != nil {
+					t.Fatalf("read cached video-paired audio m3u8: %v", err)
+				}
+				if !strings.Contains(string(rawVidAudio), tc.wantSeg) {
+					t.Fatalf("video-paired HLS audio picked wrong language track:\n%s\nwant %q", string(rawVidAudio), tc.wantSeg)
+				}
+
+				stAudOnly, ok := r.WaitOrGetForMode(context.Background(), "dubAudio001", true, 2*time.Second)
+				if !ok || stAudOnly.AudioURL == "" {
+					t.Fatalf("expected audio-only HLS resolution, got ok=%v st=%+v", ok, stAudOnly)
+				}
+				rawAudOnly, err := os.ReadFile(stAudOnly.AudioURL)
+				if err != nil {
+					t.Fatalf("read cached audio-only m3u8: %v", err)
+				}
+				if !strings.Contains(string(rawAudOnly), tc.wantSeg) {
+					t.Fatalf("audio-only HLS picked wrong language track:\n%s\nwant %q", string(rawAudOnly), tc.wantSeg)
+				}
+			})
 		}
 	})
 
@@ -1036,8 +1241,8 @@ printf 'https://cdn.example.com/extra.mp4\n'
 		t.Fatalf("read args: %v", err)
 	}
 	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
-	if lines[len(lines)-1] != "https://www.youtube.com/watch?v=extraVid001" {
-		t.Fatalf("expected target URL to remain last arg, got %v", lines)
+	if len(lines) < 2 || lines[len(lines)-2] != "--" || lines[len(lines)-1] != "https://www.youtube.com/watch?v=extraVid001" {
+		t.Fatalf("expected '--' immediately before target URL at end of args, got %v", lines)
 	}
 	gotStr := string(raw)
 	if !strings.Contains(gotStr, "--geo-bypass\n--proxy\nhttp://127.0.0.1:8080\n") {

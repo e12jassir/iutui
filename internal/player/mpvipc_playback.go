@@ -162,6 +162,7 @@ func (c *IPCClient) spawnPlaylistDirectStreamFallback(vid string) {
 			_, _ = c.sendCommand(cmdCtx, "set_property", "playlist-pos", failedIdx)
 			_, _ = c.sendCommand(cmdCtx, "set_property", "pause", false)
 			c.playlistOpMu.Unlock()
+			c.syncSponsorBlockForVideo(vid)
 			if c.fadeDuration > 0 {
 				c.pendingFadeIn.Store(true)
 				fseq, _ := c.beginFade()
@@ -177,6 +178,7 @@ func (c *IPCClient) spawnPlaylistDirectStreamFallback(vid string) {
 		}
 		if err == nil && c.ctx.Err() == nil && c.isConnected() {
 			_, _ = c.sendCommand(cmdCtx, "set_property", "pause", false)
+			c.syncSponsorBlockForVideo(vid)
 			if c.fadeDuration > 0 {
 				c.pendingFadeIn.Store(true)
 				fseq, _ := c.beginFade()
@@ -265,6 +267,7 @@ func (c *IPCClient) spawnDirectStreamFallback(fb playFallbackState) {
 		c.step3Mu.Unlock()
 
 		if err == nil && c.isCurrentPlay(fb.seq) && mixCtx.Err() == nil {
+			c.initSponsorBlockForPlay(mixCtx, fb.seq, fb.video.ID)
 			fbPlan := fb.plan
 			fbPlan.url = fb.fallbackURL
 			fbPlan.audioFile = ""
@@ -379,6 +382,7 @@ func (c *IPCClient) playWithResume(ctx context.Context, v model.Video, mode stri
 	if ctx != nil && ctx.Err() != nil {
 		return ctx.Err()
 	}
+	c.ownSession.Store(true)
 
 	c.launchMu.Lock()
 	c.lastVideo = v
@@ -628,28 +632,38 @@ func (c *IPCClient) CleanupOrphanSocket() {
 	if c == nil || c.ctx.Err() != nil {
 		return
 	}
+	if c.ownSession.Load() || c.hasManagedProc() {
+		return
+	}
 	c.launchMu.RLock()
 	sock := strings.TrimSpace(c.launchDefaults.SocketPath)
+	if sock == "" {
+		sock = strings.TrimSpace(c.explicitSocketPath)
+	}
 	c.launchMu.RUnlock()
-	if sock == "" || !socketExists(sock) {
+	if sock == "" {
 		return
 	}
-	if c.isConnected() || c.hasManagedProc() {
+	if !socketExists(sock) && !c.isConnected() {
 		return
 	}
-	ctx, cancel := context.WithTimeout(c.ctx, 180*time.Millisecond)
+	ctx, cancel := context.WithTimeout(c.ctx, 250*time.Millisecond)
 	defer cancel()
-	if c.tryConnectImmediateCtx(ctx, 120*time.Millisecond) {
-		_, _ = c.sendCommand(ctx, "quit")
-		c.connMu.Lock()
-		conn := c.conn
-		c.conn = nil
-		c.connMu.Unlock()
-		if conn != nil {
-			_ = conn.Close()
-		}
+	if c.isConnected() || c.tryConnectImmediateCtx(ctx, 80*time.Millisecond) {
+		quitCtx, quitCancel := context.WithTimeout(ctx, 120*time.Millisecond)
+		_, _ = c.sendCommand(quitCtx, "quit")
+		quitCancel()
 	}
 	_ = os.Remove(sock)
+	c.connMu.Lock()
+	conn := c.conn
+	c.conn = nil
+	c.connMu.Unlock()
+	if conn != nil {
+		_ = conn.Close()
+	}
+	c.failPending(ErrNotConnected)
+	c.setRunning(false)
 }
 
 // WarmUp pre-launches an invisible idle mpv instance in audio-only mode so the
@@ -698,6 +712,7 @@ func (c *IPCClient) WarmUp() {
 	c.mpvProc = proc
 	c.procAudioOnly = true
 	c.procMu.Unlock()
+	c.ownSession.Store(true)
 	c.signalWake()
 }
 

@@ -59,6 +59,7 @@ type IPCOption func(*IPCClient)
 // WithSocketPath sets an explicit UNIX socket path, bypassing FindSocket discovery.
 func WithSocketPath(path string) IPCOption {
 	return func(c *IPCClient) {
+		c.explicitSocketPath = strings.TrimSpace(path)
 		c.socketFinder = func() string { return path }
 	}
 }
@@ -106,6 +107,7 @@ func WithLaunchDefaults(opts LaunchOpts) IPCOption {
 			c.status.Speed = clamped
 		}
 		c.launchDefaults = opts
+		c.launchDefaultsSet = true
 		if opts.FastPlayback {
 			c.resolver = NewStreamResolver(opts.YtdlpBin, opts.Quality)
 			c.resolver.SetCookieJar(opts.CookieJarPath)
@@ -204,11 +206,14 @@ type ipcMessage struct {
 // IPCClient implements Engine over a persistent mpv JSON IPC UNIX domain socket.
 type IPCClient struct {
 	socketFinder            func() string
+	explicitSocketPath      string
 	initialBackoff          time.Duration
 	maxBackoff              time.Duration
 	cmdTimeout              time.Duration
 	launchMu                sync.RWMutex
 	launchDefaults          LaunchOpts
+	launchDefaultsSet       bool
+	ownSession              atomic.Bool
 	lastVideo               model.Video
 	lastMode                string
 	resolver                *StreamResolver
@@ -269,12 +274,14 @@ type IPCClient struct {
 	sponsorBlock   atomic.Bool
 	sbClient       *SponsorBlockClient
 	sbMu           sync.Mutex
+	sbCancel       context.CancelFunc
 	sbSeq          uint64
 	sbVideoID      string
 	sbSegments     []Segment
 	sbLastSkipped  map[string]time.Time
 	sbTimeObserved bool
 	sbFetched      bool
+	sbFetching     bool
 	nowFn          func() time.Time
 
 	nextReqID atomic.Int64
@@ -341,8 +348,12 @@ func NewIPCClient(opts ...IPCOption) *IPCClient {
 	if c.enableInnerTubeResolver && c.resolver != nil {
 		c.resolver.EnableInnerTube()
 	}
-	if c.radioClient != nil && strings.TrimSpace(c.launchDefaults.CookieJarPath) != "" {
-		c.radioClient.SetCookiesPath(c.launchDefaults.CookieJarPath)
+	if c.radioClient != nil {
+		if trimmedJar := strings.TrimSpace(c.launchDefaults.CookieJarPath); trimmedJar != "" {
+			c.radioClient.SetCookiesPath(trimmedJar)
+		} else if c.launchDefaultsSet && !c.radioClient.hasExplicitCookies() {
+			c.radioClient.SetCookiesPath("")
+		}
 	}
 
 	// Attempt an immediate non-blocking connect so callers see an active socket right away.
@@ -500,9 +511,14 @@ func (c *IPCClient) handleLine(line []byte) {
 		c.ensureAudibleGain()
 	case "end-file":
 		c.fadeMu.Lock()
+		wasEndFading := c.endFadeTrack != ""
 		c.endFadeTrack = ""
 		gain := c.fadeGain
 		c.fadeMu.Unlock()
+		if wasEndFading {
+			c.cancelFade()
+		}
+		c.clearSponsorBlockState(0)
 
 		c.statusMu.Lock()
 		c.status.TimePos = 0
@@ -518,7 +534,6 @@ func (c *IPCClient) handleLine(line []byte) {
 				c.spawnFadeIn(fctx, fseq, c.fadeInDuration())
 			}
 		} else if msg.Reason == "eof" {
-			c.clearSponsorBlockState(0)
 			c.spawnClearForcedTitle()
 			if c.fadeDuration > 0 && !c.pendingFadeIn.Load() && !st.Paused && gain < -0.5 {
 				c.pendingFadeIn.Store(true)
@@ -561,6 +576,9 @@ func (c *IPCClient) applyPropertyChange(name string, data any) {
 	playlistCountGrew := false
 	newPos := -1
 	pathVideoID := ""
+	hasObservedPath := false
+	observedPathVID := ""
+	observedPathEmpty := false
 	switch name {
 	case "time-pos":
 		if f, ok := toFloat64(data); ok {
@@ -632,9 +650,13 @@ func (c *IPCClient) applyPropertyChange(name string, data any) {
 			changed = true
 		}
 	case "path":
+		hasObservedPath = true
 		if s, ok := data.(string); ok {
 			c.setCurrentPath(s)
-			if vid := c.extractTrackVideoID(s); vid != "" {
+			if strings.TrimSpace(s) == "" {
+				observedPathEmpty = true
+			} else if vid := c.extractTrackVideoID(s); vid != "" {
+				observedPathVID = vid
 				if c.status.VideoID != vid {
 					c.status.VideoID = vid
 					changed = true
@@ -646,6 +668,7 @@ func (c *IPCClient) applyPropertyChange(name string, data any) {
 				}
 			}
 		} else if data == nil {
+			observedPathEmpty = true
 			c.setCurrentPath("")
 			if c.status.VideoID != "" {
 				c.status.VideoID = ""
@@ -676,7 +699,7 @@ func (c *IPCClient) applyPropertyChange(name string, data any) {
 	if changed && name == "time-pos" && timePosUpdated {
 		now := time.Now()
 		if !c.lastTimePosBroadcast.IsZero() &&
-			now.Sub(c.lastTimePosBroadcast) < 250*time.Millisecond &&
+			now.Sub(c.lastTimePosBroadcast) < 120*time.Millisecond &&
 			math.Abs(st.TimePos-c.lastBroadcastTimePos) < 0.75 {
 			shouldBroadcast = false
 		} else {
@@ -688,6 +711,29 @@ func (c *IPCClient) applyPropertyChange(name string, data any) {
 
 	if shouldBroadcast {
 		c.broadcast(st)
+	}
+	if playlistPosChanged || pathVideoID != "" {
+		c.fadeMu.Lock()
+		wasEndFading := c.endFadeTrack != ""
+		c.endFadeTrack = ""
+		gain := c.fadeGain
+		c.fadeMu.Unlock()
+		if wasEndFading {
+			c.cancelFade()
+			if c.fadeDuration > 0 && !st.Paused && gain < -0.5 {
+				c.pendingFadeIn.Store(true)
+			}
+		}
+	}
+	if hasObservedPath {
+		if observedPathVID != "" {
+			c.syncLastVideoForTrack(observedPathVID, st.Title)
+			c.syncSponsorBlockForVideo(observedPathVID)
+		} else if observedPathEmpty {
+			c.clearSponsorBlockState(0)
+		}
+	} else if name == "media-title" && st.VideoID != "" && st.Title != "" {
+		c.fillLastVideoTitleIfEmpty(st.VideoID, st.Title)
 	}
 	if pathVideoID != "" {
 		c.recordPlayedTrackID(pathVideoID)
@@ -725,16 +771,12 @@ func (c *IPCClient) applyPropertyChange(name string, data any) {
 			if !st.LoopFile && st.Duration > 15 && st.PlaylistCount > 1 {
 				rem := st.Duration - st.TimePos
 				if rem > 0.15 && rem <= 2.0 {
-					trackKey := st.Title
-					if trackKey == "" {
-						trackKey = "__untitled__"
-					}
+					trackKey := fmt.Sprintf("%d|%s|%s", st.PlaylistPos, st.VideoID, st.Title)
 					c.fadeMu.Lock()
 					if c.endFadeTrack != trackKey {
 						c.endFadeTrack = trackKey
 						startDB := c.fadeGain
 						c.fadeMu.Unlock()
-						c.pendingFadeIn.Store(true)
 						dur := min(1600*time.Millisecond, time.Duration((rem-0.1)*float64(time.Second)))
 						fseq, fctx := c.beginFade()
 						c.spawnEndOfTrackFade(fctx, fseq, startDB, dur)
@@ -756,6 +798,56 @@ func (c *IPCClient) applyPropertyChange(name string, data any) {
 			}
 		}
 	}
+}
+
+func (c *IPCClient) syncLastVideoForTrack(vid, currentTitle string) {
+	if !isSingleYouTubeVideoID(vid) {
+		return
+	}
+	var metaTitle, metaArtist string
+	c.metaMu.RLock()
+	if tr, ok := c.trackMeta[vid]; ok {
+		metaTitle = tr.DisplayTitle()
+		metaArtist = tr.Artist
+	}
+	c.metaMu.RUnlock()
+
+	title := metaTitle
+	if title == "" && !isRawStreamMediaTitle(currentTitle) {
+		title = strings.TrimSpace(currentTitle)
+	}
+
+	c.launchMu.Lock()
+	if c.lastVideo.ID == vid {
+		if c.lastVideo.Title == "" && title != "" {
+			c.lastVideo.Title = title
+		}
+		if c.lastVideo.Channel == "" && metaArtist != "" {
+			c.lastVideo.Channel = metaArtist
+		}
+	} else {
+		c.lastVideo = model.Video{
+			ID:      vid,
+			Title:   title,
+			Channel: metaArtist,
+		}
+	}
+	c.launchMu.Unlock()
+}
+
+func (c *IPCClient) fillLastVideoTitleIfEmpty(vid, title string) {
+	if vid == "" || isRawStreamMediaTitle(title) {
+		return
+	}
+	trimmed := strings.TrimSpace(title)
+	if trimmed == "" {
+		return
+	}
+	c.launchMu.Lock()
+	if c.lastVideo.ID == vid && c.lastVideo.Title == "" {
+		c.lastVideo.Title = trimmed
+	}
+	c.launchMu.Unlock()
 }
 
 func (c *IPCClient) handleDisconnect(conn net.Conn) {
@@ -1117,12 +1209,14 @@ func (c *IPCClient) switchPlaylistTrack(ctx context.Context, cmd string) error {
 			c.setGainBestEffort(c.ctx, 0.0)
 			return err
 		}
+		c.clearSponsorBlockState(0)
 		_, _ = c.sendCommand(ctx, "set_property", "force-media-title", "")
 		c.scheduleFadeInSafety(seq, max(200*time.Millisecond, 6*c.fadeDuration))
 		return nil
 	}
 	_, err := c.sendCommand(ctx, cmd)
 	if err == nil {
+		c.clearSponsorBlockState(0)
 		_, _ = c.sendCommand(ctx, "set_property", "force-media-title", "")
 	}
 	return err
@@ -1675,6 +1769,7 @@ func (c *IPCClient) PlayPlaylistIndex(ctx context.Context, index int) error {
 	if _, err := c.sendCommand(ctx, "set_property", "playlist-pos", index); err != nil {
 		return err
 	}
+	c.clearSponsorBlockState(0)
 	_, _ = c.sendCommand(ctx, "set_property", "force-media-title", "")
 	return nil
 }
@@ -1684,12 +1779,16 @@ func (c *IPCClient) RemovePlaylistIndex(ctx context.Context, index int) error {
 	if index < 0 {
 		return fmt.Errorf("invalid playlist index: %d", index)
 	}
+	c.playlistOpMu.Lock()
+	defer c.playlistOpMu.Unlock()
 	_, err := c.sendCommand(ctx, "playlist-remove", index)
 	return err
 }
 
 // ClearPlaylist removes all playlist entries except the currently playing item.
 func (c *IPCClient) ClearPlaylist(ctx context.Context) error {
+	c.playlistOpMu.Lock()
+	defer c.playlistOpMu.Unlock()
 	c.playlistMu.Lock()
 	c.userQueuedIDs = nil
 	c.playlistMu.Unlock()

@@ -207,6 +207,9 @@ func (c *AudioDiskCache) downloadAndStore(ctx context.Context, vid, rawURL strin
 	if err != nil {
 		return err
 	}
+	if ua := streamClientUserAgent(rawURL); ua != "" {
+		req.Header.Set("User-Agent", ua)
+	}
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		return err

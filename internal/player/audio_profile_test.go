@@ -32,6 +32,9 @@ func TestAudioProfileNormalizationAndFilters(t *testing.T) {
 		if !strings.HasPrefix(f, "lavfi=[") || !strings.HasSuffix(f, "]") {
 			t.Fatalf("AudioProfileFilter(%q) = %q, want lavfi=[...]", p, f)
 		}
+		if strings.Contains(f, "alimiter=") && !strings.Contains(f, ":level=false") {
+			t.Fatalf("AudioProfileFilter(%q) = %q, want alimiter with :level=false to preserve 0.95 headroom", p, f)
+		}
 	}
 }
 
