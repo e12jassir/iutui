@@ -8,7 +8,6 @@ import (
 	"github.com/charmbracelet/lipgloss"
 	"github.com/e12jassir/iutui/internal/app"
 	"github.com/e12jassir/iutui/internal/i18n"
-	"github.com/e12jassir/iutui/internal/lyrics"
 	"github.com/e12jassir/iutui/internal/player"
 	"github.com/e12jassir/iutui/internal/tui/theme"
 	"github.com/e12jassir/iutui/internal/tui/thumbs"
@@ -22,7 +21,7 @@ func renderQualityOverlay(s *app.State, width, height int, th theme.Theme, pal r
 	title := lipgloss.NewStyle().Foreground(pal.spotAccent).Bold(true).Render(vs.QualityTitle)
 	rows := []string{title, ""}
 
-	for i, opt := range app.QualityOptions {
+	for i, opt := range s.QualityOptions() {
 		isActive := (!s.AudioOnly && !opt.AudioOnly && s.Quality == opt.Quality) || (s.AudioOnly && opt.AudioOnly)
 		marker := "  "
 		if i == s.QualityIdx {
@@ -281,7 +280,7 @@ func renderHelpOverlay(s *app.State, width, height int, _ theme.Theme, pal rende
 				{keys: "{ / } / 0 · R", desc: vs.HelpPlaySpeed},
 				{keys: "M · K · e", desc: vs.HelpPlayExtras},
 				{keys: "x / V · m", desc: vs.HelpPlayAudio},
-				{keys: "o / l · f / c", desc: vs.HelpPlayChapters},
+				{keys: "o / l / ^L · f", desc: vs.HelpPlayChapters},
 				{keys: "z/Z · y", desc: vs.HelpPlaySync},
 				{keys: "C / P", desc: vs.HelpPlaySubsPiP},
 			},
@@ -448,17 +447,14 @@ func cleanQueueSongAndArtist(rawTitle, rawArtist, fallbackArtist string) (song, 
 				baseArtist = strings.TrimSpace(baseArtist[:len(baseArtist)-len(suf)])
 			}
 		}
-		lowerSong := strings.ToLower(song)
 		for _, cand := range []string{artist, baseArtist} {
 			if cand == "" {
 				continue
 			}
-			lc := strings.ToLower(cand)
 			stripped := false
 			for _, sep := range separators {
-				prefix := lc + sep
-				if strings.HasPrefix(lowerSong, prefix) && len(song) > len(prefix) {
-					song = strings.TrimSpace(song[len(prefix):])
+				if rest, ok := trimFoldPrefix(song, cand+sep); ok {
+					song = rest
 					stripped = true
 					break
 				}
@@ -473,6 +469,25 @@ func cleanQueueSongAndArtist(rawTitle, rawArtist, fallbackArtist string) (song, 
 		artist = fallbackArtist
 	}
 	return song, artist
+}
+
+func trimFoldPrefix(s, prefix string) (string, bool) {
+	if prefix == "" {
+		return s, false
+	}
+	for i := range s {
+		if i > 0 && strings.EqualFold(s[:i], prefix) {
+			rest := strings.TrimSpace(s[i:])
+			if rest != "" {
+				return rest, true
+			}
+			return s, false
+		}
+		if i > len(prefix)*3+4 {
+			break
+		}
+	}
+	return s, false
 }
 
 func renderQueueSidePanel(s *app.State, _ theme.Theme, tr thumbs.Renderer, width, height int, pal renderPalette) string {
@@ -681,184 +696,6 @@ func renderChaptersOverlay(s *app.State, width, height int, th theme.Theme, pal 
 	}
 	rows = append(rows, "", lipgloss.NewStyle().Foreground(pal.dim).Render(vs.ChaptersFooter))
 	modal := th.Toast.BorderForeground(pal.spotAccent).Width(boxW - 2).Render(strings.Join(rows, "\n"))
-	return lipgloss.Place(width, height, lipgloss.Center, lipgloss.Center, modal)
-}
-
-func buildLyricsContent(s *app.State, innerW, bodyH int, pal renderPalette) []string {
-	vs := s.Catalog().Views
-	if s.LyricsLoading {
-		return []string{
-			" " + lipgloss.NewStyle().Foreground(pal.spotAccent).Bold(true).Render(loadingSpinner(s.AnimFrame)+" "+vs.LyricsSearching),
-			" " + lipgloss.NewStyle().Foreground(pal.muted).Render(truncatePlain(s.LyricsTrack, max(1, innerW-2))),
-		}
-	}
-	if s.LyricsErr != "" {
-		return []string{
-			" " + lipgloss.NewStyle().Foreground(pal.muted).Render(truncatePlain(s.LyricsErr, max(1, innerW-2))),
-			"",
-			" " + lipgloss.NewStyle().Foreground(pal.dim).Render(truncatePlain(vs.LyricsCloseHint, max(1, innerW-2))),
-		}
-	}
-	headerText := strings.TrimSpace(s.Lyrics.TrackName)
-	if headerText == "" {
-		headerText = strings.TrimSpace(s.LyricsTrack)
-	}
-	if strings.TrimSpace(s.Lyrics.ArtistName) != "" {
-		headerText += " · " + s.Lyrics.ArtistName
-	}
-
-	var lines []string
-	if headerText != "" {
-		lines = append(lines, " "+lipgloss.NewStyle().Foreground(pal.spotAccent).Bold(true).Render(truncatePlain(headerText, max(1, innerW-2))))
-		lines = append(lines, "")
-	}
-
-	availLines := max(1, bodyH-len(lines))
-	if len(s.Lyrics.Synced) > 0 {
-		effectivePos := s.PlayerStatus.TimePos + s.LyricsOffset
-		active := lyrics.ActiveLineIndex(s.Lyrics.Synced, effectivePos)
-		wrapW := max(8, innerW-4)
-		activeStyle := lipgloss.NewStyle().Foreground(pal.spotAccent).Bold(true)
-		pastStyle := lipgloss.NewStyle().Foreground(pal.dim)
-		futureStyle := lipgloss.NewStyle().Foreground(pal.text)
-
-		var displayRows []string
-		activeStartRow := 0
-		for i, l := range s.Lyrics.Synced {
-			if i == active {
-				activeStartRow = len(displayRows)
-			}
-			wrapped := wrapLyricLine(l.Text, wrapW)
-			for wi, wline := range wrapped {
-				switch {
-				case i == active:
-					prefix := "  "
-					if wi == 0 {
-						prefix = "▶ "
-					}
-					displayRows = append(displayRows, " "+activeStyle.Render(prefix+wline))
-				case i < active:
-					displayRows = append(displayRows, " "+pastStyle.Render("  "+wline))
-				default:
-					displayRows = append(displayRows, " "+futureStyle.Render("  "+wline))
-				}
-			}
-		}
-		if len(displayRows) == 0 {
-			return append(lines, " "+lipgloss.NewStyle().Foreground(pal.muted).Render(vs.LyricsUnavailable))
-		}
-		maxStart := max(0, len(displayRows)-availLines)
-		start := activeStartRow - availLines/3 + s.LyricsScroll
-		if start < 0 {
-			start = 0
-		}
-		if start > maxStart {
-			start = maxStart
-		}
-		end := min(len(displayRows), start+availLines)
-		return append(lines, displayRows[start:end]...)
-	}
-
-	if len(s.Lyrics.Plain) > 0 {
-		wrapW := max(8, innerW-2)
-		plainStyle := lipgloss.NewStyle().Foreground(pal.text)
-		var displayRows []string
-		for _, l := range s.Lyrics.Plain {
-			for _, wline := range wrapLyricLine(l, wrapW) {
-				displayRows = append(displayRows, " "+plainStyle.Render(wline))
-			}
-		}
-		if len(displayRows) == 0 {
-			return append(lines, " "+lipgloss.NewStyle().Foreground(pal.muted).Render(vs.LyricsUnavailable))
-		}
-		maxStart := max(0, len(displayRows)-availLines)
-		start := s.LyricsScroll
-		if s.PlayerStatus.Duration > 0 && maxStart > 0 {
-			ratio := s.PlayerStatus.TimePos / s.PlayerStatus.Duration
-			if ratio < 0 {
-				ratio = 0
-			}
-			if ratio > 1 {
-				ratio = 1
-			}
-			start = int(ratio*float64(maxStart)) + s.LyricsScroll
-		}
-		if start < 0 {
-			start = 0
-		}
-		if start > maxStart {
-			start = maxStart
-		}
-		end := min(len(displayRows), start+availLines)
-		return append(lines, displayRows[start:end]...)
-	}
-
-	return append(lines, " "+lipgloss.NewStyle().Foreground(pal.muted).Render(vs.LyricsUnavailable))
-}
-
-func wrapLyricLine(text string, maxW int) []string {
-	text = strings.TrimSpace(text)
-	if text == "" {
-		return nil
-	}
-	if maxW <= 0 || runewidth.StringWidth(text) <= maxW {
-		return []string{text}
-	}
-	words := strings.Fields(text)
-	if len(words) == 0 {
-		return nil
-	}
-	var out []string
-	var cur strings.Builder
-	curW := 0
-	flush := func() {
-		if cur.Len() > 0 {
-			out = append(out, cur.String())
-			cur.Reset()
-			curW = 0
-		}
-	}
-	for _, w := range words {
-		ww := runewidth.StringWidth(w)
-		if cur.Len() > 0 && curW+1+ww <= maxW {
-			cur.WriteByte(' ')
-			cur.WriteString(w)
-			curW += 1 + ww
-			continue
-		}
-		flush()
-		rem := w
-		for runewidth.StringWidth(rem) > maxW {
-			part := runewidth.Truncate(rem, maxW, "")
-			if part == "" {
-				break
-			}
-			out = append(out, part)
-			rem = strings.TrimPrefix(rem, part)
-		}
-		if rem != "" {
-			cur.WriteString(rem)
-			curW = runewidth.StringWidth(rem)
-		}
-	}
-	flush()
-	return out
-}
-
-func renderLyricsPanel(s *app.State, _ theme.Theme, width, height int, pal renderPalette) string {
-	innerW := max(4, width-2)
-	bodyH := max(1, height-2)
-	content := buildLyricsContent(s, innerW, bodyH, pal)
-	return renderSpotatuiPanel(s.Catalog().Views.LyricsPanelTitle, content, width, height, true, pal)
-}
-
-func renderLyricsOverlay(s *app.State, width, height int, th theme.Theme, pal renderPalette) string {
-	vs := s.Catalog().Views
-	boxW := min(64, max(34, width-8))
-	boxH := max(8, min(height-6, 18))
-	innerW := boxW - 4
-	content := append([]string{lipgloss.NewStyle().Foreground(pal.spotAccent).Bold(true).Render(vs.LyricsPanelTitle)}, buildLyricsContent(s, innerW, boxH-3, pal)...)
-	modal := th.Toast.BorderForeground(pal.spotAccent).Width(boxW - 2).Render(strings.Join(content, "\n"))
 	return lipgloss.Place(width, height, lipgloss.Center, lipgloss.Center, modal)
 }
 

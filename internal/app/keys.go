@@ -84,7 +84,7 @@ func (s *State) handleKey(msg tea.KeyMsg) (*State, tea.Cmd) {
 			s.ShowQualityModal = false
 			return s, nil
 		case "j", "down":
-			if s.QualityIdx < len(QualityOptions)-1 {
+			if s.QualityIdx < len(s.QualityOptions())-1 {
 				s.QualityIdx++
 			}
 			return s, nil
@@ -154,6 +154,10 @@ func (s *State) handleKey(msg tea.KeyMsg) (*State, tea.Cmd) {
 			return s.CycleAudioProfile(1)
 		}
 		return s, nil
+	}
+
+	if s.ShowLyrics && s.LyricsFullscreen {
+		return s.handleLyricsFullscreenKey(key)
 	}
 
 	if s.Focus == FocusSearch {
@@ -275,6 +279,10 @@ func (s *State) handleKey(msg tea.KeyMsg) (*State, tea.Cmd) {
 		}
 	}
 
+	if s.isLyricsModalOpen() {
+		return s.handleLyricsOverlayKey(key)
+	}
+
 	if s.ShowQueue {
 		return s.handleQueueKey(key)
 	}
@@ -363,6 +371,7 @@ func (s *State) handleKey(msg tea.KeyMsg) (*State, tea.Cmd) {
 		}
 		if s.ShowLyrics {
 			s.ShowLyrics = false
+			s.LyricsFullscreen = false
 		}
 		return s, nil
 	case "j", "down":
@@ -479,6 +488,8 @@ func (s *State) handleKey(msg tea.KeyMsg) (*State, tea.Cmd) {
 			return s, nil
 		}
 		return s.ToggleLyrics()
+	case "ctrl+l":
+		return s.ToggleLyricsFullscreen()
 	case "z":
 		if s.ShowLyrics {
 			return s.AdjustLyricsOffset(-0.5)
@@ -886,7 +897,10 @@ func (s *State) CycleChip(delta int) *State {
 	if s.View != ViewHome {
 		return s
 	}
-	n := len(HomeChips)
+	n := len(s.ActiveHomeChips())
+	if n == 0 {
+		return s
+	}
 	s.HomeChip = (s.HomeChip + delta + n) % n
 	s.SelectedIdx = 0
 	s.ScrollOffset = 0

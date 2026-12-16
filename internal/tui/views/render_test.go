@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/charmbracelet/lipgloss"
 	"github.com/e12jassir/iutui/internal/app"
@@ -581,6 +582,56 @@ func TestRenderChannelChaptersLyricsAndThemes(t *testing.T) {
 		}
 		if strings.Contains(out, "LRCLib") || strings.Contains(out, "[z/Z] Sync") {
 			t.Fatalf("expected clean lyrics panel without source badge or bottom hint, got:\n%s", out)
+		}
+	})
+
+	t.Run("lyrics_fullscreen_zen_mode_and_instrumental_break", func(t *testing.T) {
+		for _, dim := range [][2]int{{180, 42}, {140, 40}, {80, 24}, {48, 14}} {
+			s := newTestState(app.ViewHome, dim[0], dim[1])
+			s.ShowLyrics = true
+			s.LyricsFullscreen = true
+			s.LyricsVideoID = "dQw4w9WgXcQ"
+			s.LyricsTrack = "De Música Ligera"
+			s.AudioProfile = "punch"
+			s.Queue = []model.Video{{ID: "next1234567", Title: "Persiana Americana"}}
+			s.PlayerStatus.IsRunning = true
+			s.PlayerStatus.Volume = 85
+			s.PlayerStatus.TimePos = 18
+			s.PlayerStatus.Duration = 212
+			s.Lyrics = lyrics.TrackLyrics{
+				TrackName:  "De Música Ligera",
+				ArtistName: "Soda Stereo",
+				Source:     lyrics.SourceLRCLib,
+				Synced: []lyrics.Line{
+					{Time: 5, EndTime: 15, Text: "Ella durmió"},
+					{Time: 35, Text: "Al calor de las masas"},
+				},
+			}
+			out := Render(s, th, tr)
+			assertBounds(t, out, dim[0], dim[1])
+			if !strings.Contains(out, "De Música Ligera") {
+				t.Fatalf("%dx%d missing header in fullscreen lyrics (or hit too-small screen):\n%s", dim[0], dim[1], out)
+			}
+			// At t=18s after EndTime=15s with next verse at 35s, countdown "♪  ·  ·  ·  0:17" must render.
+			if !strings.Contains(out, "♪  ·  ·  ·  0:17") {
+				t.Fatalf("%dx%d expected instrumental break countdown '♪  ·  ·  ·  0:17' during gap:\n%s", dim[0], dim[1], out)
+			}
+			// Keep Zen canvas strictly clean: no noisy key-hint footer or audio-profile badge.
+			if strings.Contains(out, "punch") || strings.Contains(out, "Espacio pausa") {
+				t.Fatalf("%dx%d fullscreen zen leaked clutter badge/footer:\n%s", dim[0], dim[1], out)
+			}
+			// Must NOT render sidebar chrome ("Suscripciones") in fullscreen zen mode.
+			if strings.Contains(out, "Suscripciones") {
+				t.Fatalf("%dx%d fullscreen lyrics leaked sidebar chrome:\n%s", dim[0], dim[1], out)
+			}
+			// Interactive verse cursor must highlight target timestamp cleanly.
+			s.LyricsCursor = 1
+			outCursor := Render(s, th, tr)
+			s.Close()
+			assertBounds(t, outCursor, dim[0], dim[1])
+			if !strings.Contains(outCursor, "▸ [00:35]") {
+				t.Fatalf("%dx%d expected interactive verse cursor timestamp:\n%s", dim[0], dim[1], outCursor)
+			}
 		}
 	})
 }
@@ -1460,4 +1511,177 @@ func TestRenderSearchFiltersPlaylistChannelAndProPlaybackBounds(t *testing.T) {
 			t.Fatalf("expected matching M3U palette command in modal, got:\n%s", out)
 		}
 	})
+}
+
+func TestRenderLyricsFullscreenDockedPlayerAndModals(t *testing.T) {
+	th := theme.DefaultTheme()
+	tr := thumbs.NewTextRenderer()
+
+	for _, dim := range [][2]int{{120, 36}, {80, 24}, {48, 14}} {
+		s := newTestState(app.ViewHome, dim[0], dim[1])
+		s.ShowLyrics = true
+		s.LyricsFullscreen = true
+		s.LyricsVideoID = "vid001"
+		s.LyricsTrack = "De Música Ligera"
+		s.Lyrics = lyrics.TrackLyrics{
+			TrackName:  "De Música Ligera",
+			ArtistName: "Soda Stereo",
+			Synced: []lyrics.Line{
+				{Time: 5, Text: "Ella durmió"},
+				{Time: 15, Text: "Al calor de las masas"},
+			},
+		}
+		out := Render(s, th, tr)
+		s.Close()
+		assertBounds(t, out, dim[0], dim[1])
+		lines := strings.Split(out, "\n")
+		if len(lines) != dim[1] {
+			t.Fatalf("%dx%d expected exact %d lines with docked player, got %d", dim[0], dim[1], dim[1], len(lines))
+		}
+		if !strings.Contains(lines[dim[1]-5], "╭Reproductor") {
+			t.Fatalf("%dx%d expected docked player top border at y=Height-5, got %q", dim[0], dim[1], lines[dim[1]-5])
+		}
+		if !strings.Contains(lines[dim[1]-2], "󰒮") || !strings.Contains(lines[dim[1]-2], "󰒭") {
+			t.Fatalf("%dx%d expected transport buttons at y=Height-2, got %q", dim[0], dim[1], lines[dim[1]-2])
+		}
+	}
+
+	// Verify exact visual-to-hitbox alignment for BOTH Centered and Split layouts + hover highlight
+	for _, centered := range []bool{true, false} {
+		sAlign := newTestState(app.ViewHome, 120, 36)
+		sAlign.ShowLyrics = true
+		sAlign.LyricsFullscreen = true
+		sAlign.LyricsZenCentered = centered
+		sAlign.LyricsVideoID = "vid001"
+		sAlign.LyricsTrack = "De Música Ligera"
+		sAlign.PlayerStatus.TimePos = 6
+		sAlign.Lyrics = lyrics.TrackLyrics{
+			TrackName:  "De Música Ligera",
+			ArtistName: "Soda Stereo",
+			Synced: []lyrics.Line{
+				{Time: 5, Text: "Ella durmió"},
+				{Time: 18, Text: "Al calor de las masas"},
+			},
+		}
+		geom := sAlign.LyricsFullscreenLayout()
+		outBase := Render(sAlign, th, tr)
+		baseLines := strings.Split(outBase, "\n")
+
+		// Every pill's Y row in rendered output must contain its label text
+		for _, p := range geom.Pills {
+			if !strings.Contains(baseLines[p.Y], strings.TrimSpace(p.Label)) {
+				t.Fatalf("centered=%v pill %q expected on rendered line %d, got %q", centered, p.Label, p.Y, baseLines[p.Y])
+			}
+		}
+		// Verse 1's mapped Y row in rendered output must contain "Al calor de las masas"
+		v1Y := -1
+		for ry, idx := range geom.RowVerse {
+			if idx == 1 {
+				v1Y = geom.StageY0 + ry
+				break
+			}
+		}
+		if v1Y < 0 || !strings.Contains(baseLines[v1Y], "Al calor de las masas") {
+			t.Fatalf("centered=%v expected verse 1 at rendered row %d, line=%q", centered, v1Y, baseLines[max(0, v1Y)])
+		}
+
+		// Hovering verse 1 adds timestamp preview on that exact row without shifting row count or row Y
+		sAlign.LyricsHoverIdx = 1
+		outHover := Render(sAlign, th, tr)
+		hoverLines := strings.Split(outHover, "\n")
+		sAlign.Close()
+		assertBounds(t, outHover, 120, 36)
+		if !strings.Contains(hoverLines[v1Y], "▸ [00:18] Al calor de las masas") {
+			t.Fatalf("centered=%v expected hover highlight on exact row %d, got %q", centered, v1Y, hoverLines[v1Y])
+		}
+	}
+
+	// Ultra-small zoomed fallback (36x10) still renders cleanly without overflowing bounds
+	sSmall := newTestState(app.ViewHome, 36, 10)
+	defer sSmall.Close()
+	sSmall.ShowLyrics = true
+	sSmall.LyricsFullscreen = true
+	sSmall.LyricsTrack = "De Música Ligera"
+	outSmall := Render(sSmall, th, tr)
+	assertBounds(t, outSmall, 36, 10)
+
+	// Modal opened over zoomed Ctrl+L (60x20) renders modal instead of TooSmall screen
+	sZoomModal := newTestState(app.ViewHome, 60, 20)
+	defer sZoomModal.Close()
+	sZoomModal.ShowLyrics = true
+	sZoomModal.LyricsFullscreen = true
+	sZoomModal.ShowChapters = true
+	sZoomModal.Chapters = []player.Chapter{{Title: "Intro Guitar", Time: 0}}
+	outZoomModal := Render(sZoomModal, th, tr)
+	assertBounds(t, outZoomModal, 60, 20)
+	if !strings.Contains(outZoomModal, "Intro Guitar") {
+		t.Fatalf("expected Chapters modal rendered over zoomed Ctrl+L (60x20), got:\n%s", outZoomModal)
+	}
+}
+
+func TestRenderKaraokeWrappedPreservesGraphemeClusters(t *testing.T) {
+	prevProfile := lipgloss.ColorProfile()
+	lipgloss.SetColorProfile(0)
+	defer lipgloss.SetColorProfile(prevProfile)
+
+	sung := lipgloss.NewStyle().Foreground(lipgloss.Color("#FF4D6D")).Bold(true)
+	unsung := lipgloss.NewStyle().Foreground(lipgloss.Color("#FFFFFF")).Bold(true)
+
+	// Decomposed NFD accents + variation selector heart + ZWJ singer emoji
+	line := "Cancio\u0301n \u2764\ufe0f \U0001f469\u200d\U0001f3a4 viva"
+	for step := 1; step < 20; step++ {
+		prog := float64(step) / 20.0
+		rows := renderKaraokeWrapped([]string{line}, prog, "▶ ", "  ", sung, unsung)
+		if len(rows) != 1 {
+			t.Fatalf("expected 1 rendered row, got %d", len(rows))
+		}
+		got := rows[0]
+		if !utf8.ValidString(got) {
+			t.Fatalf("invalid UTF-8 at progress %.2f: %q", prog, got)
+		}
+		if !strings.Contains(got, "o\u0301") {
+			t.Fatalf("combining acute accent split from base 'o' at progress %.2f: %q", prog, got)
+		}
+		if !strings.Contains(got, "\u2764\ufe0f") {
+			t.Fatalf("variation selector split from heart at progress %.2f: %q", prog, got)
+		}
+		if !strings.Contains(got, "\U0001f469\u200d\U0001f3a4") {
+			t.Fatalf("ZWJ emoji sequence split across styles at progress %.2f: %q", prog, got)
+		}
+	}
+}
+
+func TestRenderQualityOverlayLocalizedAndCleanQueueUTF8(t *testing.T) {
+	th := theme.DefaultTheme()
+	tr := thumbs.NewTextRenderer()
+
+	s := newTestState(app.ViewHome, 120, 36)
+	defer s.Close()
+	s.SetLangPref("en")
+	s.ShowQualityModal = true
+	out := Render(s, th, tr)
+	assertBounds(t, out, 120, 36)
+	if strings.Contains(out, "Máxima") || strings.Contains(out, "Solo Audio") {
+		t.Fatalf("expected English quality options in renderQualityOverlay, got Spanish:\n%s", out)
+	}
+
+	// Multi-byte case-folding characters ('İ' 2B -> 'i' 1B, 'Ⱥ' 2B -> 'ⱥ' 3B) must never corrupt UTF-8 or panic
+	cases := []struct {
+		rawTitle  string
+		rawArtist string
+		wantSong  string
+	}{
+		{rawTitle: "İbrahim Tatlıses - Aramam", rawArtist: "İbrahim Tatlıses", wantSong: "Aramam"},
+		{rawTitle: "Ⱥlpha - Song", rawArtist: "Ⱥlpha", wantSong: "Song"},
+		{rawTitle: "Ⱥ - X", rawArtist: "Ⱥ", wantSong: "X"},
+	}
+	for _, tc := range cases {
+		song, artist := cleanQueueSongAndArtist(tc.rawTitle, tc.rawArtist, "Mix")
+		if !utf8.ValidString(song) || !utf8.ValidString(artist) {
+			t.Fatalf("invalid UTF-8 from cleanQueueSongAndArtist(%q, %q): song=%q artist=%q", tc.rawTitle, tc.rawArtist, song, artist)
+		}
+		if song != tc.wantSong {
+			t.Fatalf("cleanQueueSongAndArtist(%q, %q) song = %q, want %q", tc.rawTitle, tc.rawArtist, song, tc.wantSong)
+		}
+	}
 }

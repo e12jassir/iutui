@@ -121,6 +121,7 @@ func (s *State) OpenDetails(preferCurrent bool) (*State, tea.Cmd) {
 	}
 
 	s.ShowLyrics = false
+	s.LyricsFullscreen = false
 	s.ShowQueue = false
 	s.CloseAllModals()
 	s.ShowDetails = true
@@ -534,11 +535,20 @@ func (s *State) detailsPanelHit(x, y int) (inside bool, closeHit bool, tabHit in
 		}
 	}
 	if s.DetailsTab == 2 && len(s.Details.Related) > 0 {
-		// Each related item uses 3 rows starting at topY+3
+		// Match buildDetailsContent & buildDetailsRelatedBody scroll window.
+		bodyH := max(1, boxH-2)
+		areaH := max(1, bodyH-3)
+		visItems := max(1, areaH/3)
+		start := 0
+		if s.DetailsRelatedIdx >= visItems {
+			start = s.DetailsRelatedIdx - visItems + 1
+		}
+		end := min(len(s.Details.Related), start+visItems)
 		itemStartY := topY + 3
-		if y >= itemStartY && y < topY+boxH-2 {
-			idx := (y - itemStartY) / 3
-			if idx >= 0 && idx < len(s.Details.Related) {
+		if y >= itemStartY && y < itemStartY+areaH {
+			relRow := (y - itemStartY) / 3
+			idx := start + relRow
+			if relRow >= 0 && idx >= start && idx < end {
 				relIdx = idx
 			}
 		}

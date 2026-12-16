@@ -2,8 +2,6 @@ package app
 
 import (
 	"context"
-	"fmt"
-	"math"
 	"strings"
 	"time"
 
@@ -11,7 +9,6 @@ import (
 	"github.com/e12jassir/iutui/internal/catalog"
 	"github.com/e12jassir/iutui/internal/download"
 	"github.com/e12jassir/iutui/internal/i18n"
-	"github.com/e12jassir/iutui/internal/lyrics"
 	"github.com/e12jassir/iutui/internal/model"
 	"github.com/e12jassir/iutui/internal/player"
 	"github.com/e12jassir/iutui/internal/tui/theme"
@@ -219,8 +216,42 @@ func (s *State) ToggleLikeActive() (*State, tea.Cmd) {
 	return s.ToggleLikeVideo(v)
 }
 
+type homeChipsProvider interface {
+	HomeChips() []catalog.HomeChip
+	FeedByChip(ctx context.Context, token string) ([]model.Video, error)
+}
+
 func (s *State) maybeFetchLiveChip() tea.Cmd {
-	if s.View != ViewHome || s.HomeChip != 1 || s.Deps.Catalog == nil || s.Syncing {
+	if s.View != ViewHome || s.Deps.Catalog == nil || s.Syncing {
+		return nil
+	}
+	if s.ActiveTab == model.TabHome {
+		chip := s.ActiveHomeChip()
+		if chip.Token != "" {
+			if cached, ok := s.RemoteChipVideos[chip.Token]; ok && len(cached) > 0 {
+				return nil
+			}
+			if s.RemoteChipLoading == chip.Token {
+				return nil
+			}
+			hp, ok := s.Deps.Catalog.(homeChipsProvider)
+			if !ok {
+				return nil
+			}
+			s.remoteChipSeq++
+			seq := s.remoteChipSeq
+			tok := chip.Token
+			s.RemoteChipLoading = tok
+			chipCmd := func() tea.Msg {
+				ctx, cancel := context.WithTimeout(s.appCtx, feedTimeout)
+				defer cancel()
+				videos, err := hp.FeedByChip(ctx, tok)
+				return RemoteHomeChipMsg{Seq: seq, Token: tok, Videos: videos, Err: err}
+			}
+			return tea.Batch(chipCmd, s.ensureAnimTick())
+		}
+	}
+	if s.HomeChip != 1 {
 		return nil
 	}
 	if s.ActiveTab != model.TabHome && s.ActiveTab != model.TabMusic {
@@ -248,17 +279,22 @@ func (s *State) loadFeedCmd(tab model.Tab, forceRefresh bool) tea.Cmd {
 	if s.Deps.Catalog == nil {
 		return nil
 	}
+	if s.feedSeq == nil {
+		s.feedSeq = make(map[model.Tab]uint64)
+	}
+	s.feedSeq[tab]++
+	seq := s.feedSeq[tab]
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(s.appCtx, feedTimeout)
 		defer cancel()
 		if forceRefresh {
 			if r, ok := s.Deps.Catalog.(feedRefresher); ok {
 				videos, err := r.RefreshFeed(ctx, tab)
-				return FeedLoadedMsg{Tab: tab, Videos: videos, Err: err}
+				return FeedLoadedMsg{Tab: tab, Seq: seq, Videos: videos, Err: err}
 			}
 		}
 		videos, err := s.Deps.Catalog.Feed(ctx, tab)
-		return FeedLoadedMsg{Tab: tab, Videos: videos, Err: err}
+		return FeedLoadedMsg{Tab: tab, Seq: seq, Videos: videos, Err: err}
 	}
 }
 
@@ -685,194 +721,6 @@ func (s *State) OpenChapters() (*State, tea.Cmd) {
 		chapters, err := cp.Chapters(ctx)
 		return ChaptersLoadedMsg{Chapters: chapters, Err: err}
 	}
-}
-
-// ToggleLyrics toggles the synced lyrics panel and fetches lyrics for the active or selected track.
-func (s *State) ToggleLyrics() (*State, tea.Cmd) {
-	defer s.syncMouseSnapshot()
-	if s.ShowLyrics {
-		s.ShowLyrics = false
-		return s, nil
-	}
-	var videoID, title, channel, durStr string
-	if s.PlayLoading && strings.TrimSpace(s.PlayLoadingTitle) != "" {
-		title = strings.TrimSpace(s.PlayLoadingTitle)
-		if s.CurrentPlaying.ID != "" && strings.TrimSpace(s.CurrentPlaying.Title) == title {
-			videoID = s.CurrentPlaying.ID
-			channel = strings.TrimSpace(s.CurrentPlaying.Channel)
-			durStr = s.CurrentPlaying.Duration
-		} else if matched := s.findVideoForTitle(title); matched.Title != "" {
-			videoID = matched.ID
-			channel = strings.TrimSpace(matched.Channel)
-			durStr = matched.Duration
-		}
-	} else if s.PlayerStatus.IsRunning && strings.TrimSpace(s.PlayerStatus.Title) != "" {
-		title = strings.TrimSpace(s.PlayerStatus.Title)
-		if s.CurrentPlaying.ID != "" && strings.TrimSpace(s.CurrentPlaying.Title) == title {
-			videoID = s.CurrentPlaying.ID
-			channel = strings.TrimSpace(s.CurrentPlaying.Channel)
-			durStr = s.CurrentPlaying.Duration
-		} else if matched := s.findVideoForTitle(title); matched.Title != "" {
-			videoID = matched.ID
-			channel = strings.TrimSpace(matched.Channel)
-			durStr = matched.Duration
-		}
-	} else if strings.TrimSpace(s.CurrentPlaying.Title) != "" {
-		videoID = s.CurrentPlaying.ID
-		title = strings.TrimSpace(s.CurrentPlaying.Title)
-		channel = strings.TrimSpace(s.CurrentPlaying.Channel)
-		durStr = s.CurrentPlaying.Duration
-	} else if v, ok := s.SelectedVideo(); ok {
-		videoID = v.ID
-		title = strings.TrimSpace(v.Title)
-		channel = strings.TrimSpace(v.Channel)
-		durStr = v.Duration
-	}
-	if title == "" {
-		return s, s.toastCmd(s.Catalog().App.ToastSelectTrackFirst)
-	}
-	s.ShowQueue = false
-	s.ShowDetails = false
-	s.ShowLyrics = true
-	if title == s.LyricsTrack && !s.LyricsLoading && (len(s.Lyrics.Synced) > 0 || len(s.Lyrics.Plain) > 0) {
-		return s, nil
-	}
-	var dur float64
-	if s.PlayerStatus.IsRunning && strings.TrimSpace(s.PlayerStatus.Title) == title {
-		dur = s.PlayerStatus.Duration
-	}
-	if dur <= 0 {
-		dur = float64(parseDurationSeconds(durStr))
-	}
-	cmd := s.startLyricsFetch(videoID, title, channel, dur)
-	return s, tea.Batch(cmd, s.ensureAnimTick())
-}
-
-func (s *State) startLyricsFetch(videoID, title, channel string, durationSec float64) tea.Cmd {
-	if strings.TrimSpace(title) == "" {
-		return nil
-	}
-	if s.lyricsCancel != nil {
-		s.lyricsCancel()
-	}
-	s.lyricsSeq++
-	seq := s.lyricsSeq
-	s.LyricsLoading = true
-	s.LyricsTrack = title
-	s.LyricsErr = ""
-	s.LyricsScroll = 0
-	s.Lyrics = lyrics.TrackLyrics{}
-	if videoID != s.LyricsVideoID {
-		s.LyricsPreferSource = ""
-	}
-	s.LyricsVideoID = videoID
-
-	client := s.Deps.LyricsClient
-	if client == nil {
-		client = lyrics.NewClient()
-		s.Deps.LyricsClient = client
-	}
-	if videoID != "" {
-		s.LyricsOffset = client.GetOffset(videoID)
-	} else {
-		s.LyricsOffset = 0
-	}
-	prefer := s.LyricsPreferSource
-	lyricsLang := s.Lang
-	if lyricsLang == "" {
-		lyricsLang = "es"
-	}
-
-	ctx, cancel := context.WithTimeout(s.appCtx, lyricsTimeout)
-	s.lyricsCancel = cancel
-
-	return func() tea.Msg {
-		tl, err := client.FetchWithOptions(ctx, videoID, title, channel, lyrics.FetchOptions{
-			Duration:     durationSec,
-			PreferSource: prefer,
-			Lang:         lyricsLang,
-		})
-		return LyricsLoadedMsg{Seq: seq, Track: title, Lyrics: tl, Err: err}
-	}
-}
-
-// AdjustLyricsOffset shifts the active lyric sync offset by delta seconds, persists it, and shows a toast.
-func (s *State) AdjustLyricsOffset(delta float64) (*State, tea.Cmd) {
-	if !s.ShowLyrics {
-		return s, nil
-	}
-	next := math.Round((s.LyricsOffset+delta)*10) / 10
-	if next < -60.0 {
-		next = -60.0
-	} else if next > 60.0 {
-		next = 60.0
-	}
-	if math.Abs(next) < 0.05 {
-		next = 0
-	}
-	s.LyricsOffset = next
-	if s.Deps.LyricsClient != nil && s.LyricsVideoID != "" {
-		_ = s.Deps.LyricsClient.SetOffset(s.LyricsVideoID, next)
-	}
-	as := s.Catalog().App
-	msg := as.ToastLyricsSyncReset
-	if next != 0 {
-		msg = i18n.Format(as.ToastLyricsSyncFmt, map[string]string{"offset": fmt.Sprintf("%+.1f", next)})
-	}
-	return s, s.toastCmd(msg)
-}
-
-// ResetLyricsOffset resets the active lyric sync offset to 0.0s and clears any persisted offset.
-func (s *State) ResetLyricsOffset() (*State, tea.Cmd) {
-	if !s.ShowLyrics {
-		return s, nil
-	}
-	s.LyricsOffset = 0
-	if s.Deps.LyricsClient != nil && s.LyricsVideoID != "" {
-		_ = s.Deps.LyricsClient.SetOffset(s.LyricsVideoID, 0)
-	}
-	return s, s.toastCmd(s.Catalog().App.ToastLyricsSyncReset)
-}
-
-// CycleLyricsSource toggles preferred lyrics source between YouTube captions and LRCLib and refetches.
-func (s *State) CycleLyricsSource() (*State, tea.Cmd) {
-	if !s.ShowLyrics || strings.TrimSpace(s.LyricsTrack) == "" {
-		return s, nil
-	}
-	as := s.Catalog().App
-	var nextSrc, label string
-	if strings.HasPrefix(s.Lyrics.Source, "youtube") || s.LyricsPreferSource == lyrics.SourceYouTube {
-		nextSrc = lyrics.SourceLRCLib
-		label = as.ToastLyricsSourceLRCLib
-	} else {
-		nextSrc = lyrics.SourceYouTube
-		label = as.ToastLyricsSourceYT
-	}
-
-	videoID := s.LyricsVideoID
-	title := s.LyricsTrack
-	channel := ""
-	dur := s.PlayerStatus.Duration
-	if s.CurrentPlaying.Title == title || (videoID != "" && s.CurrentPlaying.ID == videoID) {
-		channel = strings.TrimSpace(s.CurrentPlaying.Channel)
-		if dur <= 0 {
-			dur = float64(parseDurationSeconds(s.CurrentPlaying.Duration))
-		}
-	} else {
-		v := s.findVideoForTitle(title)
-		channel = strings.TrimSpace(v.Channel)
-		if dur <= 0 {
-			dur = float64(parseDurationSeconds(v.Duration))
-		}
-		if videoID == "" && v.ID != "" {
-			videoID = v.ID
-			s.LyricsVideoID = videoID
-		}
-	}
-	s.LyricsPreferSource = nextSrc
-
-	cmd := s.startLyricsFetch(videoID, title, channel, dur)
-	return s, tea.Batch(s.toastCmd(label), cmd, s.ensureAnimTick())
 }
 
 func (s *State) findVideoForTitle(title string) model.Video {

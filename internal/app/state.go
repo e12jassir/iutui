@@ -68,10 +68,42 @@ const (
 	FocusSidebar
 )
 
-// Chip defines a local filter pill over loaded videos.
+// Chip defines a local or remote YouTube Home filter pill.
 type Chip struct {
 	Label string
+	Token string
 	Match func(v model.Video, s *State) bool
+}
+
+// ActiveHomeChips returns the filter pills for the current Home/Music tab.
+// On TabHome with authenticated remote chips loaded, YouTube's real topic chips
+// (e.g. Gaming, Software Development, AI) appear alongside Todo / En vivo / Guardados / Vistos.
+func (s *State) ActiveHomeChips() []Chip {
+	if s.ActiveTab != model.TabHome || len(s.RemoteHomeChips) == 0 {
+		return HomeChips
+	}
+	maxRemote := min(6, len(s.RemoteHomeChips))
+	out := make([]Chip, 0, len(HomeChips)+maxRemote)
+	out = append(out, HomeChips[0], HomeChips[1])
+	for i := 0; i < maxRemote; i++ {
+		rc := s.RemoteHomeChips[i]
+		out = append(out, Chip{Label: rc.Label, Token: rc.Token})
+	}
+	out = append(out, HomeChips[2:]...)
+	return out
+}
+
+// ActiveHomeChip returns the currently selected Home/Music chip safely clamped.
+func (s *State) ActiveHomeChip() Chip {
+	chips := s.ActiveHomeChips()
+	if len(chips) == 0 {
+		return Chip{}
+	}
+	idx := s.HomeChip
+	if idx < 0 || idx >= len(chips) {
+		idx = 0
+	}
+	return chips[idx]
 }
 
 // HomeChips are the filter pills available in the Home/Music grid view.
@@ -250,14 +282,20 @@ type State struct {
 	PaletteQuery        string
 	PaletteIdx          int
 	ShowLyrics          bool
+	LyricsFullscreen    bool
+	LyricsZenCentered   bool
 	LyricsLoading       bool
 	Lyrics              lyrics.TrackLyrics
 	LyricsErr           string
 	LyricsTrack         string
 	LyricsScroll        int
+	LyricsCursor        int
+	LyricsHoverIdx      int
 	LyricsVideoID       string
 	LyricsOffset        float64
 	LyricsPreferSource  string
+	lyricsFetchedDur    float64
+	SeekDragging        bool
 	ABLoopASet          bool
 	ABLoopBSet          bool
 	ABLoopA             float64
@@ -320,10 +358,15 @@ type State struct {
 	Height        int
 	Ready         bool
 
-	LiveLoading     map[model.Tab]bool
-	FeedMoreLoading map[model.Tab]bool
-	feedMoreSeq     uint64
-	metaRequested   map[string]bool
+	LiveLoading       map[model.Tab]bool
+	FeedMoreLoading   map[model.Tab]bool
+	RemoteHomeChips   []catalog.HomeChip
+	RemoteChipVideos  map[string][]model.Video
+	RemoteChipLoading string
+	remoteChipSeq     uint64
+	feedSeq           map[model.Tab]uint64
+	feedMoreSeq       uint64
+	metaRequested     map[string]bool
 
 	LastInteractionAt        time.Time
 	AutoplayTracksSinceInput int
@@ -482,6 +525,11 @@ func NewState(deps Dependencies) *State {
 		FeedMoreLoading:    make(map[model.Tab]bool),
 		DownloadProgress:   make(map[string]download.Item),
 		SuggestIdx:         -1,
+		LyricsCursor:       -1,
+		LyricsHoverIdx:     -1,
+		LyricsZenCentered:  true,
+		feedSeq:            make(map[model.Tab]uint64),
+		RemoteChipVideos:   make(map[string][]model.Video),
 		metaRequested:      make(map[string]bool),
 		lastPlaylistPos:    -1,
 		PlayerStatus:       player.Status{Speed: speed, PlaylistPos: -1},
@@ -634,7 +682,7 @@ func (s *State) HasPlayerBar() bool {
 
 // IsAnimating reports whether any loading/syncing animation is active.
 func (s *State) IsAnimating() bool {
-	return s.Syncing || s.SearchPending || s.SearchMoreLoading || s.PlayLoading || s.ChannelPending || s.ChannelMoreLoading || s.PlaylistPending || s.PlaylistMoreLoading || s.LyricsLoading || s.DetailsLoading || s.CommentsLoading || s.CommentsMoreLoading || s.LiveLoading[s.ActiveTab] || s.FeedMoreLoading[s.ActiveTab]
+	return s.Syncing || s.SearchPending || s.SearchMoreLoading || s.PlayLoading || s.ChannelPending || s.ChannelMoreLoading || s.PlaylistPending || s.PlaylistMoreLoading || s.LyricsLoading || s.DetailsLoading || s.CommentsLoading || s.CommentsMoreLoading || s.LiveLoading[s.ActiveTab] || s.FeedMoreLoading[s.ActiveTab] || s.RemoteChipLoading != ""
 }
 
 // RegisterUserActivity records a user interaction and resets the idle autoplay counter.
@@ -718,6 +766,11 @@ func (s *State) VisibleItems() []model.Video {
 		return s.PlaylistVideos
 	}
 	src := s.Feeds[s.ActiveTab]
+	activeChip := s.ActiveHomeChip()
+	isRemoteChip := s.ActiveTab == model.TabHome && activeChip.Token != ""
+	if isRemoteChip {
+		src = s.RemoteChipVideos[activeChip.Token]
+	}
 	var firstID, lastID string
 	var srcPtr uintptr
 	if len(src) > 0 {
@@ -767,8 +820,8 @@ func (s *State) VisibleItems() []model.Video {
 			items = interleaveByChannel(items)
 		}
 	}
-	if s.ActiveTab == model.TabHome || s.ActiveTab == model.TabMusic {
-		items = filterByChip(items, HomeChips, s.HomeChip, s)
+	if (s.ActiveTab == model.TabHome || s.ActiveTab == model.TabMusic) && !isRemoteChip {
+		items = filterByChip(items, s.ActiveHomeChips(), s.HomeChip, s)
 	}
 	if items == nil {
 		items = []model.Video{}

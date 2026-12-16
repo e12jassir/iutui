@@ -242,30 +242,31 @@ type AppStrings struct {
 	ToastExportNoPlaylist string
 
 	// Command Palette actions
-	PalDetails       string
-	PalDetailsActive string
-	PalSearchFilters string
-	PalPlaylists     string
-	PalExportM3U     string
-	PalMute          string
-	PalABLoop        string
-	PalSleepTimer    string
-	PalLyrics        string
-	PalChapters      string
-	PalQueue         string
-	PalQuality       string
-	PalAudioProfile  string
-	PalToggleVideo   string
-	PalSubtitles     string
-	PalPiP           string
-	PalSponsorBlock  string
-	PalAutoplay      string
-	PalTheme         string
-	PalSettings      string
-	PalCopyURL       string
-	PalOpenBrowser   string
-	PalRefresh       string
-	PalHelp          string
+	PalDetails          string
+	PalDetailsActive    string
+	PalSearchFilters    string
+	PalPlaylists        string
+	PalExportM3U        string
+	PalMute             string
+	PalABLoop           string
+	PalSleepTimer       string
+	PalLyrics           string
+	PalLyricsFullscreen string
+	PalChapters         string
+	PalQueue            string
+	PalQuality          string
+	PalAudioProfile     string
+	PalToggleVideo      string
+	PalSubtitles        string
+	PalPiP              string
+	PalSponsorBlock     string
+	PalAutoplay         string
+	PalTheme            string
+	PalSettings         string
+	PalCopyURL          string
+	PalOpenBrowser      string
+	PalRefresh          string
+	PalHelp             string
 
 	// Update toasts & errors
 	ErrCatalogUnconfigured string
@@ -521,30 +522,31 @@ func esAppStrings() AppStrings {
 		ToastPlaylistExported: "✓ Playlist exportada a {path}",
 		ToastExportNoPlaylist: "Abre o crea una playlist local primero para exportar M3U",
 
-		PalDetails:       "Detalles, comentarios y relacionados (video seleccionado)",
-		PalDetailsActive: "Detalles y comentarios (reproducción actual)",
-		PalSearchFilters: "Filtros de búsqueda de YouTube",
-		PalPlaylists:     "Guardar en / gestionar playlists locales",
-		PalExportM3U:     "Exportar playlist local a archivo M3U",
-		PalMute:          "Silenciar / reactivar audio (mpv)",
-		PalABLoop:        "Loop A-B (fijar A, B o limpiar)",
-		PalSleepTimer:    "Temporizador de apagado (15m / 30m / 60m / pista)",
-		PalLyrics:        "Ver letras sincronizadas / subtítulos CC",
-		PalChapters:      "Abrir capítulos del video",
-		PalQueue:         "Ver / editar cola de reproducción",
-		PalQuality:       "Calidad de video y modo solo audio",
-		PalAudioProfile:  "Cambiar perfil de audio Hi-Fi / EQ en vivo",
-		PalToggleVideo:   "Alternar video <-> solo audio en vivo",
-		PalSubtitles:     "Activar / ocultar subtítulos en mpv",
-		PalPiP:           "Ventana flotante Picture-in-Picture",
-		PalSponsorBlock:  "Alternar salto automático SponsorBlock",
-		PalAutoplay:      "Alternar reproducción automática",
-		PalTheme:         "Cambiar paleta de tema visual",
-		PalSettings:      "Abrir configuración",
-		PalCopyURL:       "Copiar enlace de YouTube al portapapeles",
-		PalOpenBrowser:   "Abrir en navegador predeterminado",
-		PalRefresh:       "Recargar vista / búsqueda actual",
-		PalHelp:          "Mostrar ayuda y atajos",
+		PalDetails:          "Detalles, comentarios y relacionados (video seleccionado)",
+		PalDetailsActive:    "Detalles y comentarios (reproducción actual)",
+		PalSearchFilters:    "Filtros de búsqueda de YouTube",
+		PalPlaylists:        "Guardar en / gestionar playlists locales",
+		PalExportM3U:        "Exportar playlist local a archivo M3U",
+		PalMute:             "Silenciar / reactivar audio (mpv)",
+		PalABLoop:           "Loop A-B (fijar A, B o limpiar)",
+		PalSleepTimer:       "Temporizador de apagado (15m / 30m / 60m / pista)",
+		PalLyrics:           "Ver letras sincronizadas / subtítulos CC",
+		PalLyricsFullscreen: "Letras en pantalla completa (modo zen)",
+		PalChapters:         "Abrir capítulos del video",
+		PalQueue:            "Ver / editar cola de reproducción",
+		PalQuality:          "Calidad de video y modo solo audio",
+		PalAudioProfile:     "Cambiar perfil de audio Hi-Fi / EQ en vivo",
+		PalToggleVideo:      "Alternar video <-> solo audio en vivo",
+		PalSubtitles:        "Activar / ocultar subtítulos en mpv",
+		PalPiP:              "Ventana flotante Picture-in-Picture",
+		PalSponsorBlock:     "Alternar salto automático SponsorBlock",
+		PalAutoplay:         "Alternar reproducción automática",
+		PalTheme:            "Cambiar paleta de tema visual",
+		PalSettings:         "Abrir configuración",
+		PalCopyURL:          "Copiar enlace de YouTube al portapapeles",
+		PalOpenBrowser:      "Abrir en navegador predeterminado",
+		PalRefresh:          "Recargar vista / búsqueda actual",
+		PalHelp:             "Mostrar ayuda y atajos",
 
 		ErrCatalogUnconfigured: "catálogo no configurado",
 		ErrLyricsNotFound:      "Sin letra encontrada",
@@ -800,30 +802,31 @@ func enAppStrings() AppStrings {
 		ToastPlaylistExported: "✓ Playlist exported to {path}",
 		ToastExportNoPlaylist: "Open or create a local playlist first to export M3U",
 
-		PalDetails:       "Video details, comments & related (selected)",
-		PalDetailsActive: "Video details & comments (now playing)",
-		PalSearchFilters: "YouTube search filters",
-		PalPlaylists:     "Save to / manage local playlists",
-		PalExportM3U:     "Export local playlist to M3U file",
-		PalMute:          "Mute / unmute audio (mpv)",
-		PalABLoop:        "A-B Loop (set A, B, or clear)",
-		PalSleepTimer:    "Sleep timer (15m / 30m / 60m / track)",
-		PalLyrics:        "Toggle synced lyrics / YouTube captions",
-		PalChapters:      "Open video chapters",
-		PalQueue:         "Open live playback queue",
-		PalQuality:       "Video quality & audio-only modal",
-		PalAudioProfile:  "Cycle live Hi-Fi / EQ audio profile",
-		PalToggleVideo:   "Switch live video <-> audio-only",
-		PalSubtitles:     "Toggle mpv subtitles (CC)",
-		PalPiP:           "Toggle Picture-in-Picture window",
-		PalSponsorBlock:  "Toggle SponsorBlock auto-skip",
-		PalAutoplay:      "Toggle continuous autoplay",
-		PalTheme:         "Cycle color theme",
-		PalSettings:      "Open Settings Studio",
-		PalCopyURL:       "Copy YouTube URL to clipboard",
-		PalOpenBrowser:   "Open in default browser",
-		PalRefresh:       "Refresh current view / search",
-		PalHelp:          "Show keyboard shortcuts help",
+		PalDetails:          "Video details, comments & related (selected)",
+		PalDetailsActive:    "Video details & comments (now playing)",
+		PalSearchFilters:    "YouTube search filters",
+		PalPlaylists:        "Save to / manage local playlists",
+		PalExportM3U:        "Export local playlist to M3U file",
+		PalMute:             "Mute / unmute audio (mpv)",
+		PalABLoop:           "A-B Loop (set A, B, or clear)",
+		PalSleepTimer:       "Sleep timer (15m / 30m / 60m / track)",
+		PalLyrics:           "Toggle synced lyrics / YouTube captions",
+		PalLyricsFullscreen: "Fullscreen lyrics (zen mode)",
+		PalChapters:         "Open video chapters",
+		PalQueue:            "Open live playback queue",
+		PalQuality:          "Video quality & audio-only modal",
+		PalAudioProfile:     "Cycle live Hi-Fi / EQ audio profile",
+		PalToggleVideo:      "Switch live video <-> audio-only",
+		PalSubtitles:        "Toggle mpv subtitles (CC)",
+		PalPiP:              "Toggle Picture-in-Picture window",
+		PalSponsorBlock:     "Toggle SponsorBlock auto-skip",
+		PalAutoplay:         "Toggle continuous autoplay",
+		PalTheme:            "Cycle color theme",
+		PalSettings:         "Open Settings Studio",
+		PalCopyURL:          "Copy YouTube URL to clipboard",
+		PalOpenBrowser:      "Open in default browser",
+		PalRefresh:          "Refresh current view / search",
+		PalHelp:             "Show keyboard shortcuts help",
 
 		ErrCatalogUnconfigured: "catalog not configured",
 		ErrLyricsNotFound:      "No lyrics found",

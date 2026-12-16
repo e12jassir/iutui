@@ -137,10 +137,15 @@ type ViewStrings struct {
 	ChaptersFooter string
 
 	// Overlays: Lyrics
-	LyricsSearching   string
-	LyricsCloseHint   string
-	LyricsUnavailable string
-	LyricsPanelTitle  string
+	LyricsSearching        string
+	LyricsCloseHint        string
+	LyricsTryAltHint       string
+	LyricsUnavailable      string
+	LyricsPanelTitle       string
+	LyricsInstrumental     string
+	LyricsFullscreenFooter string
+	LyricsManualScrollTag  string
+	LyricsUpNextPrefix     string
 
 	// Video Details & Comments
 	DetailsPanelTitle     string
@@ -304,24 +309,29 @@ func esViewStrings() ViewStrings {
 		ChaptersTitle:  "📑 Capítulos del video",
 		ChaptersFooter: "  [j/k] Navegar · [Enter/Click] Saltar · [Esc/o] Cerrar",
 
-		LyricsSearching:   "Buscando letra...",
-		LyricsCloseHint:   "[L] o [Esc] para cerrar",
-		ViewsSuffix:       "vistas",
-		WatchingSuffix:    "viendo",
-		TabHome:           "Inicio",
-		TabMusic:          "Música",
-		TabSubscriptions:  "Suscripciones",
-		TabHistory:        "Historial",
-		TabWatchLater:     "Ver más tarde",
-		TabPlaylists:      "Playlists",
-		TabLiked:          "Me gusta",
-		TabDownloads:      "Descargas",
-		TabUnknown:        "Desconocido",
-		ShortTabSubs:      "Subs",
-		ShortTabDownloads: "Desc",
-		ShortTabHistory:   "Hist",
-		LyricsUnavailable: "Sin letra disponible",
-		LyricsPanelTitle:  "♫ Letras",
+		LyricsSearching:        "Buscando letra...",
+		LyricsCloseHint:        "[L] o [Esc] para cerrar",
+		LyricsTryAltHint:       "[y] probar otra fuente · [L] cerrar",
+		ViewsSuffix:            "vistas",
+		WatchingSuffix:         "viendo",
+		TabHome:                "Inicio",
+		TabMusic:               "Música",
+		TabSubscriptions:       "Suscripciones",
+		TabHistory:             "Historial",
+		TabWatchLater:          "Ver más tarde",
+		TabPlaylists:           "Playlists",
+		TabLiked:               "Me gusta",
+		TabDownloads:           "Descargas",
+		TabUnknown:             "Desconocido",
+		ShortTabSubs:           "Subs",
+		ShortTabDownloads:      "Desc",
+		ShortTabHistory:        "Hist",
+		LyricsUnavailable:      "Sin letra disponible",
+		LyricsPanelTitle:       "♫ Letras",
+		LyricsInstrumental:     "♪  ·  ·  ·",
+		LyricsFullscreenFooter: "Espacio pausa · j/k+Enter saltar · ,/. ±10s · z/Z sync · y fuente · v vista · F panel · Esc salir",
+		LyricsManualScrollTag:  "scroll manual · [0] centrar",
+		LyricsUpNextPrefix:     "Siguiente",
 
 		DetailsPanelTitle:     " 󰋼 Detalles del video",
 		DetailsTabInfo:        "Info",
@@ -482,24 +492,29 @@ func enViewStrings() ViewStrings {
 		ChaptersTitle:  "📑 Video Chapters",
 		ChaptersFooter: "  [j/k] Navigate · [Enter/Click] Jump · [Esc/o] Close",
 
-		LyricsSearching:   "Searching lyrics...",
-		LyricsCloseHint:   "[L] or [Esc] to close",
-		LyricsUnavailable: "No lyrics available",
-		LyricsPanelTitle:  "♫ Lyrics",
-		ViewsSuffix:       "views",
-		WatchingSuffix:    "watching",
-		TabHome:           "Home",
-		TabMusic:          "Music",
-		TabSubscriptions:  "Subscriptions",
-		TabHistory:        "History",
-		TabWatchLater:     "Watch later",
-		TabPlaylists:      "Playlists",
-		TabLiked:          "Liked",
-		TabDownloads:      "Downloads",
-		TabUnknown:        "Unknown",
-		ShortTabSubs:      "Subs",
-		ShortTabDownloads: "Dls",
-		ShortTabHistory:   "Hist",
+		LyricsSearching:        "Searching lyrics...",
+		LyricsCloseHint:        "[L] or [Esc] to close",
+		LyricsTryAltHint:       "[y] try alternate source · [L] close",
+		LyricsUnavailable:      "No lyrics available",
+		LyricsPanelTitle:       "♫ Lyrics",
+		LyricsInstrumental:     "♪  ·  ·  ·",
+		LyricsFullscreenFooter: "Space pause · j/k+Enter jump · ,/. ±10s · z/Z sync · y source · v view · F panel · Esc exit",
+		LyricsManualScrollTag:  "manual scroll · [0] center",
+		LyricsUpNextPrefix:     "Up next",
+		ViewsSuffix:            "views",
+		WatchingSuffix:         "watching",
+		TabHome:                "Home",
+		TabMusic:               "Music",
+		TabSubscriptions:       "Subscriptions",
+		TabHistory:             "History",
+		TabWatchLater:          "Watch later",
+		TabPlaylists:           "Playlists",
+		TabLiked:               "Liked",
+		TabDownloads:           "Downloads",
+		TabUnknown:             "Unknown",
+		ShortTabSubs:           "Subs",
+		ShortTabDownloads:      "Dls",
+		ShortTabHistory:        "Hist",
 
 		DetailsPanelTitle:     " 󰋼 Video Details",
 		DetailsTabInfo:        "Info",

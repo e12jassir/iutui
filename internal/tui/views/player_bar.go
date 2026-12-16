@@ -181,7 +181,23 @@ func renderPlayerPanel(s *app.State, _ theme.Theme, width int, pal renderPalette
 	if layout.ShowVol {
 		curW := leftW + padCenter + 13
 		padRight := max(1, layout.RightStartCol-curW)
-		rightZone := btnStyle.Render("󰖀") + "  " + lipgloss.NewStyle().Foreground(pal.muted).Render(layout.VolStr) + "  " + btnStyle.Render("󰕾") + " "
+		var rightZone string
+		if layout.ShowExtras {
+			lrcSt := btnStyle
+			if s.ShowLyrics && !s.LyricsFullscreen {
+				lrcSt = accentBtnStyle
+			}
+			fsSt := btnStyle
+			if s.ShowLyrics && s.LyricsFullscreen {
+				fsSt = accentBtnStyle
+			}
+			loopSt := btnStyle
+			if s.PlayerStatus.LoopFile {
+				loopSt = accentBtnStyle
+			}
+			rightZone = lrcSt.Render("󰲹") + "  " + fsSt.Render("󰊓") + "  " + loopSt.Render("󰑖") + "   "
+		}
+		rightZone += btnStyle.Render("󰖀") + "  " + lipgloss.NewStyle().Foreground(pal.muted).Render(layout.VolStr) + "  " + btnStyle.Render("󰕾") + " "
 		row3Plain += strings.Repeat(" ", padRight) + rightZone
 	}
 	row3 := truncateStyledLine(row3Plain, innerW)

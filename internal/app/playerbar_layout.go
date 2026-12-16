@@ -40,7 +40,15 @@ type PlayerBarRects struct {
 	NextX0      int
 	NextX1      int
 
-	// Row 3 (y == Height-2): Right zone (Vol-, Vol display, Vol+).
+	// Row 3 (y == Height-2): Right zone ([Lyrics, Fullscreen Zen, Loop], Vol-, Vol display, Vol+).
+	ShowExtras bool
+	LyricsX0   int
+	LyricsX1   int
+	LyricsFSX0 int
+	LyricsFSX1 int
+	LoopX0     int
+	LoopX1     int
+
 	ShowVol   bool
 	VolStr    string
 	VolDownX0 int
@@ -112,17 +120,24 @@ func (s *State) PlayerBarLayout() PlayerBarRects {
 
 	// Center zone: "󰒮  󰑟  󰏤  󰑝  󰒭" => 1 + 2 + 1 + 2 + 1 + 2 + 1 + 2 + 1 = 13 cols.
 	const centerW = 13
-	rightText := "󰖀  " + volStr + "  󰕾 "
-	rightW := runewidth.StringWidth(rightText)
+	const extrasPrefix = "󰲹  󰊓  󰑖   "
+	extrasW := runewidth.StringWidth(extrasPrefix)
+	volText := "󰖀  " + volStr + "  󰕾 "
+	volW := runewidth.StringWidth(volText)
 
 	centerCol := (innerW - centerW) / 2
 	if centerCol < leftEndCol+2 {
 		centerCol = leftEndCol + 2
 	}
-	if centerCol+centerW+2+rightW <= innerW {
+	switch {
+	case centerCol+centerW+2+extrasW+volW <= innerW:
+		r.ShowExtras = true
 		r.ShowVol = true
-		r.RightStartCol = innerW - rightW
-	} else {
+		r.RightStartCol = innerW - (extrasW + volW)
+	case centerCol+centerW+2+volW <= innerW:
+		r.ShowVol = true
+		r.RightStartCol = innerW - volW
+	default:
 		centerCol = max(leftEndCol+2, (innerW-centerW)/2)
 	}
 	r.CenterStartCol = centerCol
@@ -137,6 +152,12 @@ func (s *State) PlayerBarLayout() PlayerBarRects {
 
 	if r.ShowVol {
 		rx := 1 + r.RightStartCol
+		if r.ShowExtras {
+			r.LyricsX0, r.LyricsX1 = rx-1, rx+1
+			r.LyricsFSX0, r.LyricsFSX1 = rx+2, rx+4
+			r.LoopX0, r.LoopX1 = rx+5, rx+7
+			rx += extrasW
+		}
 		r.VolDownX0, r.VolDownX1 = rx-1, rx+1
 		upCol := rx + runewidth.StringWidth("󰖀  "+volStr+"  ")
 		r.VolUpX0, r.VolUpX1 = upCol-1, upCol+1

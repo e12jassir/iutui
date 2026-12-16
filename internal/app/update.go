@@ -18,7 +18,7 @@ import (
 const (
 	searchTimeout           = 45 * time.Second
 	channelTimeout          = 20 * time.Second
-	lyricsTimeout           = 8 * time.Second
+	lyricsTimeout           = 10 * time.Second
 	feedTimeout             = 30 * time.Second
 	uiTickRate              = 250 * time.Millisecond // 4 Hz cap
 	animTickRate            = 90 * time.Millisecond
@@ -34,6 +34,7 @@ var (
 // FeedLoadedMsg arrives when a catalog feed finishes loading.
 type FeedLoadedMsg struct {
 	Tab    model.Tab
+	Seq    uint64
 	Videos []model.Video
 	Err    error
 }
@@ -156,6 +157,14 @@ type LyricsLoadedMsg struct {
 	Err    error
 }
 
+// RemoteHomeChipMsg arrives when a dynamic YouTube Home filter chip finishes loading.
+type RemoteHomeChipMsg struct {
+	Seq    uint64
+	Token  string
+	Videos []model.Video
+	Err    error
+}
+
 // MetadataEnrichedMsg delivers asynchronously enriched views and publish dates.
 type MetadataEnrichedMsg struct {
 	Meta map[string]catalog.VideoMeta
@@ -226,12 +235,25 @@ func (s *State) Update(msg tea.Msg) (*State, tea.Cmd) {
 		return s, nil
 
 	case FeedLoadedMsg:
+		if msg.Seq != 0 && msg.Seq != s.feedSeq[msg.Tab] {
+			return s, nil
+		}
 		s.Syncing = false
 		if msg.Err != nil {
 			s.syncMouseSnapshot()
 			return s, s.toastCmd(i18n.Format(s.Catalog().App.ErrLoadTab, map[string]string{"tab": s.TabName(msg.Tab), "err": msg.Err.Error()}))
 		}
 		s.Feeds[msg.Tab] = msg.Videos
+		if msg.Tab == model.TabHome {
+			if hp, ok := s.Deps.Catalog.(homeChipsProvider); ok {
+				s.RemoteHomeChips = hp.HomeChips()
+				s.RemoteChipVideos = make(map[string][]model.Video)
+				s.RemoteChipLoading = ""
+				if s.HomeChip >= len(s.ActiveHomeChips()) {
+					s.HomeChip = 0
+				}
+			}
+		}
 		labelCmd := s.hydrateSubscriptionLabelsCmd(msg.Videos)
 		if msg.Tab == s.ActiveTab {
 			s.SetSelection(s.SelectedIdx)
@@ -241,6 +263,23 @@ func (s *State) Update(msg tea.Msg) (*State, tea.Cmd) {
 		}
 		s.syncMouseSnapshot()
 		return s, tea.Batch(s.enrichVisibleMetadataCmd(msg.Videos, 0), labelCmd)
+
+	case RemoteHomeChipMsg:
+		if msg.Seq != 0 && msg.Seq != s.remoteChipSeq {
+			return s, nil
+		}
+		s.RemoteChipLoading = ""
+		if msg.Err != nil {
+			return s, s.toastCmd(i18n.Format(s.Catalog().App.ErrGeneric, map[string]string{"err": s.friendlyError(msg.Err)}))
+		}
+		if s.RemoteChipVideos == nil {
+			s.RemoteChipVideos = make(map[string][]model.Video)
+		}
+		s.RemoteChipVideos[msg.Token] = msg.Videos
+		s.SetSelection(0)
+		s.prefetchTop(msg.Videos, 4)
+		s.syncMouseSnapshot()
+		return s, s.enrichVisibleMetadataCmd(msg.Videos, 0)
 
 	case SearchDoneMsg:
 		if (msg.Seq != 0 && msg.Seq != s.searchSeq) || msg.Query != s.SearchQuery {
@@ -678,26 +717,7 @@ func (s *State) Update(msg tea.Msg) (*State, tea.Cmd) {
 		return s, nil
 
 	case LyricsLoadedMsg:
-		if msg.Seq != 0 && msg.Seq != s.lyricsSeq {
-			return s, nil
-		}
-		s.LyricsLoading = false
-		s.LyricsTrack = msg.Track
-		if msg.Err != nil {
-			if errors.Is(msg.Err, context.Canceled) {
-				return s, nil
-			}
-			s.Lyrics = lyrics.TrackLyrics{}
-			if errors.Is(msg.Err, lyrics.ErrNotFound) {
-				s.LyricsErr = s.Catalog().App.ErrLyricsNotFound
-			} else {
-				s.LyricsErr = i18n.Format(s.Catalog().App.ErrLyricsFmt, map[string]string{"err": msg.Err.Error()})
-			}
-			return s, nil
-		}
-		s.Lyrics = msg.Lyrics
-		s.LyricsErr = ""
-		return s, nil
+		return s.handleLyricsLoaded(msg)
 
 	case DetailsLoadedMsg:
 		if msg.Seq != 0 && msg.Seq != s.detailsSeq {
@@ -1090,15 +1110,8 @@ func (s *State) Update(msg tea.Msg) (*State, tea.Cmd) {
 				})
 			}
 		}
-		if s.ShowLyrics && msg.Status.IsRunning && strings.TrimSpace(msg.Status.Title) != "" && msg.Status.Title != s.LyricsTrack {
-			v := s.findVideoForTitle(msg.Status.Title)
-			dur := msg.Status.Duration
-			if dur <= 0 {
-				dur = float64(parseDurationSeconds(v.Duration))
-			}
-			if cmd := s.startLyricsFetch(v.ID, msg.Status.Title, v.Channel, dur); cmd != nil {
-				cmds = append(cmds, cmd, s.ensureAnimTick())
-			}
+		if cmd := s.syncLyricsWithPlayerStatus(msg.Status, isStaleTitle); cmd != nil {
+			cmds = append(cmds, cmd)
 		}
 		if s.Autoplay && !s.ShowStillWatching && msg.Status.IsRunning && !msg.Status.Paused {
 			if s.AutoplayTracksSinceInput >= stillWatchingTrackLimit ||
@@ -1113,7 +1126,7 @@ func (s *State) Update(msg tea.Msg) (*State, tea.Cmd) {
 				}
 			}
 		}
-		if s.HasPlayerBar() != prevHasBar || len(s.MPVPlaylist) != prevPlaylistLen || s.ShowStillWatching {
+		if s.HasPlayerBar() != prevHasBar || len(s.MPVPlaylist) != prevPlaylistLen || s.ShowStillWatching || (s.ShowLyrics && s.LyricsFullscreen) {
 			s.syncMouseSnapshot()
 		}
 		return s, tea.Batch(cmds...)
@@ -1132,6 +1145,7 @@ func (s *State) Update(msg tea.Msg) (*State, tea.Cmd) {
 	case ToastExpiredMsg:
 		if msg.ID == s.ToastID {
 			s.Toast = ""
+			s.syncMouseSnapshot()
 		}
 		return s, nil
 

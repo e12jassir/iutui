@@ -19,7 +19,7 @@ func renderHomeGrid(s *app.State, th theme.Theme, tr thumbs.Renderer, width, hei
 	vs := s.Catalog().Views
 	items := s.VisibleItems()
 	if len(items) == 0 {
-		if s.Syncing {
+		if s.Syncing || s.RemoteChipLoading != "" {
 			return renderLoadingBox(vs.LoadingVideos, tabLabel(s.ActiveTab, vs), s.AnimFrame, width, height, pal)
 		}
 		if s.HomeChip == 1 && s.LiveLoading[s.ActiveTab] {

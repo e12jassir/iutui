@@ -4183,3 +4183,211 @@ func TestBubbleTeaProgramFilterConcurrentRaceStress(t *testing.T) {
 	close(stop)
 	wg.Wait()
 }
+
+func TestNarrowLyricsModalInputIsolation(t *testing.T) {
+	s, _, eng, _ := newTestState()
+	defer s.Close()
+	s.Width, s.Height = 80, 24 // < 100 cols -> centered lyrics modal (LyricsSideWidth == 0)
+	s.View = ViewSearch
+	s.SearchQuery = "soda"
+	s.SearchResults = []model.Video{
+		{ID: "nar01", Title: "Song 1", Channel: "Ch1", Duration: "03:00"},
+		{ID: "nar02", Title: "Song 2", Channel: "Ch2", Duration: "03:00"},
+	}
+	s.ResultIdx = 0
+	s.CurrentPlaying = s.SearchResults[0]
+	s.PlayerStatus = player.Status{IsRunning: true, VideoID: "nar01", Title: "Song 1", TimePos: 30, Duration: 180}
+	s.ShowLyrics = true
+	s.LyricsFullscreen = false
+	s.syncMouseSnapshot()
+
+	if s.LyricsSideWidth() != 0 {
+		t.Fatalf("expected LyricsSideWidth() == 0 at width 80, got %d", s.LyricsSideWidth())
+	}
+
+	// j/k scroll lyrics (+2 / -2) instead of moving ResultIdx in ViewSearch underneath
+	s, _ = s.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
+	if s.LyricsScroll != 2 || s.ResultIdx != 0 {
+		t.Fatalf("after j in narrow lyrics modal got scroll=%d resultIdx=%d, want scroll=2 resultIdx=0", s.LyricsScroll, s.ResultIdx)
+	}
+	s, _ = s.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'k'}})
+	if s.LyricsScroll != 0 || s.ResultIdx != 0 {
+		t.Fatalf("after k in narrow lyrics modal got scroll=%d resultIdx=%d, want scroll=0 resultIdx=0", s.LyricsScroll, s.ResultIdx)
+	}
+
+	// Transport keys still operate playback
+	s, _ = s.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'.'}})
+	if s.PlayerStatus.TimePos != 40 {
+		t.Fatalf("expected '.' in narrow lyrics modal to seek +10s to 40, got %v", s.PlayerStatus.TimePos)
+	}
+	callsBefore := len(eng.Calls())
+	s, cmd := s.Update(tea.KeyMsg{Type: tea.KeySpace})
+	_ = collectNonTickMsgs(cmd, 80*time.Millisecond)
+	if len(eng.Calls()) == callsBefore {
+		t.Fatal("expected Space in narrow lyrics modal to toggle pause")
+	}
+
+	// Mouse motion must not change ResultIdx while narrow lyrics modal is open
+	if s.WouldMouseMotionChange(20, 14) {
+		t.Fatal("expected WouldMouseMotionChange=false while <100-col lyrics overlay is open")
+	}
+	s, _ = s.Update(tea.MouseMsg{X: 20, Y: 14, Action: tea.MouseActionMotion})
+	if s.ResultIdx != 0 {
+		t.Fatalf("expected mouse motion blocked by narrow lyrics modal, ResultIdx=%d", s.ResultIdx)
+	}
+
+	// Esc closes narrow lyrics modal WITHOUT exiting ViewSearch
+	s, _ = s.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	if s.ShowLyrics || s.View != ViewSearch {
+		t.Fatalf("expected Esc to close narrow lyrics modal and stay in ViewSearch, got show=%v view=%v", s.ShowLyrics, s.View)
+	}
+
+	// Re-open narrow lyrics modal and verify click inside vs outside box
+	s.ShowLyrics = true
+	s.syncMouseSnapshot()
+	lx, ty, bw, bh := s.LyricsOverlayBounds()
+	if bw <= 0 || bh <= 0 {
+		t.Fatalf("expected valid LyricsOverlayBounds, got (%d,%d,%d,%d)", lx, ty, bw, bh)
+	}
+	// Click inside modal keeps it open and does not play/select search results underneath
+	playCallsBefore := len(eng.Calls())
+	s, _ = s.Update(tea.MouseMsg{X: lx + bw/2, Y: ty + bh/2, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+	if !s.ShowLyrics || len(eng.Calls()) != playCallsBefore {
+		t.Fatalf("expected click inside narrow lyrics modal to keep it open without playing underlying cards, show=%v", s.ShowLyrics)
+	}
+	// Click outside modal closes it without clicking hidden cards underneath
+	s, _ = s.Update(tea.MouseMsg{X: 0, Y: 0, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+	if s.ShowLyrics || s.View != ViewSearch || len(eng.Calls()) != playCallsBefore {
+		t.Fatalf("expected click outside narrow lyrics modal to close it cleanly, show=%v view=%v", s.ShowLyrics, s.View)
+	}
+}
+
+func TestFeedLoadedMsgSeqDropsStaleAndAcceptsZeroSeq(t *testing.T) {
+	s, cat, _, _ := newTestState()
+	defer s.Close()
+
+	guestVideos := []model.Video{{ID: "guest000001", Title: "Guest Video"}}
+	authVideos := []model.Video{{ID: "auth0000001", Title: "Authenticated Video"}}
+
+	cat.Feeds[model.TabHome] = guestVideos
+	cmd1 := s.loadFeedCmd(model.TabHome, false)
+
+	cat.Feeds[model.TabHome] = authVideos
+	s.Syncing = true
+	cmd2 := s.loadFeedCmd(model.TabHome, true)
+
+	msg2, ok := cmd2().(FeedLoadedMsg)
+	if !ok || msg2.Seq == 0 {
+		t.Fatalf("expected non-zero Seq on FeedLoadedMsg from loadFeedCmd, got %+v", msg2)
+	}
+	msg1, ok := cmd1().(FeedLoadedMsg)
+	if !ok || msg1.Seq >= msg2.Seq {
+		t.Fatalf("expected msg1.Seq < msg2.Seq, got %d vs %d", msg1.Seq, msg2.Seq)
+	}
+
+	// Stale msg1 arrives while Seq 2 is in flight -> must be dropped and keep Syncing=true!
+	s, _ = s.Update(msg1)
+	if len(s.Feeds[model.TabHome]) > 0 && s.Feeds[model.TabHome][0].ID == "guest000001" {
+		t.Fatal("stale FeedLoadedMsg overwrote feed with guest videos")
+	}
+	if !s.Syncing {
+		t.Fatal("stale FeedLoadedMsg prematurely cleared Syncing")
+	}
+
+	// Current msg2 arrives -> accepted
+	s, _ = s.Update(msg2)
+	if len(s.Feeds[model.TabHome]) != 1 || s.Feeds[model.TabHome][0].ID != "auth0000001" {
+		t.Fatalf("expected auth0000001 loaded, got %+v", s.Feeds[model.TabHome])
+	}
+
+	// Synthetic Seq==0 message in unit tests must still be accepted unconditionally
+	synth := []model.Video{{ID: "synth000001", Title: "Synthetic Test Feed"}}
+	s, _ = s.Update(FeedLoadedMsg{Tab: model.TabHome, Videos: synth})
+	if len(s.Feeds[model.TabHome]) != 1 || s.Feeds[model.TabHome][0].ID != "synth000001" {
+		t.Fatalf("expected synthetic Seq==0 FeedLoadedMsg accepted unconditionally, got %+v", s.Feeds[model.TabHome])
+	}
+}
+
+type batchEnqueueSpyEngine struct {
+	*player.FakeEngine
+	mu      sync.Mutex
+	batches [][]model.Video
+}
+
+func (b *batchEnqueueSpyEngine) EnqueueBatch(ctx context.Context, videos []model.Video) error {
+	b.mu.Lock()
+	cp := append([]model.Video(nil), videos...)
+	b.batches = append(b.batches, cp)
+	b.mu.Unlock()
+	for _, v := range videos {
+		_ = b.FakeEngine.Enqueue(ctx, v)
+	}
+	return nil
+}
+
+func TestPlayPlaylistTrackBatchEnqueuerEliminatesDuplicateQueue(t *testing.T) {
+	spy := &batchEnqueueSpyEngine{FakeEngine: player.NewFakeEngine()}
+	s := NewState(Dependencies{Engine: spy})
+	defer s.Close()
+
+	s.View = ViewPlaylist
+	s.Queue = []model.Video{{ID: "staleQueue1", Title: "Old Stale Queued Song"}}
+	s.PlaylistVideos = []model.Video{
+		{ID: "plTrack0001", Title: "Track 1"},
+		{ID: "plTrack0002", Title: "Track 2"},
+		{ID: "plTrack0003", Title: "Track 3"},
+	}
+	s.PlaylistIdx = 0
+
+	var cmd tea.Cmd
+	s, cmd = s.PlayPlaylistTrack("auto")
+	if len(s.Queue) != 0 {
+		t.Fatalf("expected s.Queue cleared and NOT duplicated when Engine implements batchEnqueuer, got %+v", s.Queue)
+	}
+	_ = collectNonTickMsgs(cmd, 100*time.Millisecond)
+
+	spy.mu.Lock()
+	batches := len(spy.batches)
+	var batchLen int
+	if batches > 0 {
+		batchLen = len(spy.batches[0])
+	}
+	spy.mu.Unlock()
+	if batches != 1 || batchLen != 2 {
+		t.Fatalf("expected 1 EnqueueBatch call with 2 follow-up tracks, got batches=%d len=%d", batches, batchLen)
+	}
+}
+
+func TestDetailsPanelHitRelatedScrollOffset(t *testing.T) {
+	s, _, eng, _ := newTestState()
+	defer s.Close()
+	s.Width, s.Height = 120, 24 // docked details panel with small areaH -> visItems <= 4
+	s.ShowDetails = true
+	s.DetailsTab = 2
+	related := make([]model.Video, 8)
+	for i := range related {
+		related[i] = model.Video{
+			ID:       fmt.Sprintf("relVid0000%d", i),
+			Title:    fmt.Sprintf("Related %d", i),
+			Channel:  "Chan",
+			Duration: "03:00",
+		}
+	}
+	s.Details.Related = related
+	s.DetailsRelatedIdx = 6 // scrolled down so start > 0
+
+	px, ty, pw, ph := s.DetailsSideWindow()
+	if pw <= 0 {
+		t.Fatal("expected docked DetailsSideWindow at 120x24")
+	}
+	areaH := max(1, max(1, ph-2)-3)
+	visItems := max(1, areaH/3)
+	start := s.DetailsRelatedIdx - visItems + 1
+	// Last visible slot (row index visItems-1) corresponds to s.DetailsRelatedIdx == 6!
+	lastSlotY := (ty + 3) + (visItems-1)*3
+	inside, _, _, _, _, relIdx := s.detailsPanelHit(px+4, lastSlotY)
+	if !inside || relIdx != 6 {
+		t.Fatalf("detailsPanelHit at scrolled last visible row (start=%d vis=%d) got inside=%v relIdx=%d, want 6", start, visItems, inside, relIdx)
+	}
+	_ = eng
+}

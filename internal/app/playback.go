@@ -61,6 +61,10 @@ type playFromStarter interface {
 	PlayFrom(ctx context.Context, v model.Video, mode string, startPos float64) error
 }
 
+type batchEnqueuer interface {
+	EnqueueBatch(ctx context.Context, videos []model.Video) error
+}
+
 type videoModeToggler interface {
 	ToggleVideoMode(ctx context.Context) (bool, error)
 }
@@ -445,11 +449,17 @@ func (s *State) playVideoWithFollowUp(v model.Video, mode string, followUp []mod
 		if st != nil {
 			_ = st.RecordHistory(ctx, v)
 		}
-		for _, item := range followUpCopy {
-			if ctx.Err() != nil {
-				break
+		if len(followUpCopy) > 0 {
+			if eb, ok := eng.(batchEnqueuer); ok {
+				_ = eb.EnqueueBatch(ctx, followUpCopy)
+			} else {
+				for _, item := range followUpCopy {
+					if ctx.Err() != nil {
+						break
+					}
+					_ = eng.Enqueue(ctx, item)
+				}
 			}
-			_ = eng.Enqueue(ctx, item)
 		}
 		return PlayStartedMsg{}
 	}
@@ -634,6 +644,8 @@ func (s *State) SeekRelative(deltaSec int) (*State, tea.Cmd) {
 		next = s.PlayerStatus.Duration
 	}
 	s.PlayerStatus.TimePos = next
+	s.LyricsScroll = 0
+	s.LyricsCursor = -1
 	label := "⏩ +10s"
 	if deltaSec < 0 {
 		label = fmt.Sprintf("⏪ %ds", deltaSec)
@@ -656,6 +668,8 @@ func (s *State) SeekAbsolutePos(targetSec float64, toast string) (*State, tea.Cm
 	}
 	oldPos := s.PlayerStatus.TimePos
 	s.PlayerStatus.TimePos = targetSec
+	s.LyricsScroll = 0
+	s.LyricsCursor = -1
 	return s, s.engineCmd(func(ctx context.Context) error {
 		if cp, ok := s.Deps.Engine.(chaptersProvider); ok {
 			return cp.SeekAbsolute(ctx, targetSec)
@@ -734,6 +748,7 @@ func (s *State) OpenQueue() (*State, tea.Cmd) {
 	defer s.syncMouseSnapshot()
 	s.CloseAllModals()
 	s.ShowLyrics = false
+	s.LyricsFullscreen = false
 	s.ShowDetails = false
 	s.ShowQueue = true
 

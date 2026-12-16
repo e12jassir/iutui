@@ -178,6 +178,37 @@ func Render(s *app.State, th theme.Theme, tr thumbs.Renderer) string {
 	} else if strings.TrimSpace(s.ThemeName) != "" {
 		th = theme.DefaultTheme()
 	}
+	// Allow Fullscreen Zen lyrics to scale cleanly down to 28x8 so zooming the
+	// terminal font (Ctrl++ in Ghostty) makes lyrics genuinely huge without hitting
+	// the 80x24 grid minimum.
+	if s.ShowLyrics && s.LyricsFullscreen && s.Width >= 28 && s.Height >= 8 {
+		if s.ActiveModal() == app.ModalNone && !(s.ShowQueue && s.QueueSideWidth() == 0) {
+			return renderLyricsFullscreen(s, s.Width, s.Height, th, tr, pal)
+		}
+		if s.Width < minWidth || s.Height < minHeight {
+			switch {
+			case s.ShowStillWatching:
+				return fitBlock(renderStillWatchingOverlay(s, s.Width, s.Height, th, pal), s.Width, s.Height)
+			case s.ShowPalette:
+				return fitBlock(renderPaletteOverlay(s, s.Width, s.Height, th, pal), s.Width, s.Height)
+			case s.ShowQualityModal:
+				return fitBlock(renderQualityOverlay(s, s.Width, s.Height, th, pal), s.Width, s.Height)
+			case s.ShowSearchFilters:
+				return fitBlock(renderSearchFiltersOverlay(s, s.Width, s.Height, th, pal), s.Width, s.Height)
+			case s.ShowPlaylistModal:
+				return fitBlock(renderPlaylistModal(s, s.Width, s.Height, th, pal), s.Width, s.Height)
+			case s.ShowQueue && s.QueueSideWidth() == 0:
+				return fitBlock(renderQueueOverlay(s, s.Width, s.Height, th, pal), s.Width, s.Height)
+			case s.ShowChapters:
+				return fitBlock(renderChaptersOverlay(s, s.Width, s.Height, th, pal), s.Width, s.Height)
+			case s.ShowSettings:
+				return fitBlock(renderSettingsOverlay(s, s.Width, s.Height, th, pal), s.Width, s.Height)
+			case s.ShowHelp:
+				return fitBlock(renderHelpOverlay(s, s.Width, s.Height, th, pal), s.Width, s.Height)
+			}
+			return renderLyricsFullscreen(s, s.Width, s.Height, th, tr, pal)
+		}
+	}
 	if s.Width < minWidth || s.Height < minHeight {
 		return renderTooSmall(s.Width, s.Height, th, pal, s.Catalog().Views)
 	}
@@ -259,6 +290,8 @@ func Render(s *app.State, th theme.Theme, tr thumbs.Renderer) string {
 		frame = renderSettingsOverlay(s, s.Width, s.Height, th, pal)
 	} else if s.ShowHelp {
 		frame = renderHelpOverlay(s, s.Width, s.Height, th, pal)
+	} else if s.ShowLyrics && s.LyricsFullscreen {
+		frame = renderLyricsFullscreen(s, s.Width, s.Height, th, tr, pal)
 	} else if s.ShowLyrics && lyricsSideW == 0 {
 		frame = renderLyricsOverlay(s, s.Width, s.Height, th, pal)
 	} else if s.ShowDetails && detailsSideW == 0 {
@@ -414,7 +447,7 @@ func renderTopPanels(s *app.State, _ theme.Theme, _ thumbs.Renderer, width int, 
 	searchPanelW := max(24, remW-actionsW)
 	innerW := searchPanelW - 2
 
-	isLoading := s.Syncing || s.SearchPending || s.SearchMoreLoading || s.ChannelPending || s.ChannelMoreLoading || s.PlaylistPending || s.PlaylistMoreLoading || s.LyricsLoading || s.DetailsLoading || s.CommentsLoading || s.CommentsMoreLoading || s.LiveLoading[s.ActiveTab] || s.FeedMoreLoading[s.ActiveTab]
+	isLoading := s.Syncing || s.SearchPending || s.SearchMoreLoading || s.ChannelPending || s.ChannelMoreLoading || s.PlaylistPending || s.PlaylistMoreLoading || s.LyricsLoading || s.DetailsLoading || s.CommentsLoading || s.CommentsMoreLoading || s.LiveLoading[s.ActiveTab] || s.FeedMoreLoading[s.ActiveTab] || s.RemoteChipLoading != ""
 	syncColor := pal.muted
 	syncIcon := "󰑐"
 	if isLoading {
@@ -653,7 +686,7 @@ func renderChips(s *app.State, th theme.Theme, width int, pal renderPalette) str
 			}
 		}
 	} else {
-		chips := app.HomeChips
+		chips := s.ActiveHomeChips()
 		active := s.HomeChip
 
 		parts := make([]string, 0, len(chips))

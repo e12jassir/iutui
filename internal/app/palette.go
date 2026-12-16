@@ -44,6 +44,7 @@ func (s *State) AllPaletteCommands() []PaletteCommand {
 		{ID: "ab_loop", Label: as.PalABLoop, Shortcut: "K", Keywords: "loop repeat segment ab"},
 		{ID: "sleep_timer", Label: as.PalSleepTimer, Shortcut: "e", Keywords: "sleep timer auto pause"},
 		{ID: "lyrics", Label: as.PalLyrics, Shortcut: "L", Keywords: "lyrics captions subtitles cc"},
+		{ID: "lyrics_fullscreen", Label: as.PalLyricsFullscreen, Shortcut: "Ctrl+L", Keywords: "lyrics fullscreen zen focus karaoke"},
 		{ID: "chapters", Label: as.PalChapters, Shortcut: "o", Keywords: "chapters jump timestamp"},
 		{ID: "queue", Label: as.PalQueue, Shortcut: "u", Keywords: "queue up next mpv"},
 		{ID: "quality", Label: as.PalQuality, Shortcut: "f", Keywords: "resolution 1080p 720p quality audio"},
@@ -181,6 +182,8 @@ func (s *State) ExecutePaletteCommand(id string) (*State, tea.Cmd) {
 		return s.CycleSleepTimer()
 	case "lyrics":
 		return s.ToggleLyrics()
+	case "lyrics_fullscreen":
+		return s.ToggleLyricsFullscreen()
 	case "chapters":
 		return s.OpenChapters()
 	case "queue":

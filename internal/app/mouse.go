@@ -24,7 +24,14 @@ const (
 
 func (s *State) handleMouse(msg tea.MouseMsg) (*State, tea.Cmd) {
 	switch {
+	case msg.Action == tea.MouseActionRelease:
+		if s.SeekDragging {
+			s.SeekDragging = false
+		}
+		return s, nil
+
 	case msg.Button == tea.MouseButtonWheelDown:
+		s.SeekDragging = false
 		if s.ShowHelp || s.ShowStillWatching {
 			return s, nil
 		}
@@ -79,8 +86,8 @@ func (s *State) handleMouse(msg tea.MouseMsg) (*State, tea.Cmd) {
 			}
 			return s, nil
 		}
-		if s.ShowLyrics && (s.LyricsSideWidth() == 0 || msg.X >= s.Width-s.LyricsSideWidth()) {
-			s.LyricsScroll += 2
+		if s.ShowLyrics && (s.LyricsFullscreen || s.LyricsSideWidth() == 0 || msg.X >= s.Width-s.LyricsSideWidth()) {
+			s.ScrollLyrics(2)
 			return s, nil
 		}
 		if s.ShowDetails {
@@ -115,6 +122,7 @@ func (s *State) handleMouse(msg tea.MouseMsg) (*State, tea.Cmd) {
 		return s, tea.Batch(s.enrichVisibleMetadataCmd(s.VisibleItems(), s.activeIdx()), moreCmd)
 
 	case msg.Button == tea.MouseButtonWheelUp:
+		s.SeekDragging = false
 		if s.ShowHelp || s.ShowStillWatching {
 			return s, nil
 		}
@@ -173,8 +181,8 @@ func (s *State) handleMouse(msg tea.MouseMsg) (*State, tea.Cmd) {
 			}
 			return s, nil
 		}
-		if s.ShowLyrics && (s.LyricsSideWidth() == 0 || msg.X >= s.Width-s.LyricsSideWidth()) {
-			s.LyricsScroll -= 2
+		if s.ShowLyrics && (s.LyricsFullscreen || s.LyricsSideWidth() == 0 || msg.X >= s.Width-s.LyricsSideWidth()) {
+			s.ScrollLyrics(-2)
 			return s, nil
 		}
 		if s.ShowDetails {
@@ -197,7 +205,7 @@ func (s *State) handleMouse(msg tea.MouseMsg) (*State, tea.Cmd) {
 		return s, s.enrichVisibleMetadataCmd(s.VisibleItems(), s.activeIdx())
 
 	case msg.Action == tea.MouseActionMotion:
-		return s.handleMouseMotion(msg.X, msg.Y), nil
+		return s.handleMouseMotion(msg.X, msg.Y)
 
 	case msg.Button == tea.MouseButtonLeft && msg.Action == tea.MouseActionPress:
 		return s.handleLeftClick(msg.X, msg.Y)
@@ -236,6 +244,10 @@ type mouseHitSnapshot struct {
 	chapterIdx        int
 	chaptersLen       int
 	showLyrics        bool
+	lyricsFullscreen  bool
+	lyricsHoverIdx    int
+	lyricsGeom        LyricsFullscreenGeom
+	seekDragging      bool
 	showDetails       bool
 	detailsTab        int
 	detailsRelatedIdx int
@@ -273,6 +285,9 @@ func (s *State) buildMouseSnapshot() *mouseHitSnapshot {
 		chapterIdx:        s.ChapterIdx,
 		chaptersLen:       len(s.Chapters),
 		showLyrics:        s.ShowLyrics,
+		lyricsFullscreen:  s.LyricsFullscreen,
+		lyricsHoverIdx:    s.LyricsHoverIdx,
+		seekDragging:      s.SeekDragging,
 		showDetails:       s.ShowDetails,
 		detailsTab:        s.DetailsTab,
 		detailsRelatedIdx: s.DetailsRelatedIdx,
@@ -287,6 +302,9 @@ func (s *State) buildMouseSnapshot() *mouseHitSnapshot {
 	if s.ShowSettings {
 		snap.settingsLeftX, snap.settingsTopY, snap.settingsBoxW, snap.settingsBoxH,
 			snap.settingsScroll, snap.settingsVisBodyH, snap.settingsLines = s.SettingsModalWindow()
+	}
+	if s.ShowLyrics && s.LyricsFullscreen {
+		snap.lyricsGeom = s.LyricsFullscreenLayout()
 	}
 	return snap
 }
@@ -320,7 +338,7 @@ func (snap *mouseHitSnapshot) sidebarWidth() int {
 }
 
 func (snap *mouseHitSnapshot) lyricsSideWidth() int {
-	if !snap.showLyrics || snap.width < miniGuideMinW {
+	if !snap.showLyrics || snap.lyricsFullscreen || snap.width < miniGuideMinW {
 		return 0
 	}
 	remW := snap.width - snap.sidebarWidth()
@@ -620,13 +638,11 @@ func (snap *mouseHitSnapshot) videoIndexAt(x, y int) (int, bool) {
 }
 
 func (snap *mouseHitSnapshot) wouldMotionChange(x, y int) bool {
+	if snap.seekDragging {
+		return true
+	}
 	if snap.showHelp || snap.showStillWatching || snap.showPalette || snap.showSearchFilters || snap.showPlaylistModal {
 		return false
-	}
-	if snap.showDetails {
-		if dW := snap.detailsSideWidth(); dW == 0 || x >= snap.width-dW {
-			return false
-		}
 	}
 	if snap.showSettings {
 		idx, inside := snap.settingsModalRowAt(x, y)
@@ -636,19 +652,31 @@ func (snap *mouseHitSnapshot) wouldMotionChange(x, y int) bool {
 		idx, inside := snap.qualityModalRowAt(x, y)
 		return inside && idx >= 0 && idx != snap.qualityIdx
 	}
+	if snap.showQueue && snap.queueSideWidth() == 0 {
+		idx, inside := snap.queueModalRowAt(x, y)
+		return inside && idx >= 0 && idx != snap.queueIdx
+	}
+	if snap.showChapters {
+		idx, inside := snap.chaptersModalRowAt(x, y)
+		return inside && idx >= 0 && idx != snap.chapterIdx
+	}
+	if snap.showLyrics && snap.lyricsFullscreen {
+		return snap.lyricsGeom.VerseAt(x, y) != snap.lyricsHoverIdx
+	}
+	if snap.showLyrics && !snap.lyricsFullscreen && snap.lyricsSideWidth() == 0 {
+		return false
+	}
+	if snap.showDetails {
+		if dW := snap.detailsSideWidth(); dW == 0 || x >= snap.width-dW {
+			return false
+		}
+	}
 	if snap.showQueue {
 		if qW := snap.queueSideWidth(); qW > 0 {
 			if idx, inside, _ := snap.queueSideRowAt(x, y); inside {
 				return idx >= 0 && idx != snap.queueIdx
 			}
-		} else {
-			idx, inside := snap.queueModalRowAt(x, y)
-			return inside && idx >= 0 && idx != snap.queueIdx
 		}
-	}
-	if snap.showChapters {
-		idx, inside := snap.chaptersModalRowAt(x, y)
-		return inside && idx >= 0 && idx != snap.chapterIdx
 	}
 	if snap.focus == FocusSearch {
 		idx, inside := snap.suggestionRowAt(x, y)
@@ -674,26 +702,54 @@ func (s *State) WouldMouseMotionChange(x, y int) bool {
 	return s.buildMouseSnapshot().wouldMotionChange(x, y)
 }
 
-func (s *State) handleMouseMotion(x, y int) *State {
-	if s.ShowHelp || s.ShowStillWatching || s.ShowPalette || s.ShowSearchFilters || s.ShowPlaylistModal {
-		return s
-	}
-	if s.ShowDetails {
-		if dW := s.DetailsSideWidth(); dW == 0 || x >= s.Width-dW {
-			return s
+func (s *State) handleMouseMotion(x, y int) (*State, tea.Cmd) {
+	if s.SeekDragging {
+		if target, ok := s.seekTargetFromX(x); ok {
+			s.RegisterUserActivity()
+			return s.SeekAbsolutePos(target, "")
 		}
+		s.SeekDragging = false
+		return s, nil
+	}
+	if s.ShowHelp || s.ShowStillWatching || s.ShowPalette || s.ShowSearchFilters || s.ShowPlaylistModal {
+		return s, nil
 	}
 	if s.ShowSettings {
 		if idx, inside := s.settingsModalRowAt(x, y); inside && idx >= 0 {
 			s.SettingsIdx = idx
 		}
-		return s
+		return s, nil
 	}
 	if s.ShowQualityModal {
 		if idx, inside := s.qualityModalRowAt(x, y); inside && idx >= 0 {
 			s.QualityIdx = idx
 		}
-		return s
+		return s, nil
+	}
+	if s.ShowQueue && s.QueueSideWidth() == 0 {
+		if idx, inside := s.queueModalRowAt(x, y); inside && idx >= 0 {
+			s.QueueIdx = idx
+		}
+		return s, nil
+	}
+	if s.ShowChapters {
+		if idx, inside := s.chaptersModalRowAt(x, y); inside && idx >= 0 {
+			s.ChapterIdx = idx
+		}
+		return s, nil
+	}
+	if s.ShowLyrics && s.LyricsFullscreen {
+		geom := s.LyricsFullscreenLayout()
+		s.LyricsHoverIdx = geom.VerseAt(x, y)
+		return s, nil
+	}
+	if s.isLyricsModalOpen() {
+		return s, nil
+	}
+	if s.ShowDetails {
+		if dW := s.DetailsSideWidth(); dW == 0 || x >= s.Width-dW {
+			return s, nil
+		}
 	}
 	if s.ShowQueue {
 		if qW := s.QueueSideWidth(); qW > 0 {
@@ -701,37 +757,114 @@ func (s *State) handleMouseMotion(x, y int) *State {
 				if idx >= 0 {
 					s.QueueIdx = idx
 				}
-				return s
+				return s, nil
 			}
-		} else {
-			if idx, inside := s.queueModalRowAt(x, y); inside && idx >= 0 {
-				s.QueueIdx = idx
-			}
-			return s
 		}
-	}
-	if s.ShowChapters {
-		if idx, inside := s.chaptersModalRowAt(x, y); inside && idx >= 0 {
-			s.ChapterIdx = idx
-		}
-		return s
 	}
 
 	if s.Focus == FocusSearch {
 		if idx, inside := s.suggestionRowAt(x, y); inside && idx >= 0 {
 			s.SuggestIdx = idx
 		}
-		return s
+		return s, nil
 	}
 
 	if idx, ok := s.videoIndexAt(x, y, false); ok {
 		s.Focus = FocusMain
 		s.HoverSelection(idx)
 	}
-	return s
+	return s, nil
+}
+
+func (s *State) playerSeekBarBounds() (barStart, barW int, ok bool) {
+	if s == nil || s.PlayerStatus.Duration <= 0 || (!s.HasPlayerBar() && !s.LyricsFullscreenHasPlayerBar()) {
+		return 0, 0, false
+	}
+	posLen := len(formatClockApp(s.PlayerStatus.TimePos))
+	durLen := len(formatClockApp(s.PlayerStatus.Duration))
+	innerW := max(10, s.Width-2)
+	barW = max(8, innerW-posLen-durLen-6)
+	barStart = 4 + posLen
+	return barStart, barW, true
+}
+
+func (s *State) seekTargetFromX(x int) (float64, bool) {
+	barStart, barW, ok := s.playerSeekBarBounds()
+	if !ok {
+		return 0, false
+	}
+	ratio := float64(x-barStart) / float64(max(1, barW-1))
+	if ratio < 0 {
+		ratio = 0
+	} else if ratio > 1 {
+		ratio = 1
+	}
+	return ratio * s.PlayerStatus.Duration, true
+}
+
+func (s *State) handlePlayerBarClick(x, y int) (*State, tea.Cmd) {
+	layout := s.PlayerBarLayout()
+	if y == s.Height-4 && layout.HasQueue && x >= layout.QueueX0 && x <= layout.QueueX1 {
+		return s.ToggleQueue()
+	}
+	if y == s.Height-3 {
+		if barStart, barW, ok := s.playerSeekBarBounds(); ok && x >= barStart && x < barStart+barW {
+			s.SeekDragging = true
+			target, _ := s.seekTargetFromX(x)
+			return s.SeekAbsolutePos(target, "⏩ "+formatClockApp(target))
+		}
+	}
+	if y == s.Height-2 {
+		switch {
+		case x >= layout.LikeX0 && x <= layout.LikeX1:
+			return s.ToggleLikeActive()
+		case x >= layout.SaveX0 && x <= layout.SaveX1:
+			return s.ToggleSaveActive()
+		case x >= layout.SubX0 && x <= layout.SubX1:
+			return s.ToggleSubscribeActive()
+		case x >= layout.PrevX0 && x <= layout.PrevX1:
+			return s.PrevTrack()
+		case x >= layout.Back10X0 && x <= layout.Back10X1:
+			return s.SeekRelative(-10)
+		case x >= layout.PlayPauseX0 && x <= layout.PlayPauseX1:
+			if s.Deps.Engine == nil {
+				return s, nil
+			}
+			return s, s.engineCmd(func(ctx context.Context) error { return s.Deps.Engine.TogglePause(ctx) }, "")
+		case x >= layout.Fwd10X0 && x <= layout.Fwd10X1:
+			return s.SeekRelative(10)
+		case x >= layout.NextX0 && x <= layout.NextX1:
+			return s.NextTrack()
+		case layout.ShowExtras && x >= layout.LyricsX0 && x <= layout.LyricsX1:
+			if s.ShowLyrics && s.LyricsFullscreen {
+				s.LyricsFullscreen = false
+				s.LyricsScroll = 0
+				s.LyricsCursor = -1
+				s.LyricsHoverIdx = -1
+				return s, nil
+			}
+			return s.ToggleLyrics()
+		case layout.ShowExtras && x >= layout.LyricsFSX0 && x <= layout.LyricsFSX1:
+			return s.ToggleLyricsFullscreen()
+		case layout.ShowExtras && x >= layout.LoopX0 && x <= layout.LoopX1:
+			return s.ToggleLoop()
+		case layout.ShowVol && x >= layout.VolDownX0 && x <= layout.VolDownX1:
+			if s.Deps.Engine == nil {
+				return s, nil
+			}
+			return s, s.engineCmd(func(ctx context.Context) error { return s.Deps.Engine.AddVolume(ctx, -5) }, i18n.Format(s.Catalog().App.ToastVolumeDown, map[string]string{"delta": "5%"}))
+		case layout.ShowVol && x >= layout.VolUpX0 && x <= layout.VolUpX1:
+			if s.Deps.Engine == nil {
+				return s, nil
+			}
+			return s, s.engineCmd(func(ctx context.Context) error { return s.Deps.Engine.AddVolume(ctx, 5) }, i18n.Format(s.Catalog().App.ToastVolumeUp, map[string]string{"delta": "5%"}))
+		}
+	}
+	return s, nil
 }
 
 func (s *State) handleLeftClick(x, y int) (*State, tea.Cmd) {
+	s.SeekDragging = false
 	if s.ShowPalette {
 		leftX, topY, boxW, boxH, listStartY := s.PaletteModalBounds()
 		if x < leftX || x >= leftX+boxW || y < topY || y >= topY+boxH {
@@ -855,6 +988,43 @@ func (s *State) handleLeftClick(x, y int) (*State, tea.Cmd) {
 		}
 		return s, nil
 	}
+	if s.ShowLyrics && s.LyricsFullscreen {
+		if s.LyricsFullscreenHasPlayerBar() && y >= s.Height-5 {
+			return s.handlePlayerBarClick(x, y)
+		}
+		geom := s.LyricsFullscreenLayout()
+		if act := geom.PillAt(x, y); act != LyricsPillNone {
+			switch act {
+			case LyricsPillToggleLayout:
+				return s.ToggleLyricsZenLayout()
+			case LyricsPillCycleSource:
+				return s.CycleLyricsSource()
+			case LyricsPillOffsetMinus:
+				return s.AdjustLyricsOffset(-0.5)
+			case LyricsPillOffsetPlus:
+				return s.AdjustLyricsOffset(0.5)
+			case LyricsPillClose:
+				s.ShowLyrics = false
+				s.LyricsFullscreen = false
+				s.LyricsCursor = -1
+				s.LyricsHoverIdx = -1
+				return s, nil
+			}
+		}
+		if vIdx := geom.VerseAt(x, y); vIdx >= 0 {
+			return s.SeekLyricIndex(vIdx)
+		}
+		return s, nil
+	}
+	if s.isLyricsModalOpen() {
+		leftX, topY, boxW, boxH := s.LyricsOverlayBounds()
+		if x < leftX || x >= leftX+boxW || y < topY || y >= topY+boxH {
+			s.ShowLyrics = false
+			s.LyricsCursor = -1
+			s.LyricsHoverIdx = -1
+		}
+		return s, nil
+	}
 	if s.ShowDetails {
 		inside, closeHit, tabHit, sortHit, tsIdx, relIdx := s.detailsPanelHit(x, y)
 		if !inside && s.DetailsSideWidth() == 0 {
@@ -972,53 +1142,7 @@ func (s *State) handleLeftClick(x, y int) (*State, tea.Cmd) {
 
 	// 2. Bottom Player panel (y == s.Height-5 .. s.Height-1) when visible
 	if s.HasPlayerBar() && y >= s.Height-5 {
-		layout := s.PlayerBarLayout()
-		if y == s.Height-4 && layout.HasQueue && x >= layout.QueueX0 && x <= layout.QueueX1 {
-			return s.ToggleQueue()
-		}
-		if y == s.Height-3 && s.PlayerStatus.Duration > 0 {
-			posLen := len(formatClockApp(s.PlayerStatus.TimePos))
-			durLen := len(formatClockApp(s.PlayerStatus.Duration))
-			innerW := max(10, s.Width-2)
-			barW := max(8, innerW-posLen-durLen-6)
-			barStart := 4 + posLen
-			if x >= barStart && x < barStart+barW {
-				ratio := float64(x-barStart) / float64(max(1, barW-1))
-				if ratio < 0 {
-					ratio = 0
-				}
-				if ratio > 1 {
-					ratio = 1
-				}
-				target := ratio * s.PlayerStatus.Duration
-				return s.SeekAbsolutePos(target, "⏩ "+formatClockApp(target))
-			}
-		}
-		if y == s.Height-2 {
-			switch {
-			case x >= layout.LikeX0 && x <= layout.LikeX1:
-				return s.ToggleLikeActive()
-			case x >= layout.SaveX0 && x <= layout.SaveX1:
-				return s.ToggleSaveActive()
-			case x >= layout.SubX0 && x <= layout.SubX1:
-				return s.ToggleSubscribeActive()
-			case x >= layout.PrevX0 && x <= layout.PrevX1:
-				return s.PrevTrack()
-			case x >= layout.Back10X0 && x <= layout.Back10X1:
-				return s.SeekRelative(-10)
-			case x >= layout.PlayPauseX0 && x <= layout.PlayPauseX1:
-				return s, s.engineCmd(func(ctx context.Context) error { return s.Deps.Engine.TogglePause(ctx) }, "")
-			case x >= layout.Fwd10X0 && x <= layout.Fwd10X1:
-				return s.SeekRelative(10)
-			case x >= layout.NextX0 && x <= layout.NextX1:
-				return s.NextTrack()
-			case layout.ShowVol && x >= layout.VolDownX0 && x <= layout.VolDownX1:
-				return s, s.engineCmd(func(ctx context.Context) error { return s.Deps.Engine.AddVolume(ctx, -5) }, i18n.Format(s.Catalog().App.ToastVolumeDown, map[string]string{"delta": "5%"}))
-			case layout.ShowVol && x >= layout.VolUpX0 && x <= layout.VolUpX1:
-				return s, s.engineCmd(func(ctx context.Context) error { return s.Deps.Engine.AddVolume(ctx, 5) }, i18n.Format(s.Catalog().App.ToastVolumeUp, map[string]string{"delta": "5%"}))
-			}
-		}
-		return s, nil
+		return s.handlePlayerBarClick(x, y)
 	}
 
 	// Ignore panel top border (y == 3)
@@ -1079,7 +1203,7 @@ func (s *State) handleLeftClick(x, y int) (*State, tea.Cmd) {
 
 	// 4. Chips row inside Main panel (y == 4) — Home filter chips or Channel tab chips.
 	if y == 4 && s.View == ViewHome {
-		chips := HomeChips
+		chips := s.ActiveHomeChips()
 		cx := mainX + 1
 		for i, c := range chips {
 			cw := runewidth.StringWidth(s.ChipLabel(c.Label)) + 2 // Padding(0, 1)
@@ -1285,7 +1409,7 @@ func (s *State) sidebarWidth() int {
 
 // LyricsSideWidth returns the width reserved for the side lyrics panel when active.
 func (s *State) LyricsSideWidth() int {
-	if !s.ShowLyrics || s.Width < miniGuideMinW {
+	if !s.ShowLyrics || s.LyricsFullscreen || s.Width < miniGuideMinW {
 		return 0
 	}
 	remW := s.Width - s.sidebarWidth()

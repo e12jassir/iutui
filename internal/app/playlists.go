@@ -207,13 +207,16 @@ func (s *State) PlayPlaylistTrack(mode string) (*State, tea.Cmd) {
 		idx = 0
 	}
 	selected := s.PlaylistVideos[idx]
+	s.Queue = nil
 	var rest []model.Video
 	if s.Deps.Engine != nil && idx+1 < len(s.PlaylistVideos) {
 		rest = append([]model.Video(nil), s.PlaylistVideos[idx+1:min(len(s.PlaylistVideos), idx+16)]...)
 	}
 	next, playCmd := s.playVideoWithFollowUp(selected, mode, rest)
-	for _, item := range rest {
-		next.Queue = append(next.Queue, item)
+	if _, ok := s.Deps.Engine.(batchEnqueuer); !ok {
+		for _, item := range rest {
+			next.Queue = append(next.Queue, item)
+		}
 	}
 	return next, playCmd
 }
