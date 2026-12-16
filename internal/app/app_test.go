@@ -1218,7 +1218,7 @@ func TestStillWatchingTriggersAfterAutoplayLimitAndResumes(t *testing.T) {
 		t.Fatalf("expected title change within 12s grace not to increment counter, got %d", s.AutoplayTracksSinceInput)
 	}
 
-	// Left mouse click dismisses StillWatching and resumes
+	// Left mouse click outside modal dismisses StillWatching and resumes
 	s.LastInteractionAt = time.Now().Add(-65 * time.Minute)
 	s, _ = s.Update(PlayerStatusMsg{Status: player.Status{
 		IsRunning: true,
@@ -1227,6 +1227,35 @@ func TestStillWatchingTriggersAfterAutoplayLimitAndResumes(t *testing.T) {
 	}})
 	if !s.ShowStillWatching {
 		t.Fatal("expected ShowStillWatching=true before mouse dismiss")
+	}
+	// Tab switches focus to "Keep paused" button (idx=1) and Enter keeps paused
+	s, _ = s.Update(tea.KeyMsg{Type: tea.KeyTab})
+	if s.StillWatchingIdx != 1 {
+		t.Fatalf("expected StillWatchingIdx=1 after Tab, got %d", s.StillWatchingIdx)
+	}
+	s, _ = s.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if s.ShowStillWatching || s.Toast != s.Catalog().App.ToastPausePlayback {
+		t.Fatalf("expected Keep Paused after Tab+Enter, show=%v toast=%q", s.ShowStillWatching, s.Toast)
+	}
+
+	// Clicking specifically on the "Keep paused" button keeps paused; clicking outside resumes
+	s.Width, s.Height = 120, 36
+	s.ShowStillWatching = true
+	s.StillWatchingIdx = 0
+	_, _, _, _, btnY, _, _, pauseX0, _ := s.StillWatchingModalBounds()
+	s, _ = s.Update(tea.MouseMsg{X: pauseX0 + 1, Y: btnY, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+	if s.ShowStillWatching || s.Toast != s.Catalog().App.ToastPausePlayback {
+		t.Fatalf("expected Keep Paused when clicking pause button, show=%v toast=%q", s.ShowStillWatching, s.Toast)
+	}
+
+	s.LastInteractionAt = time.Now().Add(-65 * time.Minute)
+	s, _ = s.Update(PlayerStatusMsg{Status: player.Status{
+		IsRunning: true,
+		Paused:    false,
+		Title:     "Auto Track 10b",
+	}})
+	if !s.ShowStillWatching {
+		t.Fatal("expected ShowStillWatching=true before outside click")
 	}
 	s, cmd = s.Update(tea.MouseMsg{X: 10, Y: 10, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
 	if s.ShowStillWatching || s.Toast != s.Catalog().App.ToastResumePlayback || s.AutoplayTracksSinceInput != 0 {

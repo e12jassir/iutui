@@ -50,6 +50,7 @@ func (s *State) AllPaletteCommands() []PaletteCommand {
 		{ID: "enqueue_next", Label: "Play next", Shortcut: "U", Keywords: "play next enqueue queue up next dj"},
 		{ID: "save_queue_playlist", Label: "Save queue as playlist", Shortcut: "E", Keywords: "save queue mix playlist local dj"},
 		{ID: "quality", Label: as.PalQuality, Shortcut: "f", Keywords: "resolution 1080p 720p quality audio"},
+		{ID: "cast", Label: "Cast to TV / Device", Shortcut: "D", Keywords: "cast tv dlna samsung chromecast stream device"},
 		{ID: "audio_profile", Label: as.PalAudioProfile, Shortcut: "H", Keywords: "audio hifi eq equalizer dsp studio bass vocal acoustic opus"},
 		{ID: "toggle_video", Label: as.PalToggleVideo, Shortcut: "V", Keywords: "video audio mode toggle"},
 		{ID: "subtitles", Label: as.PalSubtitles, Shortcut: "C", Keywords: "cc captions subtitles"},
@@ -196,6 +197,8 @@ func (s *State) ExecutePaletteCommand(id string) (*State, tea.Cmd) {
 		return s.SaveQueueAsLocalPlaylist()
 	case "quality":
 		return s.OpenQualityModal(), nil
+	case "cast":
+		return s.OpenCastModal()
 	case "audio_profile":
 		return s.CycleAudioProfile(1)
 	case "toggle_video":

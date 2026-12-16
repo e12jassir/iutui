@@ -273,9 +273,11 @@ func Render(s *app.State, th theme.Theme, tr thumbs.Renderer) string {
 		if s.Width < minWidth || s.Height < minHeight {
 			switch {
 			case s.ShowStillWatching:
-				return fitBlock(renderStillWatchingOverlay(s, s.Width, s.Height, th, pal), s.Width, s.Height)
+				return fitBlock(renderStillWatchingOverlay(s, s.Width, s.Height, th, tr, pal), s.Width, s.Height)
 			case s.ShowPalette:
 				return fitBlock(renderPaletteOverlay(s, s.Width, s.Height, th, pal), s.Width, s.Height)
+			case s.ShowCastModal:
+				return fitBlock(renderCastOverlay(s, s.Width, s.Height, th, pal), s.Width, s.Height)
 			case s.ShowQualityModal:
 				return fitBlock(renderQualityOverlay(s, s.Width, s.Height, th, pal), s.Width, s.Height)
 			case s.ShowSearchFilters:
@@ -358,9 +360,11 @@ func Render(s *app.State, th theme.Theme, tr thumbs.Renderer) string {
 	}
 	frame := lipgloss.JoinVertical(lipgloss.Left, parts...)
 	if s.ShowStillWatching {
-		frame = renderStillWatchingOverlay(s, s.Width, s.Height, th, pal)
+		frame = renderStillWatchingOverlay(s, s.Width, s.Height, th, tr, pal)
 	} else if s.ShowPalette {
 		frame = renderPaletteOverlay(s, s.Width, s.Height, th, pal)
+	} else if s.ShowCastModal {
+		frame = renderCastOverlay(s, s.Width, s.Height, th, pal)
 	} else if s.ShowQualityModal {
 		frame = renderQualityOverlay(s, s.Width, s.Height, th, pal)
 	} else if s.ShowSearchFilters {

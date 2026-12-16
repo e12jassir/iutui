@@ -7,10 +7,14 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
+	"sync"
 )
 
-type linuxSystem struct{}
+type linuxSystem struct {
+	notifyMu sync.Mutex
+}
 
 // NewSystem returns a Linux implementation of System using xdg-open,
 // wl-copy/xclip, and notify-send.
@@ -41,14 +45,27 @@ func (s *linuxSystem) CopyText(ctx context.Context, text string) error {
 }
 
 func (s *linuxSystem) Notify(ctx context.Context, title, body string) error {
+	s.notifyMu.Lock()
+	defer s.notifyMu.Unlock()
+	tag := notifySyncTag(title, body)
+	replaceID := notifyReplaceID(tag)
 	return exec.CommandContext(
 		ctx,
 		"notify-send",
 		"-a", "iutui",
-		"-h", "string:x-canonical-private-synchronous:"+notifySyncTag(title, body),
+		"-e",
+		"-r", strconv.Itoa(replaceID),
+		"-h", "string:x-canonical-private-synchronous:"+tag,
 		title,
 		body,
 	).Run()
+}
+
+func notifyReplaceID(tag string) int {
+	if tag == "iutui-download" {
+		return 94722
+	}
+	return 94721
 }
 
 func notifySyncTag(title, body string) string {

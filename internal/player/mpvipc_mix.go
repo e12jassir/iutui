@@ -630,6 +630,9 @@ func (c *IPCClient) hotSwapPlaylistSlotWithStream(ctx context.Context, targetIdx
 	if audioFile != "" {
 		opts["audio-file"] = audioFile
 	}
+	if isDirectStreamTarget(cdnURL) {
+		opts["ytdl"] = "no"
+	}
 
 	var appendErr error
 	if len(opts) > 0 {

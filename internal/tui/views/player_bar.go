@@ -37,6 +37,9 @@ func renderPlayerPanel(s *app.State, _ theme.Theme, width int, pal renderPalette
 	if rem := s.SleepTimerRemainingLabel(); rem != "" {
 		extra += " · 󰒲 " + rem
 	}
+	if s.CastActive != nil {
+		extra += " · 󰀂 " + s.CastActive.Name
+	}
 	panelTitle := vs.PlayerTitle + extra
 	if !s.PlayerStatus.IsRunning && s.PlayLoading {
 		panelTitle = vs.PlayerTitle + " · " + loadingSpinner(s.AnimFrame) + " " + vs.PlayerOpening

@@ -394,10 +394,31 @@ func TestRenderStillWatchingAndSettingsAutoplay(t *testing.T) {
 		s := newTestState(app.ViewHome, 120, 36)
 		defer s.Close()
 		s.ShowStillWatching = true
+		s.AutoplayTracksSinceInput = 8
+		s.PlayerStatus = player.Status{
+			IsRunning: true,
+			Paused:    true,
+			VideoID:   "abcDEF12345",
+			Title:     "Soda Stereo - Signos",
+			TimePos:   84,
+			Duration:  255,
+		}
+		s.CurrentPlaying = model.Video{ID: "abcDEF12345", Title: "Soda Stereo - Signos", Channel: "Soda Stereo"}
 		out := Render(s, th, tr)
 		assertBounds(t, out, 120, 36)
-		if !strings.Contains(out, "¿Todavía estás viendo?") {
-			t.Fatalf("expected Still Watching prompt in output, got:\n%s", out)
+		for _, want := range []string{"¿Todavía estás viendo?", "8 pistas", "Signos", "Soda Stereo", "01:24", "04:15", "▶ Continuar", "⏸ Mantener en pausa"} {
+			if !strings.Contains(out, want) {
+				t.Fatalf("expected %q in Still Watching overlay, got:\n%s", want, out)
+			}
+		}
+		// Compact fallback on zoomed fullscreen terminal
+		s.Width, s.Height = 44, 14
+		s.ShowLyrics = true
+		s.LyricsFullscreen = true
+		outCompact := Render(s, th, tr)
+		assertBounds(t, outCompact, 44, 14)
+		if !strings.Contains(outCompact, "▶ Continuar") {
+			t.Fatalf("expected compact Still Watching button in output, got:\n%s", outCompact)
 		}
 	})
 
@@ -1051,24 +1072,45 @@ func TestRenderDockedQueueSidePanelWithCoverArt(t *testing.T) {
 		}
 	}
 
-	// Verify redundant artist prefix in title is stripped cleanly and scrollbar renders when list exceeds viewport.
+	// Verify played / playing / up-next hierarchy, Up Next divider, no "--:--" spam, and scrollbar.
 	sLong := newTestState(app.ViewHome, 140, 32)
 	defer sLong.Close()
 	sLong.ShowQueue = true
+	sLong.ThemeName = "terminal"
+	sLong.QueueIdx = 2
 	for i := 0; i < 12; i++ {
+		dur := "04:20"
+		if i == 2 {
+			dur = ""
+		}
 		sLong.MPVPlaylist = append(sLong.MPVPlaylist, player.PlaylistItem{
 			Index:    i,
 			VideoID:  fmt.Sprintf("vallenato%02d", i),
 			Title:    fmt.Sprintf("Diomedes Díaz - Canción %02d", i+1),
 			Artist:   "Diomedes Díaz Oficial",
-			Duration: "04:20",
-			Current:  i == 0,
+			Duration: dur,
+			Current:  i == 1,
 		})
 	}
 	outLong := Render(sLong, th, tr)
 	assertBounds(t, outLong, 140, 32)
-	if !strings.Contains(outLong, "Canción 01") || !strings.Contains(outLong, "┃") {
-		t.Fatalf("expected stripped song title 'Canción 01' and scrollbar '┃' in Queue panel, got:\n%s", outLong)
+	for _, want := range []string{"Canción 01", "Escuchada", "Sonando", "A continuación", "Siguiente", "┃"} {
+		if !strings.Contains(outLong, want) {
+			t.Fatalf("expected %q in redesigned Queue panel, got:\n%s", want, outLong)
+		}
+	}
+	if strings.Contains(outLong, "--:--") {
+		t.Fatalf("did not expect '--:--' placeholder in redesigned Queue panel, got:\n%s", outLong)
+	}
+
+	// Narrow modal also renders polished panel with status badges and scrollbar.
+	sLong.Width, sLong.Height = 80, 24
+	outNarrow := Render(sLong, th, tr)
+	assertBounds(t, outNarrow, 80, 24)
+	for _, want := range []string{"Cola de reproducción (12)", "Sonando", "Siguiente", "Canción 02"} {
+		if !strings.Contains(outNarrow, want) {
+			t.Fatalf("expected %q in narrow Queue modal, got:\n%s", want, outNarrow)
+		}
 	}
 }
 

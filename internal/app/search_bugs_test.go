@@ -214,6 +214,130 @@ func TestPlayVideoSingleNotificationAcrossMPVStartupStatusTicks(t *testing.T) {
 	}
 }
 
+func TestTrackSwitchAndQueueJumpFireExactlyOneNotification(t *testing.T) {
+	t.Run("playVideo ignores stale outgoing VideoID broadcast before loadfile", func(t *testing.T) {
+		sys := &spySystem{}
+		notifyOn := true
+		eng := player.NewFakeEngine()
+		s := NewState(Dependencies{
+			Engine:        eng,
+			System:        sys,
+			InitialNotify: &notifyOn,
+		})
+		defer s.Close()
+
+		vA := model.Video{ID: "trackAAA111", Title: "Canción A", Channel: "Artista A"}
+		vB := model.Video{ID: "trackBBB222", Title: "Canción B", Channel: "Artista B"}
+		s.Feeds[model.TabHome] = []model.Video{vA, vB}
+
+		// Start track A and settle status.
+		s, _ = s.playVideo(vA, "auto")
+		s, _ = s.Update(PlayStartedMsg{})
+		s, _ = s.Update(PlayerStatusMsg{Status: player.Status{IsRunning: true, VideoID: vA.ID, Title: vA.Title, Duration: 200, TimePos: 15}})
+
+		deadline := time.Now().Add(200 * time.Millisecond)
+		for time.Now().Before(deadline) && sys.count() < 1 {
+			time.Sleep(5 * time.Millisecond)
+		}
+		if got := sys.count(); got != 1 {
+			t.Fatalf("setup: expected 1 notification for track A, got %d (%v)", got, sys.notices)
+		}
+
+		// Switch to track B, then receive stale pre-loadfile broadcast with old VideoID + new Title,
+		// then outgoing time-pos tick, then final track B status.
+		s, _ = s.playVideo(vB, "auto")
+		s, _ = s.Update(PlayerStatusMsg{Status: player.Status{IsRunning: true, VideoID: vA.ID, Title: vB.Title}})
+		s, _ = s.Update(PlayerStatusMsg{Status: player.Status{IsRunning: true, VideoID: vA.ID, Title: vA.Title, TimePos: 15.5}})
+		s, _ = s.Update(PlayStartedMsg{})
+		_, _ = s.Update(PlayerStatusMsg{Status: player.Status{IsRunning: true, VideoID: vB.ID, Title: vB.Title, Duration: 210, TimePos: 0.2}})
+
+		deadline = time.Now().Add(200 * time.Millisecond)
+		for time.Now().Before(deadline) && sys.count() < 2 {
+			time.Sleep(5 * time.Millisecond)
+		}
+		time.Sleep(30 * time.Millisecond)
+		if got := sys.count(); got != 2 {
+			t.Fatalf("expected exactly 2 total notifications (1 for A, 1 for B), got %d (%v)", got, sys.notices)
+		}
+	})
+
+	t.Run("playQueueAt ignores outgoing track status ticks before mpv switches index", func(t *testing.T) {
+		sys := &spySystem{}
+		notifyOn := true
+		eng := player.NewFakeEngine()
+		s := NewState(Dependencies{
+			Engine:        eng,
+			System:        sys,
+			InitialNotify: &notifyOn,
+		})
+		defer s.Close()
+
+		vA := model.Video{ID: "trackAAA111", Title: "Canción A", Channel: "Artista A"}
+		vB := model.Video{ID: "trackBBB222", Title: "Canción B", Channel: "Artista B"}
+		s.Feeds[model.TabHome] = []model.Video{vA, vB}
+		s.PlayerStatus = player.Status{IsRunning: true, VideoID: vA.ID, Title: vA.Title, PlaylistPos: 0, PlaylistCount: 2}
+		s.CurrentPlaying = vA
+		s.lastPlaylistPos = 0
+		s.lastNotifiedID = vA.ID
+		s.lastNotifiedTitle = vA.Title
+		s.MPVPlaylist = []player.PlaylistItem{
+			{Index: 0, VideoID: vA.ID, Title: vA.Title, Current: true},
+			{Index: 1, VideoID: vB.ID, Title: vB.Title},
+		}
+
+		// Jump to index 1 in Queue, then receive outgoing tick from index 0, then intermediate pos=1 with old VideoID, then final track B.
+		s, _ = s.playQueueAt(1, false)
+		s, _ = s.Update(PlayerStatusMsg{Status: player.Status{IsRunning: true, VideoID: vA.ID, Title: vA.Title, PlaylistPos: 0, PlaylistCount: 2, TimePos: 12.1}})
+		s, _ = s.Update(PlayerStatusMsg{Status: player.Status{IsRunning: true, VideoID: vA.ID, Title: vA.Title, PlaylistPos: 1, PlaylistCount: 2}})
+		_, _ = s.Update(PlayerStatusMsg{Status: player.Status{IsRunning: true, VideoID: vB.ID, Title: vB.Title, PlaylistPos: 1, PlaylistCount: 2, TimePos: 0.1}})
+
+		deadline := time.Now().Add(200 * time.Millisecond)
+		for time.Now().Before(deadline) && sys.count() < 1 {
+			time.Sleep(5 * time.Millisecond)
+		}
+		time.Sleep(30 * time.Millisecond)
+		if got := sys.count(); got != 1 {
+			t.Fatalf("expected exactly 1 notification for queue jump to B, got %d (%v)", got, sys.notices)
+		}
+	})
+}
+
+func TestQueuePanelSpaceTogglesPauseWithoutClosingOrJumping(t *testing.T) {
+	eng := player.NewFakeEngine()
+	s := NewState(Dependencies{Engine: eng})
+	defer s.Close()
+	s.Width, s.Height = 140, 40
+	s.ShowQueue = true
+	s.PlayerStatus = player.Status{IsRunning: true, VideoID: "a1", Title: "Track 1", PlaylistPos: 0, PlaylistCount: 2}
+	s.MPVPlaylist = []player.PlaylistItem{
+		{Index: 0, VideoID: "a1", Title: "Track 1", Current: true},
+		{Index: 1, VideoID: "b2", Title: "Track 2"},
+	}
+	s.QueueIdx = 1
+
+	var cmd tea.Cmd
+	s, cmd = s.Update(tea.KeyMsg{Type: tea.KeySpace})
+	if !s.ShowQueue {
+		t.Fatal("expected Space in Queue panel to keep Queue open")
+	}
+	if s.QueueIdx != 1 {
+		t.Fatalf("expected QueueIdx=1 preserved after Space, got %d", s.QueueIdx)
+	}
+	_ = collectNonTickMsgs(cmd, 150*time.Millisecond)
+	toggledPause := false
+	for _, c := range eng.Calls() {
+		if c.Method == "TogglePause" {
+			toggledPause = true
+		}
+		if c.Method == "PlayPlaylistIndex" {
+			t.Fatalf("did not expect Space in Queue panel to jump tracks via PlayPlaylistIndex: %+v", eng.Calls())
+		}
+	}
+	if !toggledPause {
+		t.Fatalf("expected Space in Queue panel to call TogglePause, got calls=%+v", eng.Calls())
+	}
+}
+
 func TestMouseMotionUpdatesAtomicSnapshotInQueue(t *testing.T) {
 	eng := player.NewFakeEngine()
 	s := NewState(Dependencies{Engine: eng})

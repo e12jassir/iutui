@@ -221,6 +221,16 @@ type mouseHitSnapshot struct {
 	hasPlayerBar      bool
 	showHelp          bool
 	showStillWatching bool
+	stillWatchingIdx  int
+	stillWatchLeftX   int
+	stillWatchTopY    int
+	stillWatchBoxW    int
+	stillWatchBoxH    int
+	stillWatchBtnY    int
+	stillWatchContX0  int
+	stillWatchContX1  int
+	stillWatchPauseX0 int
+	stillWatchPauseX1 int
 	showPalette       bool
 	showSearchFilters bool
 	showPlaylistModal bool
@@ -269,6 +279,7 @@ func (s *State) buildMouseSnapshot() *mouseHitSnapshot {
 		hasPlayerBar:      s.HasPlayerBar(),
 		showHelp:          s.ShowHelp,
 		showStillWatching: s.ShowStillWatching,
+		stillWatchingIdx:  s.StillWatchingIdx,
 		showPalette:       s.ShowPalette,
 		showSearchFilters: s.ShowSearchFilters,
 		showPlaylistModal: s.ShowPlaylistModal,
@@ -298,6 +309,11 @@ func (s *State) buildMouseSnapshot() *mouseHitSnapshot {
 		activeListIdx:     s.ActiveListIndex(),
 		activeListScroll:  s.ActiveListScroll(),
 		scrollOffset:      s.ScrollOffset,
+	}
+	if s.ShowStillWatching {
+		snap.stillWatchLeftX, snap.stillWatchTopY, snap.stillWatchBoxW, snap.stillWatchBoxH,
+			snap.stillWatchBtnY, snap.stillWatchContX0, snap.stillWatchContX1,
+			snap.stillWatchPauseX0, snap.stillWatchPauseX1 = s.StillWatchingModalBounds()
 	}
 	if s.ShowSettings {
 		snap.settingsLeftX, snap.settingsTopY, snap.settingsBoxW, snap.settingsBoxH,
@@ -641,7 +657,18 @@ func (snap *mouseHitSnapshot) wouldMotionChange(x, y int) bool {
 	if snap.seekDragging {
 		return true
 	}
-	if snap.showHelp || snap.showStillWatching || snap.showPalette || snap.showSearchFilters || snap.showPlaylistModal {
+	if snap.showStillWatching {
+		if y == snap.stillWatchBtnY {
+			if x >= snap.stillWatchContX0 && x <= snap.stillWatchContX1 {
+				return snap.stillWatchingIdx != 0
+			}
+			if x >= snap.stillWatchPauseX0 && x <= snap.stillWatchPauseX1 {
+				return snap.stillWatchingIdx != 1
+			}
+		}
+		return false
+	}
+	if snap.showHelp || snap.showPalette || snap.showSearchFilters || snap.showPlaylistModal {
 		return false
 	}
 	if snap.showSettings {
@@ -915,6 +942,11 @@ func (s *State) handleLeftClick(x, y int) (*State, tea.Cmd) {
 		} else {
 			idx, inside := s.queueModalRowAt(x, y)
 			if !inside {
+				s.ShowQueue = false
+				return s, nil
+			}
+			_, _, boxW, leftX, topY, _, _ := s.QueueModalWindow()
+			if y == topY+1 && x >= leftX+boxW-6 && x <= leftX+boxW-2 {
 				s.ShowQueue = false
 				return s, nil
 			}
@@ -1304,6 +1336,54 @@ func (s *State) videoIndexAt(x, y int, allowPartialBottom bool) (int, bool) {
 		return idx, true
 	}
 	return 0, false
+}
+
+// StillWatchingModalBounds returns the exact screen rectangle and horizontal
+// button hitboxes for the Still Watching prompt overlay so rendering and mouse
+// hit-testing stay pixel-locked.
+func (s *State) StillWatchingModalBounds() (leftX, topY, boxW, boxH, btnRowY, contX0, contX1, pauseX0, pauseX1 int) {
+	boxW = min(64, max(38, s.Width-8))
+	if s.Width < 46 {
+		boxW = max(24, s.Width-2)
+	}
+	innerW := max(20, boxW-2)
+	boxH = 15
+	btnLineOffset := 10 // border(1) + hdr(1) + div(1) + sp(1) + card(3) + sp(1) + msg(1) + sp(1)
+	if s.Height < 17 {
+		boxH = 9
+		btnLineOffset = 5 // border(1) + hdr(1) + div(1) + title(1) + status(1)
+	}
+	leftX = (s.Width - boxW) / 2
+	topY = (s.Height - boxH) / 2
+	btnRowY = topY + btnLineOffset
+
+	vs := s.Catalog().Views
+	contLabel := "  " + vs.StillWatchingBtnContinue + "  "
+	pauseLabel := "  " + vs.StillWatchingBtnPause + "  "
+	contW := runewidth.StringWidth(contLabel)
+	pauseW := runewidth.StringWidth(pauseLabel)
+	const gap = 3
+	totalW := contW + gap + pauseW
+	startOffset := max(1, (innerW-totalW)/2)
+	contX0 = leftX + 1 + startOffset
+	contX1 = contX0 + contW - 1
+	pauseX0 = contX1 + 1 + gap
+	pauseX1 = pauseX0 + pauseW - 1
+	return leftX, topY, boxW, boxH, btnRowY, contX0, contX1, pauseX0, pauseX1
+}
+
+func (s *State) stillWatchingButtonAt(x, y int) (btn int, inside bool) {
+	leftX, topY, boxW, boxH, btnRowY, contX0, contX1, pauseX0, pauseX1 := s.StillWatchingModalBounds()
+	inside = x >= leftX && x < leftX+boxW && y >= topY && y < topY+boxH
+	if y == btnRowY {
+		if x >= contX0 && x <= contX1 {
+			return 0, inside
+		}
+		if x >= pauseX0 && x <= pauseX1 {
+			return 1, inside
+		}
+	}
+	return -1, inside
 }
 
 // QualityModalBounds returns the screen bounding rectangle (topX, topY, boxW, boxH)

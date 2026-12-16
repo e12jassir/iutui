@@ -153,15 +153,23 @@ func queueNeedsMetadataRefresh(items []player.PlaylistItem, playlistPos int) boo
 	return false
 }
 
+func normalizedTrackID(raw string) string {
+	id := strings.TrimSpace(raw)
+	if seed := model.MixSeedVideoID(id); seed != "" {
+		return seed
+	}
+	if model.IsPlaylistID(id) {
+		return ""
+	}
+	if extracted := player.ExtractYouTubeID(id); extracted != "" {
+		return extracted
+	}
+	return id
+}
+
 func (s *State) fireTrackNotification(id, title string) {
 	title = strings.TrimSpace(title)
-	if seed := model.MixSeedVideoID(id); seed != "" {
-		id = seed
-	} else if model.IsPlaylistID(id) {
-		id = ""
-	} else {
-		id = strings.TrimSpace(id)
-	}
+	id = normalizedTrackID(id)
 	if isTransientStreamTitle(title) {
 		return
 	}
@@ -265,6 +273,7 @@ func (s *State) ToggleAutoplay() (*State, tea.Cmd) {
 
 func (s *State) resumeStillWatching() (*State, tea.Cmd) {
 	s.ShowStillWatching = false
+	s.StillWatchingIdx = 0
 	s.RegisterUserActivity()
 	var resumeCmd tea.Cmd
 	if s.Deps.Engine != nil {
@@ -273,17 +282,55 @@ func (s *State) resumeStillWatching() (*State, tea.Cmd) {
 	return s, tea.Batch(resumeCmd, s.toastCmd(s.Catalog().App.ToastResumePlayback))
 }
 
+func (s *State) keepPausedStillWatching() (*State, tea.Cmd) {
+	s.ShowStillWatching = false
+	s.StillWatchingIdx = 0
+	s.RegisterUserActivity()
+	return s, s.toastCmd(s.Catalog().App.ToastPausePlayback)
+}
+
 func (s *State) handleStillWatchingKey(key string) (*State, tea.Cmd) {
 	switch key {
 	case "ctrl+c":
 		s.Close()
 		return s, tea.Quit
-	case "enter", " ", "y", "s":
+	case "left", "h", "up", "k":
+		s.StillWatchingIdx = 0
+		return s, nil
+	case "right", "l", "down", "j":
+		s.StillWatchingIdx = 1
+		return s, nil
+	case "tab":
+		if s.StillWatchingIdx == 0 {
+			s.StillWatchingIdx = 1
+		} else {
+			s.StillWatchingIdx = 0
+		}
+		return s, nil
+	case "enter":
+		if s.StillWatchingIdx == 1 {
+			return s.keepPausedStillWatching()
+		}
+		return s.resumeStillWatching()
+	case " ", "y", "s":
 		return s.resumeStillWatching()
 	case "esc", "q", "n":
+		return s.keepPausedStillWatching()
+	case "a", "A":
 		s.ShowStillWatching = false
+		s.StillWatchingIdx = 0
 		s.RegisterUserActivity()
-		return s, s.toastCmd(s.Catalog().App.ToastPausePlayback)
+		var cmds []tea.Cmd
+		if s.Autoplay {
+			_, toggleCmd := s.ToggleAutoplay()
+			if toggleCmd != nil {
+				cmds = append(cmds, toggleCmd)
+			}
+		}
+		if s.Deps.Engine != nil {
+			cmds = append(cmds, s.engineCmd(func(ctx context.Context) error { return s.Deps.Engine.TogglePause(ctx) }, ""))
+		}
+		return s, tea.Batch(cmds...)
 	}
 	return s, nil
 }
@@ -975,6 +1022,8 @@ func (s *State) playQueueAt(queueIdx int, closeAfter bool) (*State, tea.Cmd) {
 				resolved.Duration = strings.TrimSpace(item.Duration)
 			}
 			s.CurrentPlaying = resolved
+			s.playInFlight = true
+			s.PlayLoadingTitle = resolved.Title
 			s.fireTrackNotification(resolved.ID, resolved.Title)
 		}
 		return s, s.engineCmd(func(ctx context.Context) error {

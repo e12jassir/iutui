@@ -43,6 +43,10 @@ func (s *State) handleKey(msg tea.KeyMsg) (*State, tea.Cmd) {
 		return s.handlePaletteKey(msg)
 	}
 
+	if s.ShowCastModal {
+		return s.handleCastModalKey(key)
+	}
+
 	if s.ShowQueue && s.QueueSideWidth() == 0 {
 		return s.handleQueueKey(key)
 	}
@@ -319,6 +323,10 @@ func (s *State) handleKey(msg tea.KeyMsg) (*State, tea.Cmd) {
 		}
 	}
 
+	if key == "D" {
+		return s.OpenCastModal()
+	}
+
 	if s.isLyricsModalOpen() {
 		return s.handleLyricsOverlayKey(key)
 	}
@@ -465,9 +473,21 @@ func (s *State) handleKey(msg tea.KeyMsg) (*State, tea.Cmd) {
 		s.SetSelection(s.activeIdx() + 1)
 		return s, s.enrichVisibleMetadataCmd(s.VisibleItems(), s.activeIdx())
 	case "h", "left":
-		if s.Focus == FocusMain && s.Width >= miniGuideMinW && s.activeIdx() == 0 {
-			s.Focus = FocusSidebar
+		if s.Focus == FocusSidebar {
 			return s, nil
+		}
+		if s.Focus == FocusMain && s.Width >= miniGuideMinW {
+			atLeftEdge := true
+			if s.View == ViewHome {
+				cols := s.GridCols()
+				if cols > 1 {
+					atLeftEdge = s.activeIdx()%cols == 0
+				}
+			}
+			if atLeftEdge {
+				s.Focus = FocusSidebar
+				return s, nil
+			}
 		}
 		s.SetSelection(s.activeIdx() - 1)
 		return s, s.enrichVisibleMetadataCmd(s.VisibleItems(), s.activeIdx())
@@ -526,6 +546,8 @@ func (s *State) handleKey(msg tea.KeyMsg) (*State, tea.Cmd) {
 		return s.EnqueueSelected()
 	case "d":
 		return s.DownloadSelected(s.DownloadAudio)
+	case "D":
+		return s.OpenCastModal()
 	case "c":
 		return s.CycleQuality()
 	case "f", "F":
@@ -665,8 +687,33 @@ func (s *State) handleQueueKey(key string) (*State, tea.Cmd) {
 			s.syncQueueScroll()
 		}
 		return s, nil
-	case "enter", " ":
+	case "enter":
 		return s.PlayQueueSelected()
+	case " ":
+		if s.Deps.Engine == nil {
+			return s, nil
+		}
+		return s, s.engineCmd(func(ctx context.Context) error { return s.Deps.Engine.TogglePause(ctx) }, "")
+	case "n":
+		return s.NextTrack()
+	case "p":
+		return s.PrevTrack()
+	case "+", "=":
+		if s.Deps.Engine == nil {
+			return s, nil
+		}
+		return s, s.engineCmd(func(ctx context.Context) error { return s.Deps.Engine.AddVolume(ctx, 5) }, i18n.Format(s.Catalog().App.ToastVolumeUp, map[string]string{"delta": "5%"}))
+	case "-":
+		if s.Deps.Engine == nil {
+			return s, nil
+		}
+		return s, s.engineCmd(func(ctx context.Context) error { return s.Deps.Engine.AddVolume(ctx, -5) }, i18n.Format(s.Catalog().App.ToastVolumeDown, map[string]string{"delta": "5%"}))
+	case ".", ">":
+		return s.SeekRelative(10)
+	case ",", "<":
+		return s.SeekRelative(-10)
+	case "M":
+		return s.ToggleMute()
 	case "x", "d", "backspace", "delete":
 		return s.RemoveQueueSelected()
 	case "J":
@@ -935,10 +982,19 @@ func (s *State) cycleSidebarTab(delta int) (*State, tea.Cmd) {
 		model.TabMusic,
 		model.TabSubscriptions,
 		model.TabHistory,
-		model.TabWatchLater,
-		model.TabPlaylists,
-		model.TabLiked,
 		model.TabDownloads,
+	}
+	if s.Width >= fullSidebarMinW {
+		tabs = []model.Tab{
+			model.TabHome,
+			model.TabMusic,
+			model.TabSubscriptions,
+			model.TabHistory,
+			model.TabWatchLater,
+			model.TabPlaylists,
+			model.TabLiked,
+			model.TabDownloads,
+		}
 	}
 	cur := 0
 	for i, t := range tabs {
@@ -948,7 +1004,9 @@ func (s *State) cycleSidebarTab(delta int) (*State, tea.Cmd) {
 		}
 	}
 	next := (cur + delta + len(tabs)) % len(tabs)
-	return s.SwitchTab(tabs[next])
+	st, cmd := s.SwitchTab(tabs[next])
+	st.Focus = FocusSidebar
+	return st, cmd
 }
 
 // CycleChip steps through the Home view's filter chips.

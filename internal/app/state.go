@@ -12,6 +12,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/e12jassir/iutui/internal/cast"
 	"github.com/e12jassir/iutui/internal/catalog"
 	"github.com/e12jassir/iutui/internal/download"
 	"github.com/e12jassir/iutui/internal/i18n"
@@ -281,6 +282,7 @@ type PlaylistStore interface {
 type Dependencies struct {
 	Catalog              catalog.Catalog
 	Engine               player.Engine
+	Cast                 CastManager
 	Store                store.Store
 	Playlists            PlaylistStore
 	Downloader           Downloader
@@ -404,7 +406,14 @@ type State struct {
 	SettingsIdx         int
 	ShowQualityModal    bool
 	QualityIdx          int
+	ShowCastModal       bool
+	CastLoading         bool
+	CastDevices         []cast.DeviceInfo
+	CastIdx             int
+	CastActive          *cast.DeviceInfo
+	CastErr             string
 	ShowStillWatching   bool
+	StillWatchingIdx    int
 	ShowChapters        bool
 	Chapters            []player.Chapter
 	ChapterIdx          int
@@ -815,7 +824,7 @@ func (s *State) HasPlayerBar() bool {
 
 // IsAnimating reports whether any loading/syncing animation is active.
 func (s *State) IsAnimating() bool {
-	return s.Syncing || s.SearchPending || s.SearchMoreLoading || s.PlayLoading || s.ChannelPending || s.ChannelMoreLoading || s.PlaylistPending || s.PlaylistMoreLoading || s.LyricsLoading || s.DetailsLoading || s.CommentsLoading || s.CommentsMoreLoading || s.LiveLoading[s.ActiveTab] || s.FeedMoreLoading[s.ActiveTab] || s.RemoteChipLoading != ""
+	return s.Syncing || s.SearchPending || s.SearchMoreLoading || s.PlayLoading || s.CastLoading || s.ChannelPending || s.ChannelMoreLoading || s.PlaylistPending || s.PlaylistMoreLoading || s.LyricsLoading || s.DetailsLoading || s.CommentsLoading || s.CommentsMoreLoading || s.LiveLoading[s.ActiveTab] || s.FeedMoreLoading[s.ActiveTab] || s.RemoteChipLoading != ""
 }
 
 // RegisterUserActivity records a user interaction and resets the idle autoplay counter.

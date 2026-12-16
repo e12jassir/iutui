@@ -431,6 +431,13 @@ func (c *IPCClient) playWithResume(ctx context.Context, v model.Video, mode stri
 	if v.Title != "" {
 		c.statusMu.Lock()
 		c.status.Title = v.Title
+		if vid := ExtractYouTubeID(v.ID); vid != "" {
+			c.status.VideoID = vid
+		} else if seed := model.MixSeedVideoID(v.ID); seed != "" {
+			c.status.VideoID = seed
+		} else if !model.IsPlaylistID(v.ID) {
+			c.status.VideoID = strings.TrimSpace(v.ID)
+		}
 		c.status.TimePos = startPos
 		if startPos <= 0.5 {
 			c.status.Duration = 0
@@ -879,6 +886,11 @@ func (c *IPCClient) tryPlayViaIPC(waitCtx context.Context, seq uint64, v model.V
 	}
 	if v.Title != "" {
 		perFileOpts["force-media-title"] = v.Title
+	}
+	if plan.url != plan.fallbackURL && isDirectStreamTarget(plan.url) {
+		// Prevent mpv's ytdl_hook/on_load_fail from wasting ~2.5s invoking yt-dlp
+		// on a dead direct CDN URL before our instant watch?v= fallback runs.
+		perFileOpts["ytdl"] = "no"
 	}
 	if plan.audioFile != "" {
 		perFileOpts["audio-file"] = plan.audioFile

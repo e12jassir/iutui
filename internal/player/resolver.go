@@ -26,7 +26,7 @@ import (
 
 const (
 	streamCacheTTL             = 90 * time.Minute
-	streamCacheVersion         = 2
+	streamCacheVersion         = 4
 	maxStreamDiskEntries       = 200
 	streamResolveLimit         = 16 * time.Second
 	fastVisionOSAttemptTimeout = 6500 * time.Millisecond
@@ -66,6 +66,7 @@ type StreamResolver struct {
 	ytdlpBin        string
 	cookieJar       string
 	extraArgs       []string
+	lang            string
 	quality         int
 	audioOnly       bool
 	prefetchLimit   int
@@ -87,6 +88,7 @@ type StreamResolver struct {
 	mu               sync.RWMutex
 	cache            map[string]ResolvedStream
 	audioCache       map[string]ResolvedStream
+	castCache        map[string]ResolvedStream
 	inFlight         map[string]bool
 	inFlightCh       map[string]chan struct{}
 	inFlightAudio    map[string]bool
@@ -327,6 +329,27 @@ func (r *StreamResolver) SetExtraArgs(args []string) {
 	r.mu.Unlock()
 }
 
+// SetLang configures the preferred language ("es" or "en") for InnerTube requests and fallback audio tie-breaking.
+func (r *StreamResolver) SetLang(lang string) {
+	if r == nil {
+		return
+	}
+	norm := innertube.NormalizeLang(lang)
+	r.mu.Lock()
+	r.lang = norm
+	r.mu.Unlock()
+}
+
+func (r *StreamResolver) resolvedLang() string {
+	if r == nil {
+		return "es"
+	}
+	r.mu.RLock()
+	l := r.lang
+	r.mu.RUnlock()
+	return innertube.NormalizeLang(l)
+}
+
 // SetPrefetchLimit configures the maximum concurrent background Prefetch lookups (0 disables Prefetch).
 func (r *StreamResolver) SetPrefetchLimit(n int) {
 	if r == nil {
@@ -464,6 +487,49 @@ func (r *StreamResolver) Invalidate(videoID string) {
 	if hasDisk {
 		r.persistDiskCache()
 	}
+}
+
+// ResolveForCast resolves a stream optimized for DLNA/TV casting:
+// audio-only uses the normal cached audio path, while video caps resolution at
+// maxHeight (defaulting to 1080p when 0 or >1080) so InnerTube HLS selects
+// H.264 (avc1) + AAC instead of 4K VP9 for zero-CPU MPEG-TS remuxing on Samsung TVs.
+func (r *StreamResolver) ResolveForCast(ctx context.Context, videoID string, audioOnly bool, maxHeight int) (ResolvedStream, bool) {
+	if r == nil {
+		return ResolvedStream{}, false
+	}
+	if audioOnly {
+		return r.WaitOrGetForMode(ctx, videoID, true, 12*time.Second)
+	}
+	if maxHeight <= 0 {
+		maxHeight = 720
+	} else if maxHeight > 1080 {
+		maxHeight = 1080
+	}
+	r.mu.RLock()
+	hc := r.httpClient
+	endpoint := r.innerTubeURL
+	enabled := r.enableInnerTube
+	r.mu.RUnlock()
+	if enabled && hc != nil && endpoint != "" {
+		cacheKey := fmt.Sprintf("%s:%d", videoID, maxHeight)
+		now := time.Now()
+		r.mu.RLock()
+		cached, hit := r.castCache[cacheKey]
+		r.mu.RUnlock()
+		if hit && isUsableResolvedStream(cached, now) {
+			return cached, true
+		}
+		if st, ok := r.resolveViaInnerTube(ctx, hc, endpoint, videoID, false, maxHeight); ok && (st.VideoURL != "" || st.AudioURL != "") {
+			r.mu.Lock()
+			if r.castCache == nil {
+				r.castCache = make(map[string]ResolvedStream)
+			}
+			r.castCache[cacheKey] = st
+			r.mu.Unlock()
+			return st, true
+		}
+	}
+	return r.WaitOrGetForMode(ctx, videoID, false, 12*time.Second)
 }
 
 // WaitOrGet returns a cached stream for videoID, or waits up to maxWait for an
@@ -940,12 +1006,19 @@ type innerTubePlayerResp struct {
 	} `json:"streamingData"`
 }
 
+type innerTubeAudioTrack struct {
+	DisplayName    string `json:"displayName"`
+	ID             string `json:"id"`
+	AudioIsDefault bool   `json:"audioIsDefault"`
+}
+
 type innerTubeFormat struct {
-	URL      string `json:"url"`
-	MimeType string `json:"mimeType"`
-	Width    int    `json:"width"`
-	Height   int    `json:"height"`
-	Bitrate  int    `json:"bitrate"`
+	URL        string               `json:"url"`
+	MimeType   string               `json:"mimeType"`
+	Width      int                  `json:"width"`
+	Height     int                  `json:"height"`
+	Bitrate    int                  `json:"bitrate"`
+	AudioTrack *innerTubeAudioTrack `json:"audioTrack,omitempty"`
 }
 
 type innerTubeClientSpec struct {
@@ -1014,6 +1087,12 @@ func innerTubeClientsForMode(audioOnly bool) []innerTubeClientSpec {
 	return innerTubeVideoClients
 }
 
+// StreamClientUserAgent returns the required HTTP User-Agent for a resolved
+// YouTube stream URL (matching the InnerTube client encoded in its `c=` query param).
+func StreamClientUserAgent(rawURL string) string {
+	return streamClientUserAgent(rawURL)
+}
+
 func streamClientUserAgent(rawURL string) string {
 	u, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil {
@@ -1026,9 +1105,12 @@ func streamClientUserAgent(rawURL string) string {
 		return iosPlayerUserAgent
 	case "VISIONOS":
 		return visionOSUserAgent
-	default:
-		return ""
 	}
+	lower := strings.ToLower(rawURL)
+	if strings.Contains(lower, "manifest.googlevideo.com") || strings.Contains(lower, "/hls_playlist/") {
+		return visionOSUserAgent
+	}
+	return ""
 }
 
 func (r *StreamResolver) peekVisitorData() string {
@@ -1071,13 +1153,14 @@ func (r *StreamResolver) getVisitorData(ctx context.Context, forceRefresh bool) 
 		hc = innertube.DefaultClient()
 	}
 
+	hl := r.resolvedLang()
 	body, err := json.Marshal(map[string]any{
 		"context": map[string]any{
 			"client": map[string]any{
 				"clientName":    "WEB",
 				"clientVersion": "2.20260708.01.00",
-				"hl":            "en",
-				"gl":            "US",
+				"hl":            hl,
+				"gl":            "CO",
 			},
 		},
 	})
@@ -1148,6 +1231,7 @@ func (r *StreamResolver) resolveViaInnerTube(ctx context.Context, hc *http.Clien
 		return ResolvedStream{}, false
 	}
 
+	prefLang := r.resolvedLang()
 	visitorData := r.peekVisitorData()
 	if visitorData == "" && shouldEagerFetchVisitorData(endpoint) {
 		visitorData = r.getVisitorData(ctx, false)
@@ -1162,8 +1246,8 @@ func (r *StreamResolver) resolveViaInnerTube(ctx context.Context, hc *http.Clien
 			clientObj := map[string]any{
 				"clientName":    cl.name,
 				"clientVersion": cl.version,
-				"hl":            "en",
-				"gl":            "US",
+				"hl":            prefLang,
+				"gl":            "CO",
 			}
 			for k, v := range cl.extra {
 				clientObj[k] = v
@@ -1234,19 +1318,29 @@ func (r *StreamResolver) resolveViaInnerTube(ctx context.Context, hc *http.Clien
 					hasLoudnessDB = true
 				}
 			}
-			if st, ok := pickInnerTubeStreams(parsed, audioOnly, maxHeight); ok {
-				st.Title = trackTitle
-				st.LoudnessDB = loudnessDB
-				st.HasLoudnessDB = hasLoudnessDB
-				if st.AudioURL != "" {
-					st.ExpiresAt = extractStreamExpiry(st.AudioURL)
-				} else if st.VideoURL != "" {
-					st.ExpiresAt = extractStreamExpiry(st.VideoURL)
+			if strings.TrimSpace(parsed.StreamingData.HLSManifestURL) != "" && (cl.name == "VISIONOS" || cl.name == "IOS") {
+				if st, ok := r.resolveInnerTubeHLS(ctx, hc, id, parsed.StreamingData.HLSManifestURL, audioOnly, maxHeight, prefLang); ok {
+					st.Title = trackTitle
+					st.LoudnessDB = loudnessDB
+					st.HasLoudnessDB = hasLoudnessDB
+					return st, true
 				}
-				return st, true
+			}
+			if cl.name != "IOS" {
+				if st, ok := pickInnerTubeStreamsWithLang(parsed, audioOnly, maxHeight, prefLang); ok {
+					st.Title = trackTitle
+					st.LoudnessDB = loudnessDB
+					st.HasLoudnessDB = hasLoudnessDB
+					if st.AudioURL != "" {
+						st.ExpiresAt = extractStreamExpiry(st.AudioURL)
+					} else if st.VideoURL != "" {
+						st.ExpiresAt = extractStreamExpiry(st.VideoURL)
+					}
+					return st, true
+				}
 			}
 			if strings.TrimSpace(parsed.StreamingData.HLSManifestURL) != "" {
-				if st, ok := r.resolveInnerTubeHLS(ctx, hc, id, parsed.StreamingData.HLSManifestURL, audioOnly, maxHeight); ok {
+				if st, ok := r.resolveInnerTubeHLS(ctx, hc, id, parsed.StreamingData.HLSManifestURL, audioOnly, maxHeight, prefLang); ok {
 					st.Title = trackTitle
 					st.LoudnessDB = loudnessDB
 					st.HasLoudnessDB = hasLoudnessDB
@@ -1300,7 +1394,132 @@ func extractStreamExpiry(raw string) time.Time {
 	return exp
 }
 
-func (r *StreamResolver) resolveInnerTubeHLS(ctx context.Context, hc *http.Client, videoID, masterURL string, audioOnly bool, maxHeight int) (ResolvedStream, bool) {
+type audioTrackKind int
+
+const (
+	audioTrackAutoDubbed audioTrackKind = iota + 1
+	audioTrackDubbed
+	audioTrackUnknown
+	audioTrackOriginal
+)
+
+// classifyAudioTrackKind identifies whether a YouTube audio rendition is the
+// creator's original track, a human dub, or an AI auto-dub using YouTube's
+// structured content-id suffixes (.4 original, .3 dubbed, .10 dubbed-auto),
+// xtags query/path markers, and human-readable track names.
+func classifyAudioTrackKind(contentID, name, rawURL string) audioTrackKind {
+	cid := strings.ToLower(strings.TrimSpace(contentID))
+	switch {
+	case strings.HasSuffix(cid, ".4"):
+		return audioTrackOriginal
+	case strings.HasSuffix(cid, ".10"):
+		return audioTrackAutoDubbed
+	case strings.HasSuffix(cid, ".3"), strings.HasSuffix(cid, ".2"):
+		return audioTrackDubbed
+	}
+
+	u := strings.ToLower(rawURL)
+	switch {
+	case strings.Contains(u, "acont=original"), strings.Contains(u, "acont%3doriginal"):
+		return audioTrackOriginal
+	case strings.Contains(u, "acont=dubbed-auto"), strings.Contains(u, "acont%3ddubbed-auto"):
+		return audioTrackAutoDubbed
+	case strings.Contains(u, "acont=dubbed"), strings.Contains(u, "acont%3ddubbed"),
+		strings.Contains(u, "acont=descriptive"), strings.Contains(u, "acont%3ddescriptive"):
+		return audioTrackDubbed
+	}
+
+	n := strings.ToLower(strings.TrimSpace(name))
+	switch {
+	case strings.Contains(n, "original"):
+		return audioTrackOriginal
+	case strings.Contains(n, "dubbed-auto"), strings.Contains(n, "auto-dub"):
+		return audioTrackAutoDubbed
+	case strings.Contains(n, "dubbed"),
+		strings.HasSuffix(n, " dub"),
+		strings.Contains(n, " dub "),
+		strings.Contains(n, "(dub"),
+		strings.Contains(n, "descriptive"),
+		strings.Contains(n, "doblado"):
+		return audioTrackDubbed
+	}
+	return audioTrackUnknown
+}
+
+func audioTrackBaseRank(kind audioTrackKind) int {
+	switch kind {
+	case audioTrackOriginal:
+		return 500
+	case audioTrackUnknown:
+		return 300
+	case audioTrackDubbed:
+		return 200
+	case audioTrackAutoDubbed:
+		return 100
+	default:
+		return 300
+	}
+}
+
+func audioLangMatches(trackLang, prefLang string) bool {
+	tl := strings.ToLower(strings.TrimSpace(trackLang))
+	pl := strings.ToLower(strings.TrimSpace(prefLang))
+	if tl == "" || pl == "" {
+		return false
+	}
+	if base, _, ok := strings.Cut(tl, "-"); ok {
+		tl = base
+	}
+	if base, _, ok := strings.Cut(pl, "-"); ok {
+		pl = base
+	}
+	return tl == pl
+}
+
+func hlsAudioTrackRank(attrs map[string]string, uri, prefLang string) int {
+	kind := classifyAudioTrackKind(attrs["YT-EXT-AUDIO-CONTENT-ID"], attrs["NAME"], uri)
+	rank := audioTrackBaseRank(kind)
+	if strings.EqualFold(attrs["DEFAULT"], "YES") {
+		rank += 40
+	}
+	if strings.EqualFold(attrs["AUTOSELECT"], "YES") {
+		rank += 20
+	}
+	trackLang := attrs["LANGUAGE"]
+	if trackLang == "" {
+		if cid := attrs["YT-EXT-AUDIO-CONTENT-ID"]; cid != "" {
+			trackLang, _, _ = strings.Cut(cid, ".")
+		}
+	}
+	if audioLangMatches(trackLang, prefLang) {
+		rank += 10
+	}
+	return rank
+}
+
+func adaptiveAudioTrackRank(f innerTubeFormat, prefLang string) int {
+	var cid, displayName, trackLang string
+	isDefault := false
+	if f.AudioTrack != nil {
+		cid = f.AudioTrack.ID
+		displayName = f.AudioTrack.DisplayName
+		isDefault = f.AudioTrack.AudioIsDefault
+		if cid != "" {
+			trackLang, _, _ = strings.Cut(cid, ".")
+		}
+	}
+	kind := classifyAudioTrackKind(cid, displayName, f.URL)
+	rank := audioTrackBaseRank(kind)
+	if isDefault {
+		rank += 40
+	}
+	if audioLangMatches(trackLang, prefLang) {
+		rank += 10
+	}
+	return rank
+}
+
+func (r *StreamResolver) resolveInnerTubeHLS(ctx context.Context, hc *http.Client, videoID, masterURL string, audioOnly bool, maxHeight int, prefLang string) (ResolvedStream, bool) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, masterURL, nil)
 	if err != nil {
 		return ResolvedStream{}, false
@@ -1341,27 +1560,16 @@ func (r *StreamResolver) resolveInnerTubeHLS(ctx context.Context, hc *http.Clien
 			}
 			uri := resolveRelativeM3U8URL(masterURL, attrs["URI"])
 			gid := attrs["GROUP-ID"]
-			isDefault := strings.EqualFold(attrs["DEFAULT"], "YES")
-			isAutoSelect := strings.EqualFold(attrs["AUTOSELECT"], "YES")
-			trackRank := 1
-			if isDefault {
-				trackRank = 3
-			} else if isAutoSelect {
-				trackRank = 2
-			}
+			trackRank := hlsAudioTrackRank(attrs, uri, prefLang)
 			if gid != "" && trackRank > audioRankByGroup[gid] {
 				audioByGroup[gid] = uri
 				audioRankByGroup[gid] = trackRank
 			}
-			score := 100
+			groupQuality := 100
 			if n, err := strconv.Atoi(gid); err == nil {
-				score = n * 10
+				groupQuality = n * 10
 			}
-			if isDefault {
-				score += 1_000_000
-			} else if isAutoSelect {
-				score += 500_000
-			}
+			score := trackRank*1_000_000 + groupQuality
 			if score > bestAudioScore {
 				bestAudioScore = score
 				bestAudioURI = uri
@@ -1597,17 +1805,24 @@ func (r *StreamResolver) pruneHLSCacheDir(hlsDir string) {
 }
 
 func pickInnerTubeStreams(resp innerTubePlayerResp, audioOnly bool, maxHeight int) (ResolvedStream, bool) {
+	return pickInnerTubeStreamsWithLang(resp, audioOnly, maxHeight, "es")
+}
+
+func pickInnerTubeStreamsWithLang(resp innerTubePlayerResp, audioOnly bool, maxHeight int, prefLang string) (ResolvedStream, bool) {
 	var bestAudio innerTubeFormat
+	bestAudioRank := -1
 	bestAudioScore := -1
 	for _, f := range resp.StreamingData.AdaptiveFormats {
 		if f.URL == "" || !strings.HasPrefix(f.MimeType, "audio/") {
 			continue
 		}
+		rank := adaptiveAudioTrackRank(f, prefLang)
 		score := f.Bitrate
 		if strings.Contains(strings.ToLower(f.MimeType), "opus") {
 			score += 64000 // Prefer Opus 48 kHz (itag 251) over equivalent-bitrate AAC 128k
 		}
-		if score > bestAudioScore {
+		if rank > bestAudioRank || (rank == bestAudioRank && score > bestAudioScore) {
+			bestAudioRank = rank
 			bestAudioScore = score
 			bestAudio = f
 		}
@@ -1682,7 +1897,7 @@ func runResolve(ctx context.Context, bin, videoID, fmtStr, cookieJar, extractorA
 	if len(extraArgs) > 0 {
 		args = append(args, extraArgs...)
 	}
-	args = append(args, "-S", "acodec:opus,abr", "-f", fmtStr, "-g", "--", target)
+	args = append(args, "-S", "lang,acodec:opus,abr", "-f", fmtStr, "-g", "--", target)
 
 	cmd := exec.CommandContext(ctx, bin, args...)
 	platform.SetProcessGroup(cmd)

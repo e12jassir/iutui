@@ -83,12 +83,20 @@ type ViewStrings struct {
 	SettingsPanelTitle string
 
 	// Overlays: Still Watching
-	StillWatchingTitle      string
-	StillWatchingLine1      string
-	StillWatchingLine2      string
-	StillWatchingPaused     string
-	StillWatchingContinue   string
-	StillWatchingKeepPaused string
+	StillWatchingPanelTitle  string
+	StillWatchingTitle       string
+	StillWatchingBadgeTracks string
+	StillWatchingBadgeIdle   string
+	StillWatchingLine1       string
+	StillWatchingLine2       string
+	StillWatchingPaused      string
+	StillWatchingPausedBadge string
+	StillWatchingIdleSub     string
+	StillWatchingBtnContinue string
+	StillWatchingBtnPause    string
+	StillWatchingFooter      string
+	StillWatchingContinue    string
+	StillWatchingKeepPaused  string
 
 	// Overlays: Help
 	HelpSecNav       string
@@ -120,17 +128,22 @@ type ViewStrings struct {
 	HelpPanelTitle   string
 
 	// Overlays: Queue
-	QueueTitle       string
-	QueueEmpty       string
-	QueueTrackN      string
-	QueueFooter      string
-	QueueSideTitle   string
-	QueueSideEmpty   string
-	QueueSideMix     string
-	QueueSideQueued  string
-	QueueSidePlaying string
-	QueueSideFooter  string
-	QueueSidePanel   string
+	QueueTitle         string
+	QueueEmpty         string
+	QueueEmptyHint     string
+	QueueTrackN        string
+	QueueFooter        string
+	QueueSideTitle     string
+	QueueSideEmpty     string
+	QueueSideMix       string
+	QueueSideQueued    string
+	QueueSidePlaying   string
+	QueueSidePaused    string
+	QueueSideNextUp    string
+	QueueSidePlayed    string
+	QueueSideUpNextHdr string
+	QueueSideFooter    string
+	QueueSidePanel     string
 
 	// Overlays: Chapters
 	ChaptersTitle  string
@@ -259,12 +272,20 @@ func esViewStrings() ViewStrings {
 		SettingsFooter:     "~/.config/iutui/config  ·  ↑/↓ Mover · ←/→/Enter Cambiar · [?] Atajos · Esc",
 		SettingsPanelTitle: "Configuración",
 
-		StillWatchingTitle:      "⏸ ¿Todavía estás viendo?",
-		StillWatchingLine1:      "  La reproducción automática lleva varios videos seguidos",
-		StillWatchingLine2:      "  sin actividad reciente y se pausó automáticamente.",
-		StillWatchingPaused:     "  En pausa: {track}",
-		StillWatchingContinue:   "  [Enter / Space] Continuar viendo",
-		StillWatchingKeepPaused: "  [Esc / q]       Mantener en pausa",
+		StillWatchingPanelTitle:  "Autoplay",
+		StillWatchingTitle:       " 󰏤 ¿Todavía estás viendo?",
+		StillWatchingBadgeTracks: "󰑖 {n} pistas · Autoplay",
+		StillWatchingBadgeIdle:   "󰔟 Sin actividad · Autoplay",
+		StillWatchingLine1:       "La reproducción automática se pausó tras varias pistas sin actividad.",
+		StillWatchingLine2:       "sin actividad reciente y se pausó automáticamente.",
+		StillWatchingPaused:      "En pausa: {track}",
+		StillWatchingPausedBadge: "⏸ En pausa",
+		StillWatchingIdleSub:     "Reproducción en espera",
+		StillWatchingBtnContinue: "▶ Continuar",
+		StillWatchingBtnPause:    "⏸ Mantener en pausa",
+		StillWatchingFooter:      "←/→ Elegir · Enter Confirmar · Esc Pausa · A Autoplay",
+		StillWatchingContinue:    "  [Enter / Space] Continuar viendo",
+		StillWatchingKeepPaused:  "  [Esc / q]       Mantener en pausa",
 
 		HelpSecNav:       "NAVEGACIÓN & VISTAS",
 		HelpNavMove:      "Mover selección (o puntero)",
@@ -294,17 +315,22 @@ func esViewStrings() ViewStrings {
 		HelpFooter:       "Pulsa [S] Configuración  ·  Click o [?] / [Esc] para cerrar",
 		HelpPanelTitle:   "Atajos de teclado",
 
-		QueueTitle:       "♫ Cola de reproducción ({n})",
-		QueueEmpty:       "  Cola vacía — añade pistas con 'q'",
-		QueueTrackN:      "Pista {n}",
-		QueueFooter:      "  [j/k] Navegar · [Enter] Saltar · [x/d] Quitar · [c] Vaciar · [u/Esc] Cerrar",
-		QueueSideTitle:   " 󰲸 Cola · Mix ({n})",
-		QueueSideEmpty:   "Cola vacía — añade pistas con 'q'",
-		QueueSideMix:     "Mix / Cola",
-		QueueSideQueued:  "En cola",
-		QueueSidePlaying: "Sonando",
-		QueueSideFooter:  "↑/↓ · Click/Enter · x Quitar · c Limpiar · Esc",
-		QueueSidePanel:   "Cola",
+		QueueTitle:         " 󰲸 Cola de reproducción ({n})",
+		QueueEmpty:         "Cola vacía — añade pistas con 'q'",
+		QueueEmptyHint:     "Usa [q] para añadir al final o [U] para reproducir siguiente",
+		QueueTrackN:        "Pista {n}",
+		QueueFooter:        "↑/↓ Mover · Enter Saltar · J/K Orden · S Mezclar · x Quitar · c Limpiar · Esc",
+		QueueSideTitle:     " 󰲸 Cola · Mix ({n})",
+		QueueSideEmpty:     "Cola vacía — añade pistas con 'q'",
+		QueueSideMix:       "Mix / Cola",
+		QueueSideQueued:    "En cola",
+		QueueSidePlaying:   "Sonando",
+		QueueSidePaused:    "En pausa",
+		QueueSideNextUp:    "Siguiente",
+		QueueSidePlayed:    "Escuchada",
+		QueueSideUpNextHdr: "A continuación",
+		QueueSideFooter:    "↑/↓ · Enter · J/K · S · x Quitar · c Limpiar · Esc",
+		QueueSidePanel:     "Cola",
 
 		ChaptersTitle:  "📑 Capítulos del video",
 		ChaptersFooter: "  [j/k] Navegar · [Enter/Click] Saltar · [Esc/o] Cerrar",
@@ -442,12 +468,20 @@ func enViewStrings() ViewStrings {
 		SettingsFooter:     "~/.config/iutui/config  ·  ↑/↓ Move · ←/→/Enter Change · [?] Shortcuts · Esc",
 		SettingsPanelTitle: "Settings",
 
-		StillWatchingTitle:      "⏸ Still watching?",
-		StillWatchingLine1:      "  Autoplay has played several videos in a row",
-		StillWatchingLine2:      "  without recent activity and paused automatically.",
-		StillWatchingPaused:     "  Paused: {track}",
-		StillWatchingContinue:   "  [Enter / Space] Continue watching",
-		StillWatchingKeepPaused: "  [Esc / q]       Keep paused",
+		StillWatchingPanelTitle:  "Autoplay",
+		StillWatchingTitle:       " 󰏤 Still watching?",
+		StillWatchingBadgeTracks: "󰑖 {n} tracks · Autoplay",
+		StillWatchingBadgeIdle:   "󰔟 Idle · Autoplay",
+		StillWatchingLine1:       "Autoplay paused after several tracks with no recent activity.",
+		StillWatchingLine2:       "without recent activity and paused automatically.",
+		StillWatchingPaused:      "Paused: {track}",
+		StillWatchingPausedBadge: "⏸ Paused",
+		StillWatchingIdleSub:     "Playback on hold",
+		StillWatchingBtnContinue: "▶ Continue",
+		StillWatchingBtnPause:    "⏸ Keep paused",
+		StillWatchingFooter:      "←/→ Select · Enter Confirm · Esc Pause · A Autoplay",
+		StillWatchingContinue:    "  [Enter / Space] Continue watching",
+		StillWatchingKeepPaused:  "  [Esc / q]       Keep paused",
 
 		HelpSecNav:       "NAVIGATION & VIEWS",
 		HelpNavMove:      "Move selection (or pointer)",
@@ -477,17 +511,22 @@ func enViewStrings() ViewStrings {
 		HelpFooter:       "Press [S] Settings  ·  Click or [?] / [Esc] to close",
 		HelpPanelTitle:   "Keyboard Shortcuts",
 
-		QueueTitle:       "♫ Playback Queue ({n})",
-		QueueEmpty:       "  Queue empty — add tracks with 'q'",
-		QueueTrackN:      "Track {n}",
-		QueueFooter:      "  [j/k] Navigate · [Enter] Jump · [x/d] Remove · [c] Clear · [u/Esc] Close",
-		QueueSideTitle:   " 󰲸 Queue · Mix ({n})",
-		QueueSideEmpty:   "Queue empty — add tracks with 'q'",
-		QueueSideMix:     "Mix / Queue",
-		QueueSideQueued:  "Queued",
-		QueueSidePlaying: "Playing",
-		QueueSideFooter:  "↑/↓ · Click/Enter · x Remove · c Clear · Esc",
-		QueueSidePanel:   "Queue",
+		QueueTitle:         " 󰲸 Playback Queue ({n})",
+		QueueEmpty:         "Queue empty — add tracks with 'q'",
+		QueueEmptyHint:     "Press [q] to append or [U] to play next",
+		QueueTrackN:        "Track {n}",
+		QueueFooter:        "↑/↓ Move · Enter Jump · J/K Reorder · S Shuffle · x Remove · c Clear · Esc",
+		QueueSideTitle:     " 󰲸 Queue · Mix ({n})",
+		QueueSideEmpty:     "Queue empty — add tracks with 'q'",
+		QueueSideMix:       "Mix / Queue",
+		QueueSideQueued:    "Queued",
+		QueueSidePlaying:   "Playing",
+		QueueSidePaused:    "Paused",
+		QueueSideNextUp:    "Up next",
+		QueueSidePlayed:    "Played",
+		QueueSideUpNextHdr: "Up next",
+		QueueSideFooter:    "↑/↓ · Enter · J/K · S · x Remove · c Clear · Esc",
+		QueueSidePanel:     "Queue",
 
 		ChaptersTitle:  "📑 Video Chapters",
 		ChaptersFooter: "  [j/k] Navigate · [Enter/Click] Jump · [Esc/o] Close",

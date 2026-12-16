@@ -199,10 +199,11 @@ func TestBuildMPVArgs_OptionsAndFlagInjection(t *testing.T) {
 				"--really-quiet",
 				"--cache=yes",
 				"--cache-pause=no",
-				"--demuxer-readahead-secs=3",
+				"--demuxer-readahead-secs=15",
 				"--demuxer-max-bytes=24MiB",
 				"--demuxer-max-back-bytes=8MiB",
-				"--demuxer-lavf-o-append=http_persistent=1,protocol_whitelist=[file,http,https,tcp,tls,crypto]",
+				"--demuxer-lavf-o-append=http_persistent=1",
+				"--demuxer-lavf-o-append=protocol_whitelist=file,http,https,tcp,tls,crypto",
 				"--input-ipc-server=/tmp/yt-1000/mpv.sock",
 				"--idle=yes",
 				"--keep-open=no",
@@ -227,10 +228,11 @@ func TestBuildMPVArgs_OptionsAndFlagInjection(t *testing.T) {
 				"--really-quiet",
 				"--cache=yes",
 				"--cache-pause=no",
-				"--demuxer-readahead-secs=3",
+				"--demuxer-readahead-secs=15",
 				"--demuxer-max-bytes=24MiB",
 				"--demuxer-max-back-bytes=8MiB",
-				"--demuxer-lavf-o-append=http_persistent=1,protocol_whitelist=[file,http,https,tcp,tls,crypto]",
+				"--demuxer-lavf-o-append=http_persistent=1",
+				"--demuxer-lavf-o-append=protocol_whitelist=file,http,https,tcp,tls,crypto",
 				"--force-window=immediate",
 				"--ytdl-format=bestvideo+bestaudio/best",
 				"--ytdl-raw-options=no-playlist=",
@@ -253,10 +255,11 @@ func TestBuildMPVArgs_OptionsAndFlagInjection(t *testing.T) {
 				"--really-quiet",
 				"--cache=yes",
 				"--cache-pause=no",
-				"--demuxer-readahead-secs=3",
+				"--demuxer-readahead-secs=15",
 				"--demuxer-max-bytes=24MiB",
 				"--demuxer-max-back-bytes=8MiB",
-				"--demuxer-lavf-o-append=http_persistent=1,protocol_whitelist=[file,http,https,tcp,tls,crypto]",
+				"--demuxer-lavf-o-append=http_persistent=1",
+				"--demuxer-lavf-o-append=protocol_whitelist=file,http,https,tcp,tls,crypto",
 				"--force-window=immediate",
 				"--ytdl-format=bestvideo+bestaudio/best",
 				"--ytdl-raw-options=cookies=/tmp/cookies.txt,yes-playlist=",
@@ -277,10 +280,11 @@ func TestBuildMPVArgs_OptionsAndFlagInjection(t *testing.T) {
 				"--really-quiet",
 				"--cache=yes",
 				"--cache-pause=no",
-				"--demuxer-readahead-secs=3",
+				"--demuxer-readahead-secs=15",
 				"--demuxer-max-bytes=24MiB",
 				"--demuxer-max-back-bytes=8MiB",
-				"--demuxer-lavf-o-append=http_persistent=1,protocol_whitelist=[file,http,https,tcp,tls,crypto]",
+				"--demuxer-lavf-o-append=http_persistent=1",
+				"--demuxer-lavf-o-append=protocol_whitelist=file,http,https,tcp,tls,crypto",
 				"--force-window=immediate",
 				"--ytdl-format=bestvideo+bestaudio/best",
 				"--ytdl-raw-options=yes-playlist=",
@@ -527,6 +531,30 @@ func TestBuildMPVArgs_PerFileOptionScoping(t *testing.T) {
 		}
 		if slices.Contains(got[:openIdx], "--") {
 			t.Errorf("unexpected -- before --{ in %v", got)
+		}
+	})
+
+	t.Run("fast playback scopes --ytdl=no on direct CDN or local HLS targets only", func(t *testing.T) {
+		direct := BuildMPVArgs(LaunchOpts{
+			Mode:         "audio",
+			AudioOnly:    true,
+			FastPlayback: true,
+			URL:          "/tmp/cache/hls/abc12345678-a.m3u8",
+		})
+		openIdx := slices.Index(direct, "--{")
+		closeIdx := slices.Index(direct, "--}")
+		if openIdx < 0 || closeIdx <= openIdx+1 || !slices.Contains(direct[openIdx+1:closeIdx], "--ytdl=no") {
+			t.Fatalf("expected --ytdl=no scoped inside --{ ... --} for local HLS target, got %v", direct)
+		}
+
+		watch := BuildMPVArgs(LaunchOpts{
+			Mode:         "audio",
+			AudioOnly:    true,
+			FastPlayback: true,
+			URL:          "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+		})
+		if slices.Contains(watch, "--ytdl=no") {
+			t.Fatalf("did not expect --ytdl=no for watch?v= URL, got %v", watch)
 		}
 	})
 

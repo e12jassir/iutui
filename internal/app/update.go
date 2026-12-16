@@ -457,9 +457,44 @@ func (s *State) Update(msg tea.Msg) (*State, tea.Cmd) {
 		}
 		return s, s.toastCmd(s.Catalog().App.ToastSessionFound)
 
+	case CastDevicesMsg:
+		s.CastLoading = false
+		if msg.Err != nil {
+			s.CastErr = msg.Err.Error()
+			return s, nil
+		}
+		s.CastErr = ""
+		s.CastDevices = msg.Devices
+		if s.CastActive != nil {
+			for i, d := range s.CastDevices {
+				if d.ID == s.CastActive.ID {
+					s.CastIdx = i + 1
+					break
+				}
+			}
+		}
+		if s.CastIdx > len(s.CastDevices) {
+			s.CastIdx = len(s.CastDevices)
+		}
+		if s.CastIdx < 0 {
+			s.CastIdx = 0
+		}
+		return s, nil
+
+	case CastConnectedMsg:
+		if msg.Err != nil {
+			return s, s.toastCmd("Cast error: " + s.friendlyError(msg.Err))
+		}
+		s.CastActive = msg.Device
+		if msg.Device == nil {
+			return s, s.toastCmd("Playback switched back to Local (mpv)")
+		}
+		return s, s.toastCmd("Casting to " + msg.Device.Name)
+
 	case ActionResultMsg:
 		if msg.Err != nil {
 			s.PlayLoading = false
+			s.playInFlight = false
 			s.syncMouseSnapshot()
 			return s, s.toastCmd(i18n.Format(s.Catalog().App.ErrGeneric, map[string]string{"err": s.friendlyError(msg.Err)}))
 		}
@@ -922,14 +957,25 @@ func (s *State) Update(msg tea.Msg) (*State, tea.Cmd) {
 				return nil
 			})
 		}
-		isStaleTitle := s.playInFlight && s.PlayLoadingTitle != "" && msg.Status.Title != "" && msg.Status.Title != s.PlayLoadingTitle
+		expectedID := normalizedTrackID(s.CurrentPlaying.ID)
+		msgID := normalizedTrackID(msg.Status.VideoID)
+		isStaleID := s.playInFlight && expectedID != "" && msgID != "" && msgID != expectedID
+		isStaleTitle := isStaleID || (s.playInFlight && s.PlayLoadingTitle != "" && msg.Status.Title != "" && msg.Status.Title != s.PlayLoadingTitle)
 		if isStaleTitle {
-			// Avoid flashing the outgoing track title/position while switching to the new video.
-			msg.Status.Title = s.PlayLoadingTitle
+			// Avoid flashing the outgoing track title/id/position while switching to the new video.
+			if s.PlayLoadingTitle != "" {
+				msg.Status.Title = s.PlayLoadingTitle
+			}
+			if expectedID != "" {
+				msg.Status.VideoID = expectedID
+			}
 			msg.Status.TimePos = 0
 		}
 		s.PlayerStatus = msg.Status
-		if !isStaleTitle && msg.Status.IsRunning && (!s.playInFlight || msg.Status.Title == "" || msg.Status.Title == s.PlayLoadingTitle) {
+		matchedTarget := !s.playInFlight ||
+			(msgID != "" && expectedID != "" && msgID == expectedID) ||
+			(msgID == "" && (msg.Status.Title == "" || msg.Status.Title == s.PlayLoadingTitle))
+		if !isStaleTitle && msg.Status.IsRunning && matchedTarget {
 			s.PlayLoading = false
 			s.playInFlight = false
 		}
@@ -970,8 +1016,9 @@ func (s *State) Update(msg tea.Msg) (*State, tea.Cmd) {
 		} else if !isStaleTitle && !s.playInFlight {
 			prevPosIdx := s.lastPlaylistPos
 			posChanged := msg.Status.PlaylistPos >= 0 && prevPosIdx >= 0 && msg.Status.PlaylistPos != prevPosIdx
-			idChanged := msg.Status.VideoID != "" && s.CurrentPlaying.ID != "" && msg.Status.VideoID != s.CurrentPlaying.ID
-			if idChanged || posChanged {
+			idChanged := msgID != "" && expectedID != "" && msgID != expectedID
+			posTrackChanged := posChanged && (msgID == "" || expectedID == "" || msgID != expectedID)
+			if idChanged || posTrackChanged {
 				if c := s.clearABLoopCmd(); c != nil {
 					trackExtraCmds = append(trackExtraCmds, c)
 				}
@@ -1117,6 +1164,7 @@ func (s *State) Update(msg tea.Msg) (*State, tea.Cmd) {
 			if s.AutoplayTracksSinceInput >= stillWatchingTrackLimit ||
 				(s.AutoplayTracksSinceInput >= 1 && time.Since(s.LastInteractionAt) >= stillWatchingIdleLimit) {
 				s.ShowStillWatching = true
+				s.StillWatchingIdx = 0
 				if s.Deps.Engine != nil {
 					if p, ok := s.Deps.Engine.(pauser); ok {
 						cmds = append(cmds, s.engineCmd(p.Pause, ""))
@@ -1151,10 +1199,25 @@ func (s *State) Update(msg tea.Msg) (*State, tea.Cmd) {
 
 	case tea.MouseMsg:
 		if s.ShowStillWatching {
+			if msg.Action == tea.MouseActionMotion {
+				if btn, _ := s.stillWatchingButtonAt(msg.X, msg.Y); btn >= 0 && btn != s.StillWatchingIdx {
+					s.StillWatchingIdx = btn
+					s.syncMouseSnapshot()
+				}
+				return s, nil
+			}
 			if msg.Button == tea.MouseButtonLeft && msg.Action == tea.MouseActionPress {
-				next, cmd := s.resumeStillWatching()
-				next.syncMouseSnapshot()
-				return next, cmd
+				btn, inside := s.stillWatchingButtonAt(msg.X, msg.Y)
+				if btn == 1 {
+					next, cmd := s.keepPausedStillWatching()
+					next.syncMouseSnapshot()
+					return next, cmd
+				}
+				if btn == 0 || !inside {
+					next, cmd := s.resumeStillWatching()
+					next.syncMouseSnapshot()
+					return next, cmd
+				}
 			}
 			return s, nil
 		}

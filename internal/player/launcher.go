@@ -25,6 +25,7 @@ type LaunchOpts struct {
 	Volume        int
 	Speed         float64
 	AudioProfile  string
+	Lang          string
 	CookieJarPath string
 	FastPlayback  bool
 	YtdlpBin      string
@@ -41,16 +42,18 @@ func BuildMPVArgs(opts LaunchOpts) []string {
 	var args []string
 	if opts.FastPlayback {
 		// Cap forward/backward demuxer buffers so mpv does not pre-fetch 150+ MiB ahead per track,
-		// and enable persistent HTTP + file/https protocol whitelist for local cached VOD .m3u8 playlists.
+		// keep ~15s (2-3 HLS segments) buffered ahead to prevent mid-track stalls, and pass each
+		// lavf option as its own -append flag (mpv does not split comma-separated values inside one -append).
 		args = append(args,
 			"--hwdec=auto-safe",
 			"--really-quiet",
 			"--cache=yes",
 			"--cache-pause=no",
-			"--demuxer-readahead-secs=3",
+			"--demuxer-readahead-secs=15",
 			"--demuxer-max-bytes=24MiB",
 			"--demuxer-max-back-bytes=8MiB",
-			"--demuxer-lavf-o-append=http_persistent=1,protocol_whitelist=[file,http,https,tcp,tls,crypto]",
+			"--demuxer-lavf-o-append=http_persistent=1",
+			"--demuxer-lavf-o-append=protocol_whitelist=file,http,https,tcp,tls,crypto",
 		)
 	}
 
@@ -135,6 +138,9 @@ func BuildMPVArgs(opts LaunchOpts) []string {
 
 	if opts.AudioFile != "" {
 		perFileArgs = append(perFileArgs, "--audio-file="+opts.AudioFile)
+	}
+	if opts.FastPlayback && isDirectStreamTarget(opts.URL) {
+		perFileArgs = append(perFileArgs, "--ytdl=no")
 	}
 
 	// Scope per-file launch options inside --{ ... --} so start offsets,
@@ -222,4 +228,18 @@ func StartMPVProcess(mpvBin string, opts LaunchOpts) (*os.Process, error) {
 func LaunchMPV(mpvBin string, opts LaunchOpts) error {
 	_, err := StartMPVProcess(mpvBin, opts)
 	return err
+}
+
+// isDirectStreamTarget reports whether target is a pre-resolved direct CDN stream,
+// local HLS manifest, or cached media file rather than a YouTube page URL that needs yt-dlp.
+func isDirectStreamTarget(target string) bool {
+	trimmed := strings.TrimSpace(target)
+	if trimmed == "" || strings.HasPrefix(trimmed, "-") {
+		return false
+	}
+	lower := strings.ToLower(trimmed)
+	if strings.Contains(lower, "youtube.com/") || strings.Contains(lower, "youtu.be/") {
+		return false
+	}
+	return ExtractYouTubeID(trimmed) == ""
 }

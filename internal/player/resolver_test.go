@@ -1507,3 +1507,345 @@ func TestStreamResolver_InnerTubeLoudnessDB(t *testing.T) {
 		})
 	}
 }
+
+func TestStreamResolver_VisionOSPrefersHLSOverThrottledAdaptiveAndSkipsIOSAdaptive(t *testing.T) {
+	bin := writeFakeYTDLP(t, "exit 1\n")
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/hls/master.m3u8":
+			_, _ = fmt.Fprintf(w,
+				"#EXTM3U\n"+
+					"#EXT-X-MEDIA:URI=%q,TYPE=AUDIO,GROUP-ID=\"234\",DEFAULT=YES\n"+
+					"#EXT-X-STREAM-INF:BANDWIDTH=1800000,RESOLUTION=1280x720,CODECS=\"avc1.4d401f\",AUDIO=\"234\"\n"+
+					"%s\n",
+				srv.URL+"/hls/a234.m3u8", srv.URL+"/hls/v720.m3u8",
+			)
+		case "/hls/a234.m3u8":
+			_, _ = fmt.Fprintf(w, "#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:4.0,\n%s/seg-a.ts\n#EXT-X-ENDLIST\n", srv.URL)
+		case "/hls/v720.m3u8":
+			_, _ = fmt.Fprintf(w, "#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:4.0,\n%s/seg-v.ts\n#EXT-X-ENDLIST\n", srv.URL)
+		default:
+			var req struct {
+				VideoID string `json:"videoId"`
+				Context struct {
+					Client struct {
+						ClientName string `json:"clientName"`
+					} `json:"client"`
+				} `json:"context"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			switch req.Context.Client.ClientName {
+			case "ANDROID_VR":
+				_, _ = w.Write([]byte(`{"playabilityStatus":{"status":"LOGIN_REQUIRED"}}`))
+			case "VISIONOS":
+				if req.VideoID == "iosOnly0001" {
+					_, _ = w.Write([]byte(`{"playabilityStatus":{"status":"UNPLAYABLE"}}`))
+					return
+				}
+				_, _ = fmt.Fprintf(w, `{
+					"playabilityStatus":{"status":"OK"},
+					"streamingData":{
+						"hlsManifestUrl":%q,
+						"adaptiveFormats":[
+							{"url":"https://rr1.googlevideo.com/videoplayback?c=VISIONOS&itag=251","mimeType":"audio/webm; codecs=\"opus\"","bitrate":160000},
+							{"url":"https://rr1.googlevideo.com/videoplayback?c=VISIONOS&itag=136","mimeType":"video/mp4; codecs=\"avc1\"","height":720,"bitrate":1500000}
+						]
+					}
+				}`, srv.URL+"/hls/master.m3u8")
+			case "IOS":
+				_, _ = w.Write([]byte(`{
+					"playabilityStatus":{"status":"OK"},
+					"streamingData":{
+						"adaptiveFormats":[
+							{"url":"https://rr1.googlevideo.com/videoplayback?c=IOS&itag=251","mimeType":"audio/webm; codecs=\"opus\"","bitrate":160000}
+						]
+					}
+				}`))
+			default:
+				_, _ = w.Write([]byte(`{"playabilityStatus":{"status":"UNPLAYABLE"}}`))
+			}
+		}
+	}))
+	defer srv.Close()
+
+	r := NewStreamResolver(bin, 720)
+	r.SetDiskCachePath(filepath.Join(t.TempDir(), "streams.json"))
+	r.SetInnerTubeEndpoint(srv.URL + "/player")
+
+	stAudio, ok := r.WaitOrGetForMode(context.Background(), "bothHLS0001", true, 2*time.Second)
+	if !ok || !strings.HasSuffix(stAudio.AudioURL, ".m3u8") {
+		t.Fatalf("expected VISIONOS audioOnly to prefer HLS .m3u8 over throttled adaptiveFormats, got ok=%v st=%+v", ok, stAudio)
+	}
+
+	stVideo, ok := r.WaitOrGetForMode(context.Background(), "bothHLS0002", false, 2*time.Second)
+	if !ok || !strings.HasSuffix(stVideo.VideoURL, ".m3u8") || !strings.HasSuffix(stVideo.AudioURL, ".m3u8") {
+		t.Fatalf("expected VISIONOS video mode to prefer HLS .m3u8 over adaptiveFormats, got ok=%v st=%+v", ok, stVideo)
+	}
+
+	if stIOS, ok := r.WaitOrGetForMode(context.Background(), "iosOnly0001", true, 2*time.Second); ok {
+		t.Fatalf("expected 403-prone IOS adaptiveFormats without HLS to be skipped, got %+v", stIOS)
+	}
+}
+
+func TestStreamResolver_MultiAudioPrefersOriginalOverAutoDubbedTracks(t *testing.T) {
+	t.Run("HLS picks original track over leading DEFAULT=NO AUTOSELECT=YES dubbed tracks", func(t *testing.T) {
+		cases := []struct {
+			name      string
+			mediaTags func(base string) string
+			wantSeg   string
+		}{
+			{
+				name: "Spanish original beats leading Arabic and English dubbed-auto tracks when all are DEFAULT=NO AUTOSELECT=YES",
+				mediaTags: func(base string) string {
+					return fmt.Sprintf(
+						"#EXT-X-MEDIA:URI=%q,TYPE=AUDIO,GROUP-ID=\"234\",LANGUAGE=\"ar\",NAME=\"العربية - dubbed-auto\",YT-EXT-AUDIO-CONTENT-ID=\"ar.10\",DEFAULT=NO,AUTOSELECT=YES\n"+
+							"#EXT-X-MEDIA:URI=%q,TYPE=AUDIO,GROUP-ID=\"234\",LANGUAGE=\"en-US\",NAME=\"American English - dubbed-auto\",YT-EXT-AUDIO-CONTENT-ID=\"en-US.10\",DEFAULT=NO,AUTOSELECT=YES\n"+
+							"#EXT-X-MEDIA:URI=%q,TYPE=AUDIO,GROUP-ID=\"234\",LANGUAGE=\"es-US\",NAME=\"es-US - original\",YT-EXT-AUDIO-CONTENT-ID=\"es-US.4\",DEFAULT=NO,AUTOSELECT=YES\n",
+						base+"/hls/a-ar.m3u8?xtags=acont%3Ddubbed-auto:lang%3Dar",
+						base+"/hls/a-en.m3u8?xtags=acont%3Ddubbed-auto:lang%3Den-US",
+						base+"/hls/a-es.m3u8?xtags=acont%3Doriginal:lang%3Des-US",
+					)
+				},
+				wantSeg: "/seg-es.ts",
+			},
+			{
+				name: "Spanish original beats leading English and Portuguese dubbed-auto tracks",
+				mediaTags: func(base string) string {
+					return fmt.Sprintf(
+						"#EXT-X-MEDIA:URI=%q,TYPE=AUDIO,GROUP-ID=\"234\",LANGUAGE=\"en-US\",NAME=\"American English - dubbed-auto\",YT-EXT-AUDIO-CONTENT-ID=\"en-US.10\",DEFAULT=NO,AUTOSELECT=YES\n"+
+							"#EXT-X-MEDIA:URI=%q,TYPE=AUDIO,GROUP-ID=\"234\",LANGUAGE=\"pt-BR\",NAME=\"Português (Brasil) - dubbed-auto\",YT-EXT-AUDIO-CONTENT-ID=\"pt-BR.10\",DEFAULT=NO,AUTOSELECT=YES\n"+
+							"#EXT-X-MEDIA:URI=%q,TYPE=AUDIO,GROUP-ID=\"234\",LANGUAGE=\"es-US\",NAME=\"es-US - original\",YT-EXT-AUDIO-CONTENT-ID=\"es-US.4\",DEFAULT=NO,AUTOSELECT=YES\n",
+						base+"/hls/a-en.m3u8", base+"/hls/a-pt.m3u8", base+"/hls/a-es.m3u8",
+					)
+				},
+				wantSeg: "/seg-es.ts",
+			},
+			{
+				name: "Original track beats dubbed-auto even when YouTube marks dubbed-auto DEFAULT=YES",
+				mediaTags: func(base string) string {
+					return fmt.Sprintf(
+						"#EXT-X-MEDIA:URI=%q,TYPE=AUDIO,GROUP-ID=\"234\",LANGUAGE=\"en-US\",NAME=\"American English - dubbed-auto\",YT-EXT-AUDIO-CONTENT-ID=\"en-US.10\",DEFAULT=YES,AUTOSELECT=YES\n"+
+							"#EXT-X-MEDIA:URI=%q,TYPE=AUDIO,GROUP-ID=\"234\",LANGUAGE=\"es-US\",NAME=\"es-US - original\",YT-EXT-AUDIO-CONTENT-ID=\"es-US.4\",DEFAULT=NO,AUTOSELECT=YES\n",
+						base+"/hls/a-en.m3u8", base+"/hls/a-es.m3u8",
+					)
+				},
+				wantSeg: "/seg-es.ts",
+			},
+			{
+				name: "English original beats leading Arabic and Spanish human dubs",
+				mediaTags: func(base string) string {
+					return fmt.Sprintf(
+						"#EXT-X-MEDIA:URI=%q,TYPE=AUDIO,GROUP-ID=\"234\",LANGUAGE=\"ar\",NAME=\"العربية - dubbed\",YT-EXT-AUDIO-CONTENT-ID=\"ar.3\",DEFAULT=NO,AUTOSELECT=YES\n"+
+							"#EXT-X-MEDIA:URI=%q,TYPE=AUDIO,GROUP-ID=\"234\",LANGUAGE=\"es\",NAME=\"Español - dubbed\",YT-EXT-AUDIO-CONTENT-ID=\"es.3\",DEFAULT=NO,AUTOSELECT=YES\n"+
+							"#EXT-X-MEDIA:URI=%q,TYPE=AUDIO,GROUP-ID=\"234\",LANGUAGE=\"en-US\",NAME=\"American English - original\",YT-EXT-AUDIO-CONTENT-ID=\"en-US.4\",DEFAULT=NO,AUTOSELECT=YES\n",
+						base+"/hls/a-ar.m3u8", base+"/hls/a-es.m3u8", base+"/hls/a-en.m3u8",
+					)
+				},
+				wantSeg: "/seg-en.ts",
+			},
+			{
+				name: "Prefers higher bitrate GROUP-ID 234 original over 233 original",
+				mediaTags: func(base string) string {
+					return fmt.Sprintf(
+						"#EXT-X-MEDIA:URI=%q,TYPE=AUDIO,GROUP-ID=\"233\",LANGUAGE=\"en-US\",NAME=\"American English - dubbed-auto\",YT-EXT-AUDIO-CONTENT-ID=\"en-US.10\",DEFAULT=NO,AUTOSELECT=YES\n"+
+							"#EXT-X-MEDIA:URI=%q,TYPE=AUDIO,GROUP-ID=\"233\",LANGUAGE=\"es-US\",NAME=\"es-US - original\",YT-EXT-AUDIO-CONTENT-ID=\"es-US.4\",DEFAULT=NO,AUTOSELECT=YES\n"+
+							"#EXT-X-MEDIA:URI=%q,TYPE=AUDIO,GROUP-ID=\"234\",LANGUAGE=\"en-US\",NAME=\"American English - dubbed-auto\",YT-EXT-AUDIO-CONTENT-ID=\"en-US.10\",DEFAULT=NO,AUTOSELECT=YES\n"+
+							"#EXT-X-MEDIA:URI=%q,TYPE=AUDIO,GROUP-ID=\"234\",LANGUAGE=\"es-US\",NAME=\"es-US - original\",YT-EXT-AUDIO-CONTENT-ID=\"es-US.4\",DEFAULT=NO,AUTOSELECT=YES\n",
+						base+"/hls/a-en.m3u8", base+"/hls/a-es-233.m3u8", base+"/hls/a-en.m3u8", base+"/hls/a-es.m3u8",
+					)
+				},
+				wantSeg: "/seg-es.ts",
+			},
+			{
+				name: "xtags acont=original in URI selects original even without NAME or YT-EXT-AUDIO-CONTENT-ID",
+				mediaTags: func(base string) string {
+					return fmt.Sprintf(
+						"#EXT-X-MEDIA:URI=%q,TYPE=AUDIO,GROUP-ID=\"234\",LANGUAGE=\"ar\",DEFAULT=NO,AUTOSELECT=YES\n"+
+							"#EXT-X-MEDIA:URI=%q,TYPE=AUDIO,GROUP-ID=\"234\",LANGUAGE=\"es\",DEFAULT=NO,AUTOSELECT=YES\n",
+						base+"/hls/a-ar.m3u8?sgoap=xtags%3Dacont%3Ddubbed-auto:lang%3Dar",
+						base+"/hls/a-es.m3u8?sgoap=xtags%3Dacont%3Doriginal:lang%3Des",
+					)
+				},
+				wantSeg: "/seg-es.ts",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				tmpDir := t.TempDir()
+				bin := writeFakeYTDLP(t, "exit 1\n")
+				var srv *httptest.Server
+				srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					switch r.URL.Path {
+					case "/guide":
+						_, _ = w.Write([]byte(`{"responseContext":{"visitorData":"vd_orig"}}`))
+					case "/hls/master.m3u8":
+						_, _ = fmt.Fprintf(w, "#EXTM3U\n%s#EXT-X-STREAM-INF:BANDWIDTH=1500000,CODECS=\"avc1.4D401F,mp4a.40.2\",RESOLUTION=1280x720,AUDIO=\"234\"\n%s/hls/v720.m3u8\n",
+							tc.mediaTags(srv.URL), srv.URL)
+					case "/hls/a-es.m3u8":
+						_, _ = fmt.Fprintf(w, "#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:4.0,\n%s/seg-es.ts\n#EXT-X-ENDLIST\n", srv.URL)
+					case "/hls/a-es-233.m3u8":
+						_, _ = fmt.Fprintf(w, "#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:4.0,\n%s/seg-es-233.ts\n#EXT-X-ENDLIST\n", srv.URL)
+					case "/hls/a-en.m3u8":
+						_, _ = fmt.Fprintf(w, "#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:4.0,\n%s/seg-en.ts\n#EXT-X-ENDLIST\n", srv.URL)
+					case "/hls/a-ar.m3u8":
+						_, _ = fmt.Fprintf(w, "#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:4.0,\n%s/seg-ar.ts\n#EXT-X-ENDLIST\n", srv.URL)
+					case "/hls/a-pt.m3u8":
+						_, _ = fmt.Fprintf(w, "#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:4.0,\n%s/seg-pt.ts\n#EXT-X-ENDLIST\n", srv.URL)
+					case "/hls/v720.m3u8":
+						_, _ = fmt.Fprintf(w, "#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:4.0,\n%s/vseg.ts\n#EXT-X-ENDLIST\n", srv.URL)
+					default:
+						_, _ = fmt.Fprintf(w, `{"playabilityStatus":{"status":"OK"},"streamingData":{"hlsManifestUrl":%q}}`, srv.URL+"/hls/master.m3u8")
+					}
+				}))
+				defer srv.Close()
+
+				r := NewStreamResolver(bin, 720)
+				r.SetDiskCachePath(filepath.Join(tmpDir, "streams.json"))
+				r.SetInnerTubeEndpoint(srv.URL + "/player")
+
+				stVid, ok := r.WaitOrGetForMode(context.Background(), "origVid0001", false, 2*time.Second)
+				if !ok || stVid.AudioURL == "" {
+					t.Fatalf("expected video+audio HLS resolution, got ok=%v st=%+v", ok, stVid)
+				}
+				rawVid, err := os.ReadFile(stVid.AudioURL)
+				if err != nil {
+					t.Fatalf("read cached video-paired audio m3u8: %v", err)
+				}
+				if !strings.Contains(string(rawVid), tc.wantSeg) {
+					t.Fatalf("video-paired HLS audio picked wrong track:\n%s\nwant %q", string(rawVid), tc.wantSeg)
+				}
+
+				stAud, ok := r.WaitOrGetForMode(context.Background(), "origAud0001", true, 2*time.Second)
+				if !ok || stAud.AudioURL == "" {
+					t.Fatalf("expected audio-only HLS resolution, got ok=%v st=%+v", ok, stAud)
+				}
+				rawAud, err := os.ReadFile(stAud.AudioURL)
+				if err != nil {
+					t.Fatalf("read cached audio-only m3u8: %v", err)
+				}
+				if !strings.Contains(string(rawAud), tc.wantSeg) {
+					t.Fatalf("audio-only HLS picked wrong track:\n%s\nwant %q", string(rawAud), tc.wantSeg)
+				}
+			})
+		}
+	})
+
+	t.Run("AdaptiveFormats picks original Opus over higher-bitrate dubbed Opus", func(t *testing.T) {
+		bin := writeFakeYTDLP(t, "exit 1\n")
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(`{
+				"playabilityStatus": {"status": "OK"},
+				"streamingData": {
+					"adaptiveFormats": [
+						{
+							"url": "https://cdn.example.com/audio-ar-dub.webm?xtags=acont%3Ddubbed-auto:lang%3Dar",
+							"mimeType": "audio/webm; codecs=\"opus\"",
+							"bitrate": 165000,
+							"audioTrack": {"displayName": "Arabic (auto-dubbed)", "id": "ar.10", "audioIsDefault": true}
+						},
+						{
+							"url": "https://cdn.example.com/audio-es-aac.m4a?xtags=acont%3Doriginal:lang%3Des-US",
+							"mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+							"bitrate": 130000,
+							"audioTrack": {"displayName": "Spanish (US) original", "id": "es-US.4", "audioIsDefault": false}
+						},
+						{
+							"url": "https://cdn.example.com/audio-es-opus.webm?xtags=acont%3Doriginal:lang%3Des-US",
+							"mimeType": "audio/webm; codecs=\"opus\"",
+							"bitrate": 132000,
+							"audioTrack": {"displayName": "Spanish (US) original", "id": "es-US.4", "audioIsDefault": false}
+						},
+						{
+							"url": "https://cdn.example.com/video-720.mp4",
+							"mimeType": "video/mp4; codecs=\"avc1\"",
+							"height": 720,
+							"bitrate": 1200000
+						}
+					]
+				}
+			}`))
+		}))
+		defer srv.Close()
+
+		r := NewStreamResolver(bin, 720)
+		r.SetInnerTubeEndpoint(srv.URL)
+
+		stAud, ok := r.WaitOrGetForMode(context.Background(), "adaptOrig01", true, 2*time.Second)
+		if !ok || !strings.Contains(stAud.AudioURL, "audio-es-opus.webm") {
+			t.Fatalf("expected original Spanish Opus over higher-bitrate Arabic auto-dub, got ok=%v st=%+v", ok, stAud)
+		}
+
+		stVid, ok := r.WaitOrGetForMode(context.Background(), "adaptOrig02", false, 2*time.Second)
+		if !ok || !strings.Contains(stVid.AudioURL, "audio-es-opus.webm") {
+			t.Fatalf("expected video mode to pair original Spanish Opus, got ok=%v st=%+v", ok, stVid)
+		}
+	})
+
+	t.Run("InnerTube sends localized hl/gl instead of hardcoded en/US and yt-dlp preserves lang sort", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		callsFile := filepath.Join(tmpDir, "ytdlp-args.log")
+		bin := writeFakeYTDLP(t, fmt.Sprintf("printf '%%s\\n' \"$@\" > %q\nprintf 'https://cdn.example.com/ok.m4a\\n'\n", callsFile))
+
+		var (
+			mu    sync.Mutex
+			gotHL []string
+			gotGL []string
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req struct {
+				Context struct {
+					Client struct {
+						HL string `json:"hl"`
+						GL string `json:"gl"`
+					} `json:"client"`
+				} `json:"context"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			gotHL = append(gotHL, req.Context.Client.HL)
+			gotGL = append(gotGL, req.Context.Client.GL)
+			mu.Unlock()
+			if r.URL.Path == "/guide" {
+				_, _ = w.Write([]byte(`{"responseContext":{"visitorData":"vd_lang"}}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"playabilityStatus":{"status":"UNPLAYABLE"}}`))
+		}))
+		defer srv.Close()
+
+		r := NewStreamResolver(bin, 720)
+		r.SetInnerTubeEndpoint(srv.URL + "/player")
+
+		if _, ok := r.WaitOrGetForMode(context.Background(), "langTest001", true, 2*time.Second); !ok {
+			t.Fatal("expected yt-dlp fallback to succeed")
+		}
+
+		mu.Lock()
+		hls := append([]string(nil), gotHL...)
+		gls := append([]string(nil), gotGL...)
+		mu.Unlock()
+		if len(hls) == 0 {
+			t.Fatal("expected InnerTube requests")
+		}
+		for i, hl := range hls {
+			if hl != "es" {
+				t.Errorf("request[%d] hl = %q, want %q", i, hl, "es")
+			}
+		}
+		for i, gl := range gls {
+			if gl != "CO" {
+				t.Errorf("request[%d] gl = %q, want %q", i, gl, "CO")
+			}
+		}
+
+		rawArgs, err := os.ReadFile(callsFile)
+		if err != nil {
+			t.Fatalf("read yt-dlp args: %v", err)
+		}
+		if !strings.Contains(string(rawArgs), "-S\nlang,acodec:opus,abr\n") {
+			t.Fatalf("expected yt-dlp -S lang,acodec:opus,abr to keep language preference above bitrate, got:\n%s", string(rawArgs))
+		}
+	})
+}

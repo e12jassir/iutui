@@ -13,6 +13,7 @@ const (
 	ModalSearchFilters
 	ModalPlaylist
 	ModalPalette
+	ModalCast
 )
 
 // ActiveModal returns the highest-priority currently open modal overlay.
@@ -22,6 +23,8 @@ func (s *State) ActiveModal() ModalKind {
 		return ModalStillWatching
 	case s.ShowPalette:
 		return ModalPalette
+	case s.ShowCastModal:
+		return ModalCast
 	case s.ShowQualityModal:
 		return ModalQuality
 	case s.ShowSearchFilters:
@@ -46,11 +49,13 @@ func (s *State) CloseAllModals() {
 	s.ShowSettings = false
 	s.ShowQualityModal = false
 	s.ShowStillWatching = false
+	s.StillWatchingIdx = 0
 	s.ShowChapters = false
 	s.ShowSearchFilters = false
 	s.ShowPlaylistModal = false
 	s.PlaylistCreating = false
 	s.ShowPalette = false
+	s.ShowCastModal = false
 }
 
 // OpenExclusiveModal closes all other modals and activates kind.
@@ -67,6 +72,7 @@ func (s *State) OpenExclusiveModal(kind ModalKind) *State {
 		s.QualityIdx = s.currentQualityOptionIndex()
 	case ModalStillWatching:
 		s.ShowStillWatching = true
+		s.StillWatchingIdx = 0
 	case ModalChapters:
 		s.ShowChapters = true
 	case ModalSearchFilters:
@@ -75,6 +81,9 @@ func (s *State) OpenExclusiveModal(kind ModalKind) *State {
 		s.ShowPlaylistModal = true
 	case ModalPalette:
 		s.ShowPalette = true
+	case ModalCast:
+		s.ShowCastModal = true
+		s.CastIdx = 0
 	}
 	return s
 }
