@@ -330,11 +330,20 @@ func TestRunWithProgressAndLocalFile(t *testing.T) {
 
 	script := fmt.Sprintf(`#!/bin/sh
 : > %q
+has_print=0
+has_progress=0
 for a in "$@"; do
   printf '%%s\n' "$a" >> %q
+  case "$a" in
+    --print) has_print=1 ;;
+    --progress) has_progress=1 ;;
+  esac
 done
-printf '%%s\n' 'IUTUI_PROG| 25.0%%|2.50MiB/s|00:12'
-printf '%%s\n' 'IUTUI_PROG| 80.5%%|3.10MiB/s|00:03' >&2
+# Real yt-dlp silences progress templates when --print is active unless --progress is explicitly passed.
+if [ "$has_print" -eq 0 ] || [ "$has_progress" -eq 1 ]; then
+  printf '%%s\n' 'IUTUI_PROG| 25.0%%|2.50MiB/s|00:12'
+  printf '%%s\n' 'IUTUI_PROG| 80.5%%|3.10MiB/s|00:03' >&2
+fi
 printf 'video-data' > %q
 printf 'IUTUI_FILE|%%s\n' %q
 `, argsLog, argsLog, outFile, outFile)
@@ -354,7 +363,7 @@ printf 'IUTUI_FILE|%%s\n' %q
 	}
 
 	v := model.Video{
-		ID:      "prog123",
+		ID:      "-prog123_AB",
 		Title:   "Real Video",
 		Channel: "Demo Channel",
 	}
@@ -370,6 +379,7 @@ printf 'IUTUI_FILE|%%s\n' %q
 	gotArgs := strings.Split(strings.TrimSuffix(string(rawArgs), "\n"), "\n")
 	wantArgs := []string{
 		"--newline",
+		"--progress",
 		"--progress-template",
 		"download:IUTUI_PROG|%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s",
 		"--print",

@@ -18,9 +18,11 @@ type migrationPair struct {
 
 // MigrateFromYT performs a one-time copy of user data from prior ytx or legacy
 // yt/yt_terminal directories into the resolved iutui XDG directories. Legacy
-// files are never moved or deleted, and any file or directory matching *cookie*
-// is skipped. When ytx directories exist, they take precedence over older yt ones.
-// It returns true if at least one directory was migrated.
+// files are never moved or deleted, existing destination files are never
+// overwritten, and any file or directory matching *cookie* is skipped. When ytx
+// directories exist, they take precedence over older yt ones for conflicting
+// files while yt-only files are still migrated. It returns true if at least one
+// directory was migrated.
 func MigrateFromYT(p Paths) (bool, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -36,21 +38,54 @@ func MigrateFromYT(p Paths) (bool, error) {
 		{src: filepath.Join(home, ".config", "yt"), dst: p.ConfigDir},
 	}
 
-	migrated := false
+	alreadyMigrated := make(map[string]bool, 3)
 	for _, pair := range pairs {
-		ok, err := migrateDir(pair.src, pair.dst)
+		if pair.dst == "" {
+			alreadyMigrated[pair.dst] = true
+			continue
+		}
+		if _, checked := alreadyMigrated[pair.dst]; checked {
+			continue
+		}
+		markerPath := filepath.Join(pair.dst, migratedMarker)
+		if _, err := os.Stat(markerPath); err == nil {
+			alreadyMigrated[pair.dst] = true
+		} else if errors.Is(err, fs.ErrNotExist) {
+			alreadyMigrated[pair.dst] = false
+		} else {
+			return false, err
+		}
+	}
+
+	var migratedOrder []string
+	migratedSet := make(map[string]bool, 3)
+	for _, pair := range pairs {
+		if alreadyMigrated[pair.dst] {
+			continue
+		}
+		ok, err := copyTree(pair.src, pair.dst)
 		if err != nil {
+			return false, err
+		}
+		if ok && !migratedSet[pair.dst] {
+			migratedSet[pair.dst] = true
+			migratedOrder = append(migratedOrder, pair.dst)
+		}
+	}
+
+	migrated := false
+	for _, dst := range migratedOrder {
+		markerPath := filepath.Join(dst, migratedMarker)
+		if err := os.WriteFile(markerPath, []byte("migrated\n"), 0o644); err != nil {
 			return migrated, err
 		}
-		if ok {
-			migrated = true
-		}
+		migrated = true
 	}
 
 	return migrated, nil
 }
 
-func migrateDir(src, dst string) (bool, error) {
+func copyTree(src, dst string) (bool, error) {
 	srcInfo, err := os.Stat(src)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
@@ -60,13 +95,6 @@ func migrateDir(src, dst string) (bool, error) {
 	}
 	if !srcInfo.IsDir() {
 		return false, nil
-	}
-
-	markerPath := filepath.Join(dst, migratedMarker)
-	if _, err := os.Stat(markerPath); err == nil {
-		return false, nil
-	} else if !errors.Is(err, fs.ErrNotExist) {
-		return false, err
 	}
 
 	if err := os.MkdirAll(dst, 0o755); err != nil {
@@ -108,10 +136,6 @@ func migrateDir(src, dst string) (bool, error) {
 		return false, err
 	}
 
-	if err := os.WriteFile(markerPath, []byte("migrated\n"), 0o644); err != nil {
-		return false, err
-	}
-
 	return true, nil
 }
 
@@ -125,23 +149,29 @@ func copyFile(src, dst string) error {
 		return err
 	}
 
-	in, err := os.Open(src)
-	if err != nil {
-		return err
-	}
-	defer in.Close()
-
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return err
 	}
 
-	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, info.Mode().Perm())
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, info.Mode().Perm())
 	if err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return nil
+		}
 		return err
 	}
 
+	in, err := os.Open(src)
+	if err != nil {
+		out.Close()
+		_ = os.Remove(dst)
+		return err
+	}
+	defer in.Close()
+
 	if _, err := io.Copy(out, in); err != nil {
 		out.Close()
+		_ = os.Remove(dst)
 		return err
 	}
 

@@ -421,9 +421,10 @@ func (m *Manager) downloadsDir() string {
 }
 
 func (m *Manager) runWithProgress(ctx context.Context, bin string, item *Item, args ...string) error {
-	fullArgs := make([]string, 0, 5+len(args))
+	fullArgs := make([]string, 0, 6+len(args))
 	fullArgs = append(fullArgs,
 		"--newline",
+		"--progress",
 		"--progress-template", "download:IUTUI_PROG|%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s",
 		"--print", "after_move:IUTUI_FILE|%(filepath)s",
 	)
