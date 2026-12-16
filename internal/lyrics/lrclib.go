@@ -36,12 +36,20 @@ var ErrNotFound = errors.New("lyrics: not found")
 
 var defaultHTTPClient = &http.Client{Timeout: defaultTimeout}
 
+// WordCue represents a single word- or syllable-level karaoke timestamp cue within a lyric line.
+type WordCue struct {
+	Time float64 `json:"time"`
+	Text string  `json:"text"`
+}
+
 // Line represents a single timestamped lyric line.
 // EndTime is optional (> 0 when an explicit break/end cue was parsed from LRC or captions).
+// Words is populated when word- or syllable-level karaoke timing cues are available.
 type Line struct {
 	Time    float64
 	EndTime float64
 	Text    string
+	Words   []WordCue `json:"words,omitempty"`
 }
 
 // TrackLyrics contains parsed synced and/or plain lyrics for a track.
@@ -735,6 +743,12 @@ func cloneTrackLyrics(in TrackLyrics) TrackLyrics {
 	if len(in.Synced) > 0 {
 		out.Synced = make([]Line, len(in.Synced))
 		copy(out.Synced, in.Synced)
+		for i := range out.Synced {
+			if len(in.Synced[i].Words) > 0 {
+				out.Synced[i].Words = make([]WordCue, len(in.Synced[i].Words))
+				copy(out.Synced[i].Words, in.Synced[i].Words)
+			}
+		}
 	}
 	if len(in.Plain) > 0 {
 		out.Plain = make([]string, len(in.Plain))
@@ -1257,7 +1271,9 @@ func ParseLRC(raw string) []Line {
 
 	type rawEvent struct {
 		time    float64
+		endTime float64
 		text    string
+		words   []WordCue
 		isBreak bool
 	}
 
@@ -1310,11 +1326,29 @@ func ParseLRC(raw string) []Line {
 		segments := splitInlineLRCTimestamps(timestamps, rest)
 		for _, seg := range segments {
 			text := sanitizeLyricLine(seg.text)
+			baseTS := seg.times[0]
+			parsedWords, trailingEnd := parseEnhancedLRCWords(seg.text, baseTS)
 			for _, ts := range seg.times {
 				if text == "" {
 					events = append(events, rawEvent{time: ts, isBreak: true})
 				} else {
-					events = append(events, rawEvent{time: ts, text: text})
+					delta := ts - baseTS
+					var evWords []WordCue
+					if len(parsedWords) >= 2 {
+						evWords = make([]WordCue, len(parsedWords))
+						for i, w := range parsedWords {
+							wt := w.Time + delta
+							if wt < 0 {
+								wt = 0
+							}
+							evWords[i] = WordCue{Time: wt, Text: w.Text}
+						}
+					}
+					var evEnd float64
+					if trailingEnd > baseTS {
+						evEnd = trailingEnd + delta
+					}
+					events = append(events, rawEvent{time: ts, endTime: evEnd, text: text, words: evWords})
 				}
 			}
 		}
@@ -1331,6 +1365,20 @@ func ParseLRC(raw string) []Line {
 				t = 0
 			}
 			events[i].time = t
+			if events[i].endTime > 0 {
+				et := events[i].endTime - offsetSec
+				if et < 0 {
+					et = 0
+				}
+				events[i].endTime = et
+			}
+			for j := range events[i].words {
+				wt := events[i].words[j].Time - offsetSec
+				if wt < 0 {
+					wt = 0
+				}
+				events[i].words[j].Time = wt
+			}
 		}
 	}
 
@@ -1346,7 +1394,7 @@ func ParseLRC(raw string) []Line {
 			}
 			continue
 		}
-		lines = append(lines, Line{Time: ev.time, Text: ev.text})
+		lines = append(lines, Line{Time: ev.time, EndTime: ev.endTime, Text: ev.text, Words: ev.words})
 	}
 
 	if len(lines) == 0 {
@@ -1498,4 +1546,176 @@ func ActiveLineIndex(lines []Line, posSeconds float64) int {
 		return lines[i].Time > posSeconds
 	})
 	return idx - 1
+}
+
+// parseEnhancedLRCWords extracts word- or syllable-level karaoke cues from inline
+// Enhanced LRC <mm:ss.xx> tags and detects an optional trailing end-time tag.
+func parseEnhancedLRCWords(raw string, defaultTime float64) (words []WordCue, trailingEnd float64) {
+	if !strings.ContainsRune(raw, '<') {
+		return nil, 0
+	}
+	locs := enhancedLRCTagRe.FindAllStringIndex(raw, -1)
+	if len(locs) == 0 {
+		return nil, 0
+	}
+
+	appendCue := func(ts float64, segText string) {
+		cleaned := sanitizeWordCueText(segText)
+		if cleaned == "" {
+			return
+		}
+		if len(words) == 0 {
+			cleaned = strings.TrimLeft(cleaned, " ")
+		} else if strings.HasSuffix(words[len(words)-1].Text, " ") && strings.HasPrefix(cleaned, " ") {
+			cleaned = strings.TrimLeft(cleaned, " ")
+		}
+		if cleaned == "" {
+			return
+		}
+		words = append(words, WordCue{Time: ts, Text: cleaned})
+	}
+
+	if locs[0][0] > 0 {
+		appendCue(defaultTime, raw[:locs[0][0]])
+	}
+
+	for i, loc := range locs {
+		tag := strings.TrimSpace(raw[loc[0]+1 : loc[1]-1])
+		ts, ok := parseLRCTimestamp(tag)
+		if !ok {
+			ts = defaultTime
+		}
+		nextStart := len(raw)
+		if i+1 < len(locs) {
+			nextStart = locs[i+1][0]
+		}
+		segText := raw[loc[1]:nextStart]
+		if i == len(locs)-1 && strings.TrimSpace(segText) == "" {
+			if ok && ts > defaultTime {
+				trailingEnd = ts
+			}
+			continue
+		}
+		appendCue(ts, segText)
+	}
+
+	if len(words) > 0 {
+		words[len(words)-1].Text = strings.TrimRight(words[len(words)-1].Text, " ")
+	}
+	if len(words) < 2 {
+		return nil, trailingEnd
+	}
+	return words, trailingEnd
+}
+
+// ActiveLineProgress computes [0, 1] vocal sweep progress across lines[active] at pos.
+// When lines[active].Words has >= 2 cues, it smoothly interpolates across the exact
+// word/syllable character positions at pos; otherwise it falls back to clamped
+// line-duration interpolation matching the classic karaoke sweep.
+func ActiveLineProgress(lines []Line, active int, pos float64) float64 {
+	if active < 0 || active >= len(lines) || math.IsNaN(pos) {
+		return 0
+	}
+	cur := lines[active]
+	if len(cur.Words) >= 2 {
+		if progress, ok := wordCueLineProgress(lines, active, pos); ok {
+			return progress
+		}
+	}
+
+	elapsed := pos - cur.Time
+	if elapsed <= 0 {
+		return 0
+	}
+	dur := 4.0
+	if cur.EndTime > cur.Time {
+		dur = cur.EndTime - cur.Time
+	} else if active+1 < len(lines) {
+		dur = lines[active+1].Time - cur.Time
+	}
+	if dur < 1.2 {
+		dur = 1.2
+	} else if dur > 9.0 {
+		dur = 9.0
+	}
+	p := elapsed / dur
+	if p < 0 {
+		return 0
+	}
+	if p > 1 {
+		return 1
+	}
+	return p
+}
+
+func wordCueLineProgress(lines []Line, active int, pos float64) (float64, bool) {
+	cur := lines[active]
+	words := cur.Words
+	if len(words) < 2 {
+		return 0, false
+	}
+
+	totalRunes := 0
+	runeLens := make([]int, len(words))
+	for i, w := range words {
+		n := len([]rune(w.Text))
+		runeLens[i] = n
+		totalRunes += n
+	}
+	if totalRunes <= 0 {
+		return 0, false
+	}
+	if pos <= words[0].Time {
+		return 0, true
+	}
+
+	// Find the last word cue with Time <= pos.
+	idx := sort.Search(len(words), func(i int) bool {
+		return words[i].Time > pos
+	}) - 1
+	if idx < 0 {
+		return 0, true
+	}
+
+	startRunes := 0
+	for i := 0; i < idx; i++ {
+		startRunes += runeLens[i]
+	}
+
+	cueStart := words[idx].Time
+	var cueEnd float64
+	if idx+1 < len(words) {
+		cueEnd = words[idx+1].Time
+	} else {
+		if cur.EndTime > cueStart {
+			cueEnd = cur.EndTime
+		} else if active+1 < len(lines) && lines[active+1].Time > cueStart {
+			cueEnd = lines[active+1].Time
+		} else {
+			est := math.Max(0.35, float64(runeLens[idx])*0.08)
+			if est > 1.5 {
+				est = 1.5
+			}
+			cueEnd = cueStart + est
+		}
+	}
+
+	frac := 1.0
+	if cueEnd > cueStart {
+		frac = (pos - cueStart) / (cueEnd - cueStart)
+		if frac < 0 {
+			frac = 0
+		} else if frac > 1 {
+			frac = 1
+		}
+	}
+
+	p := (float64(startRunes) + frac*float64(runeLens[idx])) / float64(totalRunes)
+	if p < 0 {
+		return 0, true
+	}
+	if p > 1 {
+		return 1, true
+	}
+	return p, true
 }

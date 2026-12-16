@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -42,10 +43,12 @@ const (
 
 // ResolvedStream holds pre-resolved direct CDN or HLS stream URLs from InnerTube or yt-dlp.
 type ResolvedStream struct {
-	VideoURL  string    `json:"video_url,omitempty"`
-	AudioURL  string    `json:"audio_url,omitempty"`
-	Title     string    `json:"title,omitempty"`
-	ExpiresAt time.Time `json:"expires_at"`
+	VideoURL      string    `json:"video_url,omitempty"`
+	AudioURL      string    `json:"audio_url,omitempty"`
+	Title         string    `json:"title,omitempty"`
+	LoudnessDB    float64   `json:"loudness_db,omitempty"`
+	HasLoudnessDB bool      `json:"has_loudness_db,omitempty"`
+	ExpiresAt     time.Time `json:"expires_at"`
 }
 
 type persistedStreamCache struct {
@@ -882,9 +885,11 @@ func (r *StreamResolver) resolveForMode(ctx context.Context, videoID string, aud
 				return ResolvedStream{}, false
 			}
 			return ResolvedStream{
-				AudioURL:  audioURL,
-				Title:     st.Title,
-				ExpiresAt: st.ExpiresAt,
+				AudioURL:      audioURL,
+				Title:         st.Title,
+				LoudnessDB:    st.LoudnessDB,
+				HasLoudnessDB: st.HasLoudnessDB,
+				ExpiresAt:     st.ExpiresAt,
 			}, true
 		}
 		return st, true
@@ -923,6 +928,11 @@ type innerTubePlayerResp struct {
 		Title  string `json:"title"`
 		Author string `json:"author"`
 	} `json:"videoDetails"`
+	PlayerConfig struct {
+		AudioConfig struct {
+			LoudnessDB *float64 `json:"loudnessDb"`
+		} `json:"audioConfig"`
+	} `json:"playerConfig"`
 	StreamingData struct {
 		HLSManifestURL  string            `json:"hlsManifestUrl"`
 		Formats         []innerTubeFormat `json:"formats"`
@@ -1215,8 +1225,19 @@ func (r *StreamResolver) resolveViaInnerTube(ctx context.Context, hc *http.Clien
 				break
 			}
 			trackTitle := strings.TrimSpace(parsed.VideoDetails.Title)
+			var loudnessDB float64
+			var hasLoudnessDB bool
+			if parsed.PlayerConfig.AudioConfig.LoudnessDB != nil {
+				ldb := *parsed.PlayerConfig.AudioConfig.LoudnessDB
+				if !math.IsNaN(ldb) && !math.IsInf(ldb, 0) {
+					loudnessDB = ldb
+					hasLoudnessDB = true
+				}
+			}
 			if st, ok := pickInnerTubeStreams(parsed, audioOnly, maxHeight); ok {
 				st.Title = trackTitle
+				st.LoudnessDB = loudnessDB
+				st.HasLoudnessDB = hasLoudnessDB
 				if st.AudioURL != "" {
 					st.ExpiresAt = extractStreamExpiry(st.AudioURL)
 				} else if st.VideoURL != "" {
@@ -1227,6 +1248,8 @@ func (r *StreamResolver) resolveViaInnerTube(ctx context.Context, hc *http.Clien
 			if strings.TrimSpace(parsed.StreamingData.HLSManifestURL) != "" {
 				if st, ok := r.resolveInnerTubeHLS(ctx, hc, id, parsed.StreamingData.HLSManifestURL, audioOnly, maxHeight); ok {
 					st.Title = trackTitle
+					st.LoudnessDB = loudnessDB
+					st.HasLoudnessDB = hasLoudnessDB
 					return st, true
 				}
 			}

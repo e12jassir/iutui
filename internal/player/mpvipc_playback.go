@@ -402,6 +402,10 @@ func (c *IPCClient) playWithResume(ctx context.Context, v model.Video, mode stri
 	c.resetPlayLoadedGate(seq)
 	c.clearSponsorBlockState(seq)
 	c.clearDirectStreamFallback(0)
+	c.playlistMu.Lock()
+	c.mpvPlaylist = nil
+	c.lookaheadLastKey = ""
+	c.playlistMu.Unlock()
 
 	waitCtx, waitCancel := context.WithCancel(mixCtx)
 	defer waitCancel()

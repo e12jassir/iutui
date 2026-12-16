@@ -63,6 +63,55 @@ func isOnlyMusicOrPunct(s string) bool {
 	return true
 }
 
+// sanitizeWordCueText cleans a single Enhanced LRC or YouTube JSON3 word/syllable
+// cue while preserving a single leading or trailing space boundary so adjacent
+// cues reconstruct the exact spacing of the full lyric line.
+func sanitizeWordCueText(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	s := ansiEscapeRe.ReplaceAllString(raw, "")
+	s = enhancedLRCTagRe.ReplaceAllString(s, "")
+	s = captionNoiseRe.ReplaceAllString(s, " ")
+
+	var b strings.Builder
+	b.Grow(len(s))
+	lastSpace := false
+	for _, r := range s {
+		switch r {
+		case '\u200b', '\u200c', '\u200d', '\ufeff', '\u2060':
+			continue
+		case '\t', '\n', '\r', ' ':
+			if !lastSpace {
+				b.WriteByte(' ')
+				lastSpace = true
+			}
+			continue
+		}
+		if unicode.IsControl(r) {
+			continue
+		}
+		b.WriteRune(r)
+		lastSpace = false
+	}
+
+	cleaned := b.String()
+	trimmed := strings.Trim(cleaned, musicNoteTrimSet)
+	if trimmed == "" || isOnlyMusicOrPunct(trimmed) {
+		return ""
+	}
+	leadSpace := strings.HasPrefix(cleaned, " ")
+	trailSpace := strings.HasSuffix(cleaned, " ")
+	out := trimmed
+	if leadSpace {
+		out = " " + out
+	}
+	if trailSpace {
+		out += " "
+	}
+	return out
+}
+
 // foldDiacritics lowercases s and maps common Latin accented characters to ASCII
 // equivalents for fuzzy artist/track comparison across LRCLib and YouTube.
 func foldDiacritics(s string) string {

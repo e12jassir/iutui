@@ -3,6 +3,7 @@ package player
 import (
 	"context"
 	"fmt"
+	"math/rand/v2"
 	"sync"
 
 	"github.com/e12jassir/iutui/internal/model"
@@ -173,6 +174,97 @@ func (f *FakeEngine) Enqueue(_ context.Context, v model.Video) error {
 	}
 	f.status.IsRunning = true
 	f.status.PlaylistCount++
+	f.broadcastLocked(f.status)
+	return nil
+}
+
+// EnqueueNext records EnqueueNext and inserts v immediately after the current track.
+func (f *FakeEngine) EnqueueNext(_ context.Context, v model.Video) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, FakeCall{Method: "EnqueueNext", Video: v})
+	if f.err != nil {
+		return f.err
+	}
+	f.status.IsRunning = true
+	item := PlaylistItem{
+		Filename: fmt.Sprintf("https://www.youtube.com/watch?v=%s", v.ID),
+		Title:    v.Title,
+		VideoID:  ExtractYouTubeID(v.ID),
+		Artist:   v.Channel,
+	}
+	if len(f.playlist) > 0 {
+		insertAt := f.status.PlaylistPos + 1
+		if insertAt < 0 || insertAt > len(f.playlist) {
+			insertAt = len(f.playlist)
+		}
+		f.playlist = append(f.playlist[:insertAt], append([]PlaylistItem{item}, f.playlist[insertAt:]...)...)
+		for i := range f.playlist {
+			f.playlist[i].Index = i
+		}
+		f.status.PlaylistCount = len(f.playlist)
+	} else {
+		f.status.PlaylistCount++
+	}
+	f.broadcastLocked(f.status)
+	return nil
+}
+
+// MovePlaylistIndex records MovePlaylistIndex and reorders the fake playlist cleanly.
+func (f *FakeEngine) MovePlaylistIndex(_ context.Context, fromIdx, toIdx int) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, FakeCall{Method: "MovePlaylistIndex", Seconds: fromIdx, Delta: float64(toIdx)})
+	if f.err != nil {
+		return f.err
+	}
+	if fromIdx < 0 || toIdx < 0 {
+		return fmt.Errorf("invalid playlist move indices: %d -> %d", fromIdx, toIdx)
+	}
+	if fromIdx == toIdx {
+		return nil
+	}
+	if len(f.playlist) > 0 {
+		if fromIdx >= len(f.playlist) || toIdx >= len(f.playlist) {
+			return fmt.Errorf("playlist move index out of range: %d -> %d", fromIdx, toIdx)
+		}
+		item := f.playlist[fromIdx]
+		f.playlist = append(f.playlist[:fromIdx], f.playlist[fromIdx+1:]...)
+		f.playlist = append(f.playlist[:toIdx], append([]PlaylistItem{item}, f.playlist[toIdx:]...)...)
+		curPos := -1
+		for i := range f.playlist {
+			f.playlist[i].Index = i
+			if f.playlist[i].Current {
+				curPos = i
+			}
+		}
+		f.status.PlaylistPos = curPos
+	}
+	f.broadcastLocked(f.status)
+	return nil
+}
+
+// ShufflePlaylist records ShufflePlaylist and shuffles upcoming entries after PlaylistPos.
+func (f *FakeEngine) ShufflePlaylist(_ context.Context) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, FakeCall{Method: "ShufflePlaylist"})
+	if f.err != nil {
+		return f.err
+	}
+	startIdx := f.status.PlaylistPos + 1
+	if startIdx < 0 {
+		startIdx = 0
+	}
+	if len(f.playlist)-startIdx >= 2 {
+		upcoming := f.playlist[startIdx:]
+		rand.Shuffle(len(upcoming), func(i, j int) {
+			upcoming[i], upcoming[j] = upcoming[j], upcoming[i]
+		})
+		for i := range f.playlist {
+			f.playlist[i].Index = i
+		}
+	}
 	f.broadcastLocked(f.status)
 	return nil
 }

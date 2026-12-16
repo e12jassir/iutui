@@ -68,7 +68,8 @@ type ytJSON3Response struct {
 		TStartMs    int64 `json:"tStartMs"`
 		DDurationMs int64 `json:"dDurationMs"`
 		Segs        []struct {
-			UTF8 string `json:"utf8"`
+			UTF8      string `json:"utf8"`
+			TOffsetMs int64  `json:"tOffsetMs"`
 		} `json:"segs"`
 	} `json:"events"`
 }
@@ -391,8 +392,12 @@ func ParseYouTubeJSON3(raw []byte) []Line {
 			continue
 		}
 		sb.Reset()
+		hasWordOffsets := false
 		for _, seg := range ev.Segs {
 			sb.WriteString(seg.UTF8)
+			if seg.TOffsetMs > 0 {
+				hasWordOffsets = true
+			}
 		}
 		text := sanitizeLyricLine(html.UnescapeString(sb.String()))
 		if text == "" {
@@ -403,10 +408,43 @@ func ParseYouTubeJSON3(raw []byte) []Line {
 		if ev.DDurationMs > 0 {
 			endSec = float64(ev.TStartMs+ev.DDurationMs) / 1000.0
 		}
+		var words []WordCue
+		if hasWordOffsets {
+			words = make([]WordCue, 0, len(ev.Segs))
+			for _, seg := range ev.Segs {
+				cleaned := sanitizeWordCueText(html.UnescapeString(seg.UTF8))
+				if cleaned == "" {
+					continue
+				}
+				if len(words) == 0 {
+					cleaned = strings.TrimLeft(cleaned, " ")
+				} else if strings.HasSuffix(words[len(words)-1].Text, " ") && strings.HasPrefix(cleaned, " ") {
+					cleaned = strings.TrimLeft(cleaned, " ")
+				}
+				if cleaned == "" {
+					continue
+				}
+				cueTime := float64(ev.TStartMs+seg.TOffsetMs) / 1000.0
+				if len(words) > 0 && cueTime < words[len(words)-1].Time {
+					cueTime = words[len(words)-1].Time
+				}
+				words = append(words, WordCue{
+					Time: cueTime,
+					Text: cleaned,
+				})
+			}
+			if len(words) > 0 {
+				words[len(words)-1].Text = strings.TrimRight(words[len(words)-1].Text, " ")
+			}
+			if len(words) < 2 {
+				words = nil
+			}
+		}
 		lines = append(lines, Line{
 			Time:    startSec,
 			EndTime: endSec,
 			Text:    text,
+			Words:   words,
 		})
 	}
 
@@ -572,6 +610,25 @@ func coalesceASRLines(lines []Line) []Line {
 
 		// Merge when either side is a tiny 1-2 word fragment and timing is tight.
 		if (prevWords <= 2 || curWords <= 2) && gap >= 0 && gap <= 1.6 && combinedLen <= 54 && !endsWithSentencePunct(prev.Text) {
+			if len(prev.Words) > 0 || len(l.Words) > 0 {
+				if len(prev.Words) == 0 {
+					prev.Words = []WordCue{{Time: prev.Time, Text: prev.Text}}
+				}
+				if len(l.Words) > 0 {
+					merged := make([]WordCue, len(l.Words))
+					copy(merged, l.Words)
+					if !strings.HasSuffix(prev.Words[len(prev.Words)-1].Text, " ") && !strings.HasPrefix(merged[0].Text, " ") {
+						merged[0].Text = " " + merged[0].Text
+					}
+					prev.Words = append(prev.Words, merged...)
+				} else {
+					sep := " "
+					if strings.HasSuffix(prev.Words[len(prev.Words)-1].Text, " ") {
+						sep = ""
+					}
+					prev.Words = append(prev.Words, WordCue{Time: l.Time, Text: sep + l.Text})
+				}
+			}
 			prev.Text = prev.Text + " " + l.Text
 			if l.EndTime > prev.EndTime {
 				prev.EndTime = l.EndTime

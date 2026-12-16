@@ -1206,3 +1206,55 @@ func TestFetchWithOptions_ZeroDurationDoesNotPoisonCanonicalCache(t *testing.T) 
 		t.Fatalf("offline Duration=0 should prefer upgraded canonical cache, got %+v err=%v", offline0, err)
 	}
 }
+
+func TestActiveLineProgress(t *testing.T) {
+	wordLine := Line{
+		Time:    10.0,
+		EndTime: 12.0,
+		Text:    "Hello world",
+		Words: []WordCue{
+			{Time: 10.0, Text: "Hello "}, // 6 runes [0, 6)
+			{Time: 11.0, Text: "world"},  // 5 runes [6, 11)
+		},
+	}
+	plainLines := []Line{
+		{Time: 10.0, Text: "First plain line"},
+		{Time: 14.0, Text: "Second plain line"},
+	}
+	explicitEndLines := []Line{
+		{Time: 20.0, EndTime: 22.0, Text: "Short break line"},
+		{Time: 35.0, Text: "Next verse"},
+	}
+
+	tests := []struct {
+		name   string
+		lines  []Line
+		active int
+		pos    float64
+		want   float64
+	}{
+		{name: "invalid negative active index", lines: plainLines, active: -1, pos: 12.0, want: 0.0},
+		{name: "out-of-bounds active index", lines: plainLines, active: 5, pos: 12.0, want: 0.0},
+		{name: "NaN position", lines: plainLines, active: 0, pos: math.NaN(), want: 0.0},
+		{name: "fallback before line start", lines: plainLines, active: 0, pos: 9.5, want: 0.0},
+		{name: "fallback midpoint of 4s line", lines: plainLines, active: 0, pos: 12.0, want: 0.5},
+		{name: "fallback clamped at 1.0 after end", lines: plainLines, active: 0, pos: 15.0, want: 1.0},
+		{name: "fallback uses explicit EndTime over next line", lines: explicitEndLines, active: 0, pos: 21.0, want: 0.5},
+		{name: "word cues before first cue", lines: []Line{wordLine}, active: 0, pos: 9.8, want: 0.0},
+		{name: "word cues exact start of first word", lines: []Line{wordLine}, active: 0, pos: 10.0, want: 0.0},
+		{name: "word cues halfway through first word", lines: []Line{wordLine}, active: 0, pos: 10.5, want: 3.0 / 11.0},
+		{name: "word cues exact start of second word", lines: []Line{wordLine}, active: 0, pos: 11.0, want: 6.0 / 11.0},
+		{name: "word cues halfway through second word", lines: []Line{wordLine}, active: 0, pos: 11.5, want: 8.5 / 11.0},
+		{name: "word cues at line end", lines: []Line{wordLine}, active: 0, pos: 12.0, want: 1.0},
+		{name: "word cues past line end clamped to 1.0", lines: []Line{wordLine}, active: 0, pos: 13.0, want: 1.0},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := ActiveLineProgress(tc.lines, tc.active, tc.pos)
+			if math.Abs(got-tc.want) > 1e-6 {
+				t.Fatalf("ActiveLineProgress(active=%d, pos=%.2f) = %.6f, want %.6f", tc.active, tc.pos, got, tc.want)
+			}
+		})
+	}
+}

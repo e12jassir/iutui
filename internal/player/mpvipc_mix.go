@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math/rand/v2"
 	"os/exec"
 	"path/filepath"
 	"strconv"
@@ -288,6 +289,7 @@ func (c *IPCClient) resetMixQueueState(seedID string) {
 	c.playlistMu.Lock()
 	c.userQueuedIDs = nil
 	c.extendingSeq = 0
+	c.lookaheadLastKey = ""
 	if seedID != "" {
 		c.appendPlayedHistoryLocked(seedID)
 	}
@@ -1044,6 +1046,278 @@ func (c *IPCClient) Enqueue(ctx context.Context, v model.Video) error {
 					}
 				}
 			}
+		}
+		return nil
+	}
+	return c.Play(ctx, v, "")
+}
+
+// maybeSpawnLookaheadAudioCache triggers a one-shot bounded background resolve +
+// disk pre-cache for the next track in c.mpvPlaylist (playlistPos + 1) when
+// audio-only playback enters the final 20s window, deduplicated per (currentID, nextID).
+func (c *IPCClient) maybeSpawnLookaheadAudioCache(currentID string, playlistPos, playlistCount int) {
+	if c.audioCache == nil || c.resolver == nil || playlistPos < 0 {
+		return
+	}
+	nextIdx := playlistPos + 1
+
+	var nextID string
+	c.playlistMu.Lock()
+	if nextIdx < len(c.mpvPlaylist) {
+		item := c.mpvPlaylist[nextIdx]
+		nextID = c.extractTrackVideoID(item.Filename)
+		if nextID == "" {
+			nextID = ExtractYouTubeID(item.VideoID)
+		}
+		if !isSingleYouTubeVideoID(nextID) {
+			nextID = ""
+		}
+	}
+	if nextID != "" {
+		key := currentID + "|" + nextID
+		if c.lookaheadLastKey == key {
+			c.playlistMu.Unlock()
+			return
+		}
+		c.lookaheadLastKey = key
+		c.playlistMu.Unlock()
+		if _, hit := c.audioCache.Lookup(nextID); hit {
+			return
+		}
+	} else {
+		if playlistCount <= nextIdx || !c.isConnected() {
+			c.playlistMu.Unlock()
+			return
+		}
+		fetchKey := fmt.Sprintf("%s|#%d", currentID, nextIdx)
+		if c.lookaheadLastKey == fetchKey {
+			c.playlistMu.Unlock()
+			return
+		}
+		c.lookaheadLastKey = fetchKey
+		c.playlistMu.Unlock()
+	}
+
+	c.subMu.Lock()
+	canSpawn := !c.closed && c.ctx.Err() == nil
+	if canSpawn {
+		c.wg.Add(1)
+	}
+	c.subMu.Unlock()
+	if !canSpawn {
+		return
+	}
+
+	go func(curID, targetID string, targetIdx int) {
+		defer c.wg.Done()
+		ctx, cancel := context.WithTimeout(c.ctx, 12*time.Second)
+		defer cancel()
+
+		if targetID == "" {
+			items, err := c.Playlist(ctx)
+			if err != nil || targetIdx < 0 || targetIdx >= len(items) {
+				return
+			}
+			targetID = c.extractTrackVideoID(items[targetIdx].Filename)
+			if targetID == "" {
+				targetID = ExtractYouTubeID(items[targetIdx].VideoID)
+			}
+			if !isSingleYouTubeVideoID(targetID) {
+				return
+			}
+			key := curID + "|" + targetID
+			c.playlistMu.Lock()
+			if c.lookaheadLastKey == key {
+				c.playlistMu.Unlock()
+				return
+			}
+			c.lookaheadLastKey = key
+			c.playlistMu.Unlock()
+			if _, hit := c.audioCache.Lookup(targetID); hit {
+				return
+			}
+		}
+
+		st, ok := c.resolver.WaitOrGetForMode(ctx, targetID, true, 10*time.Second)
+		if !ok || strings.TrimSpace(st.AudioURL) == "" {
+			return
+		}
+		c.audioCache.CacheAsync(c.ctx, targetID, st.AudioURL)
+	}(currentID, nextID, nextIdx)
+}
+
+// MovePlaylistIndex reorders the mpv playlist entry at fromIdx to final index toIdx,
+// adjusting for mpv's playlist-move insert-before semantics when moving downward.
+func (c *IPCClient) MovePlaylistIndex(ctx context.Context, fromIdx, toIdx int) error {
+	if c.ctx.Err() != nil {
+		return ErrClientClosed
+	}
+	if fromIdx < 0 || toIdx < 0 {
+		return fmt.Errorf("invalid playlist move indices: %d -> %d", fromIdx, toIdx)
+	}
+	if fromIdx == toIdx {
+		return nil
+	}
+
+	c.playlistOpMu.Lock()
+	defer c.playlistOpMu.Unlock()
+
+	mpvTo := toIdx
+	if fromIdx < toIdx {
+		// mpv `playlist-move from to` inserts before `to`; moving down shifts
+		// subsequent indices left by 1, so pass toIdx+1 to land at final index toIdx.
+		mpvTo = toIdx + 1
+	}
+	if _, err := c.sendCommand(ctx, "playlist-move", fromIdx, mpvTo); err != nil {
+		return err
+	}
+
+	c.playlistMu.Lock()
+	if fromIdx < len(c.mpvPlaylist) && toIdx < len(c.mpvPlaylist) {
+		item := c.mpvPlaylist[fromIdx]
+		c.mpvPlaylist = append(c.mpvPlaylist[:fromIdx], c.mpvPlaylist[fromIdx+1:]...)
+		c.mpvPlaylist = append(c.mpvPlaylist[:toIdx], append([]PlaylistItem{item}, c.mpvPlaylist[toIdx:]...)...)
+		for i := range c.mpvPlaylist {
+			c.mpvPlaylist[i].Index = i
+		}
+	}
+	c.playlistMu.Unlock()
+	return nil
+}
+
+// ShufflePlaylist shuffles upcoming playlist entries strictly after the currently
+// playing playlist-pos without interrupting playback.
+func (c *IPCClient) ShufflePlaylist(ctx context.Context) error {
+	if c.ctx.Err() != nil {
+		return ErrClientClosed
+	}
+
+	c.playlistOpMu.Lock()
+	defer c.playlistOpMu.Unlock()
+
+	items, err := c.Playlist(ctx)
+	if err != nil {
+		if ctx != nil && ctx.Err() != nil {
+			return ctx.Err()
+		}
+		_, shuffleErr := c.sendCommand(ctx, "playlist-shuffle")
+		return shuffleErr
+	}
+
+	curPos := c.Status().PlaylistPos
+	if curPos < 0 {
+		for _, it := range items {
+			if it.Current {
+				curPos = it.Index
+				break
+			}
+		}
+	}
+	startIdx := curPos + 1
+	if startIdx < 0 {
+		startIdx = 0
+	}
+	if len(items)-startIdx < 2 {
+		return nil
+	}
+
+	for i := startIdx; i < len(items)-1; i++ {
+		j := i + rand.IntN(len(items)-i)
+		if j == i {
+			continue
+		}
+		// j > i (moving upward): mpv inserts items[j] before index i without touching <= curPos.
+		if _, err := c.sendCommand(ctx, "playlist-move", j, i); err != nil {
+			return err
+		}
+		moved := items[j]
+		copy(items[i+1:j+1], items[i:j])
+		items[i] = moved
+	}
+	for i := range items {
+		items[i].Index = i
+	}
+
+	c.playlistMu.Lock()
+	c.mpvPlaylist = items
+	c.lookaheadLastKey = ""
+	c.playlistMu.Unlock()
+	return nil
+}
+
+// EnqueueNext appends v to the active playlist and moves it immediately after
+// the currently playing track (playlistPos + 1), serialized under playlistOpMu.
+func (c *IPCClient) EnqueueNext(ctx context.Context, v model.Video) error {
+	if c.ctx.Err() != nil {
+		return ErrClientClosed
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	c.ownSession.Store(true)
+
+	vid := ExtractYouTubeID(v.ID)
+	if vid == "" {
+		vid = strings.TrimSpace(v.ID)
+	}
+	tr := RadioTrack{
+		ID:     vid,
+		Title:  v.Title,
+		Artist: v.Channel,
+	}
+	c.cacheRadioTracks([]RadioTrack{tr})
+
+	if !c.isConnected() {
+		_ = c.tryConnectImmediateCtx(ctx, 150*time.Millisecond)
+	}
+	if c.isConnected() {
+		c.playlistOpMu.Lock()
+		defer c.playlistOpMu.Unlock()
+
+		if err := c.appendTrackToMPV(ctx, tr, "append-play"); err != nil {
+			return err
+		}
+		st := c.Status()
+		if st.PlaylistPos >= 0 {
+			toIdx := st.PlaylistPos + 1
+			c.playlistMu.Lock()
+			c.userQueuedIDs = append([]string{vid}, c.userQueuedIDs...)
+			c.lookaheadLastKey = ""
+			c.playlistMu.Unlock()
+
+			if cntResp, err := c.sendCommand(ctx, "get_property", "playlist-count"); err == nil && cntResp.Data != nil {
+				if f, ok := toFloat64(cntResp.Data); ok {
+					newCount := int(f)
+					fromIdx := newCount - 1
+					if fromIdx > toIdx {
+						if _, err := c.sendCommand(ctx, "playlist-move", fromIdx, toIdx); err != nil {
+							return err
+						}
+					}
+				}
+			}
+
+			c.playlistMu.Lock()
+			if len(c.mpvPlaylist) > 0 {
+				newItem := PlaylistItem{
+					Filename: fmt.Sprintf("https://www.youtube.com/watch?v=%s", vid),
+					Title:    tr.DisplayTitle(),
+					VideoID:  vid,
+					Artist:   tr.Artist,
+				}
+				if toIdx >= len(c.mpvPlaylist) {
+					c.mpvPlaylist = append(c.mpvPlaylist, newItem)
+				} else {
+					c.mpvPlaylist = append(c.mpvPlaylist[:toIdx], append([]PlaylistItem{newItem}, c.mpvPlaylist[toIdx:]...)...)
+				}
+				for i := range c.mpvPlaylist {
+					c.mpvPlaylist[i].Index = i
+				}
+			}
+			c.playlistMu.Unlock()
 		}
 		return nil
 	}

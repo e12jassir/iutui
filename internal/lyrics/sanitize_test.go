@@ -325,3 +325,99 @@ func TestClient_DiskLRUCacheOfflineHit(t *testing.T) {
 		t.Fatalf("unexpected disk cached lyrics: %+v", got2)
 	}
 }
+
+func TestParseLRC_EnhancedWordCues(t *testing.T) {
+	t.Run("extracts word-level and syllable-level cues with offset and trailing end cue", func(t *testing.T) {
+		raw := "[offset:-500]\n" +
+			"[00:05.25] <00:05.25>Hola <00:05.80>mundo<00:06.40>\n" +
+			"[00:08.00] <00:08.00>Per<00:08.30>sia<00:08.60>na <00:09.00>a<00:09.20>me<00:09.50>ri<00:09.80>ca<00:10.00>na\n" +
+			"[00:12.00] Plain line without word cues\n"
+
+		got := ParseLRC(raw)
+		if len(got) != 3 {
+			t.Fatalf("ParseLRC len = %d, want 3; got=%+v", len(got), got)
+		}
+
+		// Line 0: word-level with offset -500ms (+0.5s shift) and trailing end cue 6.40+0.5 = 6.90.
+		if got[0].Text != "Hola mundo" {
+			t.Fatalf("line[0].Text = %q, want %q", got[0].Text, "Hola mundo")
+		}
+		if math.Abs(got[0].EndTime-6.90) > 1e-6 {
+			t.Errorf("line[0].EndTime = %.3f, want 6.900", got[0].EndTime)
+		}
+		wantWords0 := []WordCue{
+			{Time: 5.75, Text: "Hola "},
+			{Time: 6.30, Text: "mundo"},
+		}
+		if len(got[0].Words) != len(wantWords0) {
+			t.Fatalf("line[0].Words len = %d, want %d: %+v", len(got[0].Words), len(wantWords0), got[0].Words)
+		}
+		for i, w := range wantWords0 {
+			if math.Abs(got[0].Words[i].Time-w.Time) > 1e-6 || got[0].Words[i].Text != w.Text {
+				t.Errorf("line[0].Words[%d] = %+v, want %+v", i, got[0].Words[i], w)
+			}
+		}
+
+		// Line 1: syllable-level cues preserve exact text and count.
+		if got[1].Text != "Persiana americana" {
+			t.Fatalf("line[1].Text = %q, want %q", got[1].Text, "Persiana americana")
+		}
+		if len(got[1].Words) != 8 {
+			t.Fatalf("line[1].Words len = %d, want 8: %+v", len(got[1].Words), got[1].Words)
+		}
+		if math.Abs(got[1].Words[0].Time-8.50) > 1e-6 || got[1].Words[0].Text != "Per" {
+			t.Errorf("line[1].Words[0] = %+v, want {8.50 Per}", got[1].Words[0])
+		}
+		if math.Abs(got[1].Words[2].Time-9.10) > 1e-6 || got[1].Words[2].Text != "na " {
+			t.Errorf("line[1].Words[2] = %+v, want {9.10 \"na \"}", got[1].Words[2])
+		}
+
+		// Line 2: plain synced line has no WordCues.
+		if len(got[2].Words) != 0 {
+			t.Errorf("expected no Words for plain line, got %+v", got[2].Words)
+		}
+	})
+}
+
+func TestParseYouTubeJSON3_WordCues(t *testing.T) {
+	raw := []byte(`{"events":[
+		{
+			"tStartMs": 10000,
+			"dDurationMs": 2500,
+			"segs": [
+				{"utf8": "Hello"},
+				{"utf8": " world", "tOffsetMs": 600},
+				{"utf8": " today", "tOffsetMs": 1400}
+			]
+		},
+		{
+			"tStartMs": 14000,
+			"dDurationMs": 2000,
+			"segs": [{"utf8": "No word offsets here"}]
+		}
+	]}`)
+
+	lines := ParseYouTubeJSON3(raw)
+	if len(lines) != 2 {
+		t.Fatalf("ParseYouTubeJSON3 len = %d, want 2: %+v", len(lines), lines)
+	}
+	if lines[0].Text != "Hello world today" {
+		t.Fatalf("lines[0].Text = %q, want %q", lines[0].Text, "Hello world today")
+	}
+	wantWords := []WordCue{
+		{Time: 10.0, Text: "Hello"},
+		{Time: 10.6, Text: " world"},
+		{Time: 11.4, Text: " today"},
+	}
+	if len(lines[0].Words) != len(wantWords) {
+		t.Fatalf("lines[0].Words len = %d, want %d: %+v", len(lines[0].Words), len(wantWords), lines[0].Words)
+	}
+	for i, w := range wantWords {
+		if math.Abs(lines[0].Words[i].Time-w.Time) > 1e-6 || lines[0].Words[i].Text != w.Text {
+			t.Errorf("lines[0].Words[%d] = %+v, want %+v", i, lines[0].Words[i], w)
+		}
+	}
+	if len(lines[1].Words) != 0 {
+		t.Errorf("expected no Words when tOffsetMs absent, got %+v", lines[1].Words)
+	}
+}

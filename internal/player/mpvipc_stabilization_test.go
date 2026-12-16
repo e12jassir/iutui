@@ -671,3 +671,362 @@ printf '{"id":"plTrack0001"}\n'
 		t.Fatalf("expected '--' immediately before targetURL in fetchPlaylistIDs args, got %v", lines)
 	}
 }
+
+func TestIPCClient_GaplessLookaheadAudioPreCache(t *testing.T) {
+	tmpDir := t.TempDir()
+	failBin := writeFakeYTDLP(t, "exit 1\n")
+	opusPayload := strings.Repeat("OggS-lookahead-opus-frame-", 128)
+
+	var resolveCalls atomic.Int32
+	var downloadCalls atomic.Int32
+	var httpSrv *httptest.Server
+	httpSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/audio/next.webm":
+			downloadCalls.Add(1)
+			w.Header().Set("Content-Type", "audio/webm")
+			_, _ = w.Write([]byte(opusPayload))
+		default:
+			resolveCalls.Add(1)
+			_, _ = fmt.Fprintf(w, `{
+				"playabilityStatus": {"status": "OK"},
+				"streamingData": {
+					"adaptiveFormats": [
+						{"url": %q, "mimeType": "audio/webm; codecs=\"opus\"", "bitrate": 160000}
+					]
+				}
+			}`, httpSrv.URL+"/audio/next.webm?c=ANDROID_VR")
+		}
+	}))
+	defer httpSrv.Close()
+
+	var srv *testMPVServer
+	srv = startTestMPVServer(t, func(conn net.Conn, cmd []any, reqID int64) {
+		if len(cmd) >= 2 && fmt.Sprint(cmd[0]) == "get_property" && fmt.Sprint(cmd[1]) == "playlist" {
+			_ = srv.SendJSON(conn, map[string]any{
+				"data": []map[string]any{
+					{"filename": "https://www.youtube.com/watch?v=curVid00001", "title": "Current Song", "current": true},
+					{"filename": "https://www.youtube.com/watch?v=nextVid0001", "title": "Next Song", "current": false},
+				},
+				"error":      "success",
+				"request_id": reqID,
+			})
+			return
+		}
+		_ = srv.SendJSON(conn, map[string]any{"error": "success", "request_id": reqID})
+	})
+
+	client := NewIPCClient(
+		WithSocketPath(srv.sockPath),
+		WithFadeDuration(0),
+		WithCacheDir(tmpDir, 50),
+		WithLaunchDefaults(LaunchOpts{
+			SocketPath:   srv.sockPath,
+			Mode:         "audio",
+			AudioOnly:    true,
+			FastPlayback: true,
+			YtdlpBin:     failBin,
+		}),
+	)
+	defer client.Close()
+	client.resolver.SetInnerTubeEndpoint(httpSrv.URL)
+
+	var serverConn net.Conn
+	select {
+	case serverConn = <-srv.accepts:
+	case <-time.After(time.Second):
+		t.Fatal("server did not accept client connection")
+	}
+
+	// Emit initial single-track playback state (playlist-pos=0, playlist-count=1) before
+	// next track is queued into mpvPlaylist, then test rem=30s (>20s) does NOT trigger lookahead.
+	for _, ev := range []map[string]any{
+		{"event": "property-change", "name": "playlist-count", "data": float64(1)},
+		{"event": "property-change", "name": "playlist-pos", "data": float64(0)},
+		{"event": "property-change", "name": "path", "data": "https://www.youtube.com/watch?v=curVid00001"},
+		{"event": "property-change", "name": "duration", "data": 120.0},
+		{"event": "property-change", "name": "pause", "data": false},
+	} {
+		if err := srv.SendJSON(serverConn, ev); err != nil {
+			t.Fatalf("send %v: %v", ev, err)
+		}
+	}
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		st := client.Status()
+		if st.Duration == 120.0 && st.PlaylistPos == 0 && st.VideoID == "curVid00001" && !st.Paused {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// Populate cached mpvPlaylist via Playlist() (now containing nextVid0001 at playlistPos+1).
+	items, err := client.Playlist(context.Background())
+	if err != nil || len(items) != 2 {
+		t.Fatalf("Playlist() = (%v, %v), want 2 items", items, err)
+	}
+
+	// Emit time-pos with > 20s remaining (rem = 30s) -> must NOT trigger lookahead.
+	if err := srv.SendJSON(serverConn, map[string]any{
+		"event": "property-change",
+		"name":  "time-pos",
+		"data":  90.0,
+	}); err != nil {
+		t.Fatalf("send time-pos 90.0: %v", err)
+	}
+	time.Sleep(80 * time.Millisecond)
+	if resolveCalls.Load() != 0 || downloadCalls.Load() != 0 {
+		t.Fatalf("lookahead triggered prematurely at rem=30s (resolve=%d, download=%d)", resolveCalls.Load(), downloadCalls.Load())
+	}
+
+	// Cross the <= 20s remaining threshold across multiple ticks -> must trigger exactly once and cache on disk.
+	for _, pos := range []float64{101.0, 104.0, 108.0, 112.0} {
+		if err := srv.SendJSON(serverConn, map[string]any{
+			"event": "property-change",
+			"name":  "time-pos",
+			"data":  pos,
+		}); err != nil {
+			t.Fatalf("send time-pos %v: %v", pos, err)
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	deadline = time.Now().Add(3 * time.Second)
+	cached := false
+	for time.Now().Before(deadline) {
+		if p, ok := client.audioCache.Lookup("nextVid0001"); ok && p != "" {
+			cached = true
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !cached {
+		t.Fatalf("expected nextVid0001 to be pre-cached on disk once rem <= 20s (resolve=%d, download=%d)", resolveCalls.Load(), downloadCalls.Load())
+	}
+	if resolveCalls.Load() != 1 {
+		t.Fatalf("expected lookahead to resolve nextVid0001 exactly once, got %d", resolveCalls.Load())
+	}
+	if downloadCalls.Load() != 1 {
+		t.Fatalf("expected lookahead to download nextVid0001 exactly once, got %d", downloadCalls.Load())
+	}
+}
+
+func TestIPCClient_DJQueuePrimitives(t *testing.T) {
+	type mpvEntry struct {
+		filename string
+		title    string
+	}
+	var (
+		mu       sync.Mutex
+		playlist = []mpvEntry{
+			{filename: "https://www.youtube.com/watch?v=trackA00001", title: "Track A"},
+			{filename: "https://www.youtube.com/watch?v=trackB00002", title: "Track B"},
+			{filename: "https://www.youtube.com/watch?v=trackC00003", title: "Track C"},
+			{filename: "https://www.youtube.com/watch?v=trackD00004", title: "Track D"},
+		}
+		moveArgs [][2]int
+		srv      *testMPVServer
+	)
+
+	srv = startTestMPVServer(t, func(conn net.Conn, cmd []any, reqID int64) {
+		if len(cmd) > 0 {
+			switch fmt.Sprint(cmd[0]) {
+			case "get_property":
+				if len(cmd) >= 2 {
+					switch fmt.Sprint(cmd[1]) {
+					case "playlist":
+						mu.Lock()
+						out := make([]map[string]any, len(playlist))
+						for i, e := range playlist {
+							out[i] = map[string]any{"filename": e.filename, "title": e.title, "current": i == 0}
+						}
+						mu.Unlock()
+						_ = srv.SendJSON(conn, map[string]any{"data": out, "error": "success", "request_id": reqID})
+						return
+					case "playlist-count":
+						mu.Lock()
+						cnt := len(playlist)
+						mu.Unlock()
+						_ = srv.SendJSON(conn, map[string]any{"data": float64(cnt), "error": "success", "request_id": reqID})
+						return
+					}
+				}
+			case "loadfile":
+				if len(cmd) >= 3 {
+					fn := fmt.Sprint(cmd[1])
+					title := fn
+					if len(cmd) >= 5 {
+						if opts, ok := cmd[4].(map[string]any); ok {
+							if ft, ok := opts["force-media-title"].(string); ok && ft != "" {
+								title = ft
+							}
+						}
+					}
+					mu.Lock()
+					playlist = append(playlist, mpvEntry{filename: fn, title: title})
+					mu.Unlock()
+				}
+			case "playlist-move":
+				if len(cmd) >= 3 {
+					fromF, ok1 := toFloat64(cmd[1])
+					toF, ok2 := toFloat64(cmd[2])
+					if ok1 && ok2 {
+						from, to := int(fromF), int(toF)
+						mu.Lock()
+						moveArgs = append(moveArgs, [2]int{from, to})
+						if from >= 0 && from < len(playlist) && to >= 0 && to <= len(playlist) && from != to {
+							item := playlist[from]
+							playlist = append(playlist[:from], playlist[from+1:]...)
+							if to > from {
+								to--
+							}
+							if to >= len(playlist) {
+								playlist = append(playlist, item)
+							} else {
+								playlist = append(playlist[:to], append([]mpvEntry{item}, playlist[to:]...)...)
+							}
+						}
+						mu.Unlock()
+					}
+				}
+			}
+		}
+		_ = srv.SendJSON(conn, map[string]any{"data": nil, "error": "success", "request_id": reqID})
+	})
+
+	client := NewIPCClient(WithSocketPath(srv.sockPath), WithCommandTimeout(2*time.Second))
+	defer client.Close()
+
+	var serverConn net.Conn
+	select {
+	case serverConn = <-srv.accepts:
+	case <-time.After(time.Second):
+		t.Fatal("server did not accept connection")
+	}
+
+	_ = srv.SendJSON(serverConn, map[string]any{"event": "property-change", "name": "playlist-count", "data": float64(4)})
+	_ = srv.SendJSON(serverConn, map[string]any{"event": "property-change", "name": "playlist-pos", "data": float64(0)})
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if st := client.Status(); st.PlaylistCount == 4 && st.PlaylistPos == 0 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// Prime cached mpvPlaylist.
+	if _, err := client.Playlist(context.Background()); err != nil {
+		t.Fatalf("Playlist(): %v", err)
+	}
+
+	// 1. Move DOWN: index 1 (Track B) -> index 2 (after Track C). mpv must receive playlist-move(1, 3).
+	if err := client.MovePlaylistIndex(context.Background(), 1, 2); err != nil {
+		t.Fatalf("MovePlaylistIndex(1, 2): %v", err)
+	}
+	mu.Lock()
+	if len(moveArgs) != 1 || moveArgs[0] != [2]int{1, 3} {
+		t.Fatalf("move-down mpv args = %v, want [[1 3]]", moveArgs)
+	}
+	gotOrder := []string{playlist[0].title, playlist[1].title, playlist[2].title, playlist[3].title}
+	mu.Unlock()
+	if !slices.Equal(gotOrder, []string{"Track A", "Track C", "Track B", "Track D"}) {
+		t.Fatalf("after move-down playlist = %v, want [Track A Track C Track B Track D]", gotOrder)
+	}
+	client.playlistMu.Lock()
+	cachedDown := []string{client.mpvPlaylist[0].Title, client.mpvPlaylist[1].Title, client.mpvPlaylist[2].Title, client.mpvPlaylist[3].Title}
+	client.playlistMu.Unlock()
+	if !slices.Equal(cachedDown, []string{"Track A", "Track C", "Track B", "Track D"}) {
+		t.Fatalf("cached mpvPlaylist after move-down = %v", cachedDown)
+	}
+
+	// 2. Move UP: index 3 (Track D) -> index 1. mpv must receive playlist-move(3, 1).
+	if err := client.MovePlaylistIndex(context.Background(), 3, 1); err != nil {
+		t.Fatalf("MovePlaylistIndex(3, 1): %v", err)
+	}
+	mu.Lock()
+	if len(moveArgs) != 2 || moveArgs[1] != [2]int{3, 1} {
+		t.Fatalf("move-up mpv args = %v, want second [3 1]", moveArgs)
+	}
+	gotOrder = []string{playlist[0].title, playlist[1].title, playlist[2].title, playlist[3].title}
+	mu.Unlock()
+	if !slices.Equal(gotOrder, []string{"Track A", "Track D", "Track C", "Track B"}) {
+		t.Fatalf("after move-up playlist = %v, want [Track A Track D Track C Track B]", gotOrder)
+	}
+
+	// 3. EnqueueNext: inserts immediately after current track (index 1).
+	if err := client.EnqueueNext(context.Background(), model.Video{ID: "trackNext05", Title: "Track Next"}); err != nil {
+		t.Fatalf("EnqueueNext: %v", err)
+	}
+	mu.Lock()
+	gotAfterNext := make([]string, len(playlist))
+	for i, e := range playlist {
+		gotAfterNext[i] = e.title
+	}
+	mu.Unlock()
+	if !slices.Equal(gotAfterNext, []string{"Track A", "Track Next", "Track D", "Track C", "Track B"}) {
+		t.Fatalf("after EnqueueNext playlist = %v, want [Track A Track Next Track D Track C Track B]", gotAfterNext)
+	}
+
+	// 4. ShufflePlaylist: keeps current track (Track A at index 0) untouched and preserves all upcoming tracks.
+	if err := client.ShufflePlaylist(context.Background()); err != nil {
+		t.Fatalf("ShufflePlaylist: %v", err)
+	}
+	mu.Lock()
+	gotShuffled := make([]string, len(playlist))
+	for i, e := range playlist {
+		gotShuffled[i] = e.title
+	}
+	mu.Unlock()
+	if len(gotShuffled) != 5 || gotShuffled[0] != "Track A" {
+		t.Fatalf("ShufflePlaylist altered current track at index 0: %v", gotShuffled)
+	}
+	upcoming := slices.Clone(gotShuffled[1:])
+	slices.Sort(upcoming)
+	wantUpcoming := []string{"Track B", "Track C", "Track D", "Track Next"}
+	if !slices.Equal(upcoming, wantUpcoming) {
+		t.Fatalf("ShufflePlaylist lost/duplicated upcoming tracks: got %v, want %v", upcoming, wantUpcoming)
+	}
+}
+
+func TestFakeEngine_DJQueuePrimitives(t *testing.T) {
+	f := NewFakeEngine()
+	defer f.Close()
+	f.SetPlaylist([]PlaylistItem{
+		{Index: 0, Title: "A", Filename: "https://www.youtube.com/watch?v=trackA00001", Current: true},
+		{Index: 1, Title: "B", Filename: "https://www.youtube.com/watch?v=trackB00002"},
+		{Index: 2, Title: "C", Filename: "https://www.youtube.com/watch?v=trackC00003"},
+		{Index: 3, Title: "D", Filename: "https://www.youtube.com/watch?v=trackD00004"},
+	})
+
+	if err := f.MovePlaylistIndex(context.Background(), 1, 2); err != nil {
+		t.Fatalf("MovePlaylistIndex(1, 2): %v", err)
+	}
+	pl, _ := f.Playlist(context.Background())
+	if got := []string{pl[0].Title, pl[1].Title, pl[2].Title, pl[3].Title}; !slices.Equal(got, []string{"A", "C", "B", "D"}) {
+		t.Fatalf("FakeEngine move-down = %v, want [A C B D]", got)
+	}
+
+	if err := f.MovePlaylistIndex(context.Background(), 3, 1); err != nil {
+		t.Fatalf("MovePlaylistIndex(3, 1): %v", err)
+	}
+	pl, _ = f.Playlist(context.Background())
+	if got := []string{pl[0].Title, pl[1].Title, pl[2].Title, pl[3].Title}; !slices.Equal(got, []string{"A", "D", "C", "B"}) {
+		t.Fatalf("FakeEngine move-up = %v, want [A D C B]", got)
+	}
+
+	if err := f.EnqueueNext(context.Background(), model.Video{ID: "trackNext05", Title: "Next"}); err != nil {
+		t.Fatalf("EnqueueNext: %v", err)
+	}
+	pl, _ = f.Playlist(context.Background())
+	if got := []string{pl[0].Title, pl[1].Title, pl[2].Title, pl[3].Title, pl[4].Title}; !slices.Equal(got, []string{"A", "Next", "D", "C", "B"}) {
+		t.Fatalf("FakeEngine EnqueueNext = %v, want [A Next D C B]", got)
+	}
+
+	if err := f.ShufflePlaylist(context.Background()); err != nil {
+		t.Fatalf("ShufflePlaylist: %v", err)
+	}
+	pl, _ = f.Playlist(context.Background())
+	if len(pl) != 5 || pl[0].Title != "A" || !pl[0].Current {
+		t.Fatalf("FakeEngine ShufflePlaylist altered current track: %+v", pl)
+	}
+}

@@ -1419,3 +1419,91 @@ printf 'https://cdn.example.com/video720.mp4\nhttps://cdn.example.com/audio720.m
 		}
 	})
 }
+
+func TestStreamResolver_InnerTubeLoudnessDB(t *testing.T) {
+	bin := writeFakeYTDLP(t, "exit 1\n")
+
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/hls/master.m3u8" {
+			_, _ = fmt.Fprintf(w, "#EXTM3U\n#EXT-X-MEDIA:URI=%q,TYPE=AUDIO,GROUP-ID=\"234\",NAME=\"Original\",DEFAULT=YES\n", srv.URL+"/hls/a234.m3u8")
+			return
+		}
+		if r.URL.Path == "/hls/a234.m3u8" {
+			_, _ = fmt.Fprintf(w, "#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:4.0,\n%s/seg0.ts\n#EXT-X-ENDLIST\n", srv.URL)
+			return
+		}
+		var req struct {
+			VideoID string `json:"videoId"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		switch req.VideoID {
+		case "loudNeg0001":
+			_, _ = w.Write([]byte(`{
+				"playabilityStatus": {"status": "OK"},
+				"playerConfig": {"audioConfig": {"loudnessDb": -4.75}},
+				"streamingData": {
+					"adaptiveFormats": [
+						{"url": "https://cdn.example.com/audio-loud.webm", "mimeType": "audio/webm; codecs=\"opus\"", "bitrate": 160000},
+						{"url": "https://cdn.example.com/video-loud.mp4", "mimeType": "video/mp4; codecs=\"avc1\"", "height": 720, "bitrate": 1200000}
+					]
+				}
+			}`))
+		case "loudZero001":
+			_, _ = w.Write([]byte(`{
+				"playabilityStatus": {"status": "OK"},
+				"playerConfig": {"audioConfig": {"loudnessDb": 0.0}},
+				"streamingData": {
+					"adaptiveFormats": [
+						{"url": "https://cdn.example.com/audio-zero.webm", "mimeType": "audio/webm; codecs=\"opus\"", "bitrate": 160000}
+					]
+				}
+			}`))
+		case "loudHLS0001":
+			_, _ = fmt.Fprintf(w, `{
+				"playabilityStatus": {"status": "OK"},
+				"playerConfig": {"audioConfig": {"loudnessDb": 2.35}},
+				"streamingData": {"hlsManifestUrl": %q}
+			}`, srv.URL+"/hls/master.m3u8")
+		default:
+			_, _ = w.Write([]byte(`{
+				"playabilityStatus": {"status": "OK"},
+				"streamingData": {
+					"adaptiveFormats": [
+						{"url": "https://cdn.example.com/audio-none.webm", "mimeType": "audio/webm; codecs=\"opus\"", "bitrate": 160000}
+					]
+				}
+			}`))
+		}
+	}))
+	defer srv.Close()
+
+	r := NewStreamResolver(bin, 720)
+	r.SetInnerTubeEndpoint(srv.URL)
+
+	tests := []struct {
+		name      string
+		vid       string
+		audioOnly bool
+		wantHas   bool
+		wantDB    float64
+	}{
+		{name: "negative loudnessDb in audioOnly mode", vid: "loudNeg0001", audioOnly: true, wantHas: true, wantDB: -4.75},
+		{name: "negative loudnessDb in video mode", vid: "loudNeg0001", audioOnly: false, wantHas: true, wantDB: -4.75},
+		{name: "explicit zero loudnessDb", vid: "loudZero001", audioOnly: true, wantHas: true, wantDB: 0.0},
+		{name: "positive loudnessDb on HLS manifest path", vid: "loudHLS0001", audioOnly: true, wantHas: true, wantDB: 2.35},
+		{name: "absent playerConfig leaves HasLoudnessDB false", vid: "loudNone001", audioOnly: true, wantHas: false, wantDB: 0.0},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			st, ok := r.WaitOrGetForMode(context.Background(), tc.vid, tc.audioOnly, time.Second)
+			if !ok {
+				t.Fatalf("WaitOrGetForMode(%q, %v) failed", tc.vid, tc.audioOnly)
+			}
+			if st.HasLoudnessDB != tc.wantHas || st.LoudnessDB != tc.wantDB {
+				t.Fatalf("got (HasLoudnessDB=%v, LoudnessDB=%v), want (%v, %v)", st.HasLoudnessDB, st.LoudnessDB, tc.wantHas, tc.wantDB)
+			}
+		})
+	}
+}

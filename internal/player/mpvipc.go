@@ -267,6 +267,8 @@ type IPCClient struct {
 	resolvedURLOrder      []string
 	playlistMu            sync.Mutex
 	playlistOpMu          sync.Mutex
+	mpvPlaylist           []PlaylistItem
+	lookaheadLastKey      string
 	userQueuedIDs         []string
 	playedHistoryIDs      []string
 	extendingSeq          uint64
@@ -766,6 +768,11 @@ func (c *IPCClient) applyPropertyChange(name string, data any) {
 		if !st.Paused && c.SponsorBlockEnabled() {
 			c.checkAndSkipSponsorSegment(st.TimePos)
 		}
+		if c.audioCache != nil && c.resolver != nil && !st.Paused && !st.LoopFile &&
+			c.wantAudioOnlyPlayback() && st.PlaylistPos >= 0 &&
+			st.Duration > 25 && st.TimePos > 5 && st.Duration-st.TimePos <= 20.0 {
+			c.maybeSpawnLookaheadAudioCache(st.VideoID, st.PlaylistPos, st.PlaylistCount)
+		}
 		if st.TimePos > 0 && !st.Paused && c.fadeDuration > 0 {
 			c.ensureAudibleGain()
 			if !st.LoopFile && st.Duration > 15 && st.PlaylistCount > 1 {
@@ -864,6 +871,10 @@ func (c *IPCClient) handleDisconnect(conn net.Conn) {
 	c.setCurrentPath("")
 	c.clearPlaylistFallbackRecovery()
 	c.resetFadeState()
+	c.playlistMu.Lock()
+	c.mpvPlaylist = nil
+	c.lookaheadLastKey = ""
+	c.playlistMu.Unlock()
 
 	c.statusMu.Lock()
 	c.status = Status{IsRunning: false, Speed: 1.0, PlaylistPos: -1}
@@ -1755,6 +1766,9 @@ func (c *IPCClient) Playlist(ctx context.Context) ([]PlaylistItem, error) {
 		}
 		items = append(items, item)
 	}
+	c.playlistMu.Lock()
+	c.mpvPlaylist = append(make([]PlaylistItem, 0, len(items)), items...)
+	c.playlistMu.Unlock()
 	return items, nil
 }
 
@@ -1781,8 +1795,18 @@ func (c *IPCClient) RemovePlaylistIndex(ctx context.Context, index int) error {
 	}
 	c.playlistOpMu.Lock()
 	defer c.playlistOpMu.Unlock()
-	_, err := c.sendCommand(ctx, "playlist-remove", index)
-	return err
+	if _, err := c.sendCommand(ctx, "playlist-remove", index); err != nil {
+		return err
+	}
+	c.playlistMu.Lock()
+	if index < len(c.mpvPlaylist) {
+		c.mpvPlaylist = append(c.mpvPlaylist[:index], c.mpvPlaylist[index+1:]...)
+		for i := range c.mpvPlaylist {
+			c.mpvPlaylist[i].Index = i
+		}
+	}
+	c.playlistMu.Unlock()
+	return nil
 }
 
 // ClearPlaylist removes all playlist entries except the currently playing item.
@@ -1791,6 +1815,16 @@ func (c *IPCClient) ClearPlaylist(ctx context.Context) error {
 	defer c.playlistOpMu.Unlock()
 	c.playlistMu.Lock()
 	c.userQueuedIDs = nil
+	var kept []PlaylistItem
+	for _, it := range c.mpvPlaylist {
+		if it.Current {
+			it.Index = 0
+			kept = append(kept, it)
+			break
+		}
+	}
+	c.mpvPlaylist = kept
+	c.lookaheadLastKey = ""
 	c.playlistMu.Unlock()
 	_, err := c.sendCommand(ctx, "playlist-clear")
 	return err
