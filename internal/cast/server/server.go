@@ -151,7 +151,7 @@ func LocalIPForTarget(targetHost string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("resolve local LAN IP for %s: %w", targetHost, err)
 	}
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 	udpAddr, ok := conn.LocalAddr().(*net.UDPAddr)
 	if !ok || udpAddr.IP == nil {
 		return "", errors.New("could not determine local LAN IP")
@@ -337,7 +337,7 @@ func (s *Server) serveLocalFile(w http.ResponseWriter, r *http.Request, entry re
 		http.Error(w, "file unavailable", http.StatusNotFound)
 		return
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	info, err := f.Stat()
 	if err != nil {
 		http.Error(w, "stat failed", http.StatusInternalServerError)
@@ -380,7 +380,7 @@ func (s *Server) serveProxy(w http.ResponseWriter, r *http.Request, entry regist
 			}
 			probeReq.Header.Set("Range", "bytes=0-0")
 			if probeResp, err := s.httpClient.Do(probeReq); err == nil {
-				defer probeResp.Body.Close()
+				defer func() { _ = probeResp.Body.Close() }()
 				_, _ = io.Copy(io.Discard, io.LimitReader(probeResp.Body, 16))
 				if cr := probeResp.Header.Get("Content-Range"); cr != "" {
 					if idx := strings.LastIndexByte(cr, '/'); idx >= 0 {
@@ -414,7 +414,7 @@ func (s *Server) serveProxy(w http.ResponseWriter, r *http.Request, entry regist
 		http.Error(w, "upstream fetch failed", http.StatusBadGateway)
 		return
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	ct := entry.decision.ContentType
 	if ct == "" {

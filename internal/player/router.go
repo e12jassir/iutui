@@ -218,7 +218,9 @@ func (r *RouterEngine) Pause(ctx context.Context) error {
 }
 
 func (r *RouterEngine) SetVolume(ctx context.Context, vol float64) error {
-	if v, ok := r.active().(interface{ SetVolume(context.Context, float64) error }); ok {
+	if v, ok := r.active().(interface {
+		SetVolume(context.Context, float64) error
+	}); ok {
 		return v.SetVolume(ctx, vol)
 	}
 	return nil
@@ -252,7 +254,9 @@ func (r *RouterEngine) ToggleMute(ctx context.Context) (bool, error) {
 }
 
 func (r *RouterEngine) SeekAbsolute(ctx context.Context, pos float64) error {
-	if s, ok := r.active().(interface{ SeekAbsolute(context.Context, float64) error }); ok {
+	if s, ok := r.active().(interface {
+		SeekAbsolute(context.Context, float64) error
+	}); ok {
 		return s.SeekAbsolute(ctx, pos)
 	}
 	cur := r.Status().TimePos
@@ -269,14 +273,18 @@ func (r *RouterEngine) Playlist(ctx context.Context) ([]PlaylistItem, error) {
 }
 
 func (r *RouterEngine) PlayPlaylistIndex(ctx context.Context, index int) error {
-	if p, ok := r.active().(interface{ PlayPlaylistIndex(context.Context, int) error }); ok {
+	if p, ok := r.active().(interface {
+		PlayPlaylistIndex(context.Context, int) error
+	}); ok {
 		return p.PlayPlaylistIndex(ctx, index)
 	}
 	return nil
 }
 
 func (r *RouterEngine) RemovePlaylistIndex(ctx context.Context, index int) error {
-	if p, ok := r.active().(interface{ RemovePlaylistIndex(context.Context, int) error }); ok {
+	if p, ok := r.active().(interface {
+		RemovePlaylistIndex(context.Context, int) error
+	}); ok {
 		return p.RemovePlaylistIndex(ctx, index)
 	}
 	return nil
@@ -290,7 +298,9 @@ func (r *RouterEngine) ClearPlaylist(ctx context.Context) error {
 }
 
 func (r *RouterEngine) MovePlaylistIndex(ctx context.Context, fromIdx, toIdx int) error {
-	if p, ok := r.active().(interface{ MovePlaylistIndex(context.Context, int, int) error }); ok {
+	if p, ok := r.active().(interface {
+		MovePlaylistIndex(context.Context, int, int) error
+	}); ok {
 		return p.MovePlaylistIndex(ctx, fromIdx, toIdx)
 	}
 	return nil
@@ -304,14 +314,18 @@ func (r *RouterEngine) ShufflePlaylist(ctx context.Context) error {
 }
 
 func (r *RouterEngine) EnqueueNext(ctx context.Context, v model.Video) error {
-	if p, ok := r.active().(interface{ EnqueueNext(context.Context, model.Video) error }); ok {
+	if p, ok := r.active().(interface {
+		EnqueueNext(context.Context, model.Video) error
+	}); ok {
 		return p.EnqueueNext(ctx, v)
 	}
 	return r.active().Enqueue(ctx, v)
 }
 
 func (r *RouterEngine) EnqueueBatch(ctx context.Context, videos []model.Video) error {
-	if p, ok := r.active().(interface{ EnqueueBatch(context.Context, []model.Video) error }); ok {
+	if p, ok := r.active().(interface {
+		EnqueueBatch(context.Context, []model.Video) error
+	}); ok {
 		return p.EnqueueBatch(ctx, videos)
 	}
 	for _, v := range videos {
@@ -368,14 +382,18 @@ func (r *RouterEngine) SetQuality(ctx context.Context, quality int) {
 
 func (r *RouterEngine) SetPlaybackProfile(ctx context.Context, quality int, audioOnly bool) error {
 	var err error
-	if q, ok := r.local.(interface{ SetPlaybackProfile(context.Context, int, bool) error }); ok {
+	if q, ok := r.local.(interface {
+		SetPlaybackProfile(context.Context, int, bool) error
+	}); ok {
 		err = q.SetPlaybackProfile(ctx, quality, audioOnly)
 	}
 	r.mu.RLock()
 	rem := r.remote
 	r.mu.RUnlock()
 	if rem != nil {
-		if q, ok := rem.(interface{ SetPlaybackProfile(context.Context, int, bool) error }); ok {
+		if q, ok := rem.(interface {
+			SetPlaybackProfile(context.Context, int, bool) error
+		}); ok {
 			return q.SetPlaybackProfile(ctx, quality, audioOnly)
 		}
 	}
@@ -390,14 +408,18 @@ func (r *RouterEngine) LocalFile(videoID string) string {
 }
 
 func (r *RouterEngine) SetSpeed(ctx context.Context, speed float64) error {
-	if s, ok := r.active().(interface{ SetSpeed(context.Context, float64) error }); ok {
+	if s, ok := r.active().(interface {
+		SetSpeed(context.Context, float64) error
+	}); ok {
 		return s.SetSpeed(ctx, speed)
 	}
 	return nil
 }
 
 func (r *RouterEngine) ToggleLoop(ctx context.Context) (bool, error) {
-	if l, ok := r.active().(interface{ ToggleLoop(context.Context) (bool, error) }); ok {
+	if l, ok := r.active().(interface {
+		ToggleLoop(context.Context) (bool, error)
+	}); ok {
 		return l.ToggleLoop(ctx)
 	}
 	return false, nil
@@ -417,13 +439,17 @@ func (r *RouterEngine) SponsorBlockEnabled() bool {
 }
 
 func (r *RouterEngine) Prefetch(ctx context.Context, v model.Video) {
-	if p, ok := r.local.(interface{ Prefetch(context.Context, model.Video) }); ok {
+	if p, ok := r.local.(interface {
+		Prefetch(context.Context, model.Video)
+	}); ok {
 		p.Prefetch(ctx, v)
 	}
 }
 
 func (r *RouterEngine) SetAudioProfile(ctx context.Context, profile string) error {
-	if a, ok := r.local.(interface{ SetAudioProfile(context.Context, string) error }); ok {
+	if a, ok := r.local.(interface {
+		SetAudioProfile(context.Context, string) error
+	}); ok {
 		return a.SetAudioProfile(ctx, profile)
 	}
 	return nil
@@ -436,7 +462,9 @@ func (r *RouterEngine) SetCookieJar(path string) {
 }
 
 func (r *RouterEngine) Chapters(ctx context.Context) ([]Chapter, error) {
-	if c, ok := r.active().(interface{ Chapters(context.Context) ([]Chapter, error) }); ok {
+	if c, ok := r.active().(interface {
+		Chapters(context.Context) ([]Chapter, error)
+	}); ok {
 		return c.Chapters(ctx)
 	}
 	return nil, nil

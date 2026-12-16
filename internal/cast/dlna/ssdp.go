@@ -58,8 +58,8 @@ type upnpService struct {
 }
 
 type parsedDevice struct {
-	Info               cast.DeviceInfo
-	AVTransportURL     string
+	Info                cast.DeviceInfo
+	AVTransportURL      string
 	RenderingControlURL string
 }
 
@@ -126,7 +126,7 @@ func (d *Discoverer) fetchDescription(ctx context.Context, location string) (par
 	if err != nil {
 		return parsedDevice{}, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return parsedDevice{}, fmt.Errorf("upnp description HTTP %d", resp.StatusCode)
 	}
@@ -220,7 +220,7 @@ func ssdpSearch(ctx context.Context, timeout time.Duration) ([]string, error) {
 			return nil, fmt.Errorf("ssdp listen udp: %w", err)
 		}
 	}
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 
 	dst, err := net.ResolveUDPAddr("udp4", ssdpMulticastAddr)
 	if err != nil {
@@ -251,10 +251,7 @@ func ssdpSearch(ctx context.Context, timeout time.Duration) ([]string, error) {
 	seen := make(map[string]bool)
 	var locations []string
 	buf := make([]byte, 4096)
-	for {
-		if ctx.Err() != nil {
-			break
-		}
+	for ctx.Err() == nil {
 		n, _, err := conn.ReadFromUDP(buf)
 		if err != nil {
 			if ne, ok := err.(net.Error); ok && ne.Timeout() {

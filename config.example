@@ -7,6 +7,7 @@ YT_SEARCH_SIZE=40           # results per search
 YT_HIDE_SHORTS=1            # 1 = hide Shorts
 YT_INTERLEAVE=1             # 1 = mix channels in "home" so none floods the list
 YT_HOME=auto                # auto | foryou | music | subs | later | history | search
+# YT_HOME_CHIPS="Music,Gaming,Tech"   # optional curated Home topic chips (comma-separated)
 
 # ── speed & caching ──────────────────────────────────────
 YT_CACHE_TTL=900            # seconds a feed is considered fresh (0 = disable feed & search caching)

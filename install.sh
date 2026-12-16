@@ -286,7 +286,7 @@ if [ "$INSTALLED" -eq 0 ]; then
   if [ "$INSTALLED" -eq 0 ]; then
     echo "ℹ️  Release asset not found. Building from source via Git..."
     if ! command -v git >/dev/null 2>&1 || ! command -v go >/dev/null 2>&1; then
-      echo "❌ Error: git and Go 1.24+ are required to build from source when precompiled assets are not found." >&2
+      echo "❌ Error: git and Go 1.27.3+ are required to build from source when precompiled assets are not found." >&2
       echo "   Install git and Go, or download release packages from: https://github.com/${REPO}/releases" >&2
       exit 1
     fi
