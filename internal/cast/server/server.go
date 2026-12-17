@@ -290,12 +290,20 @@ func SelectRoute(spec StreamSpec) (RouteDecision, error) {
 
 // BuildFFmpegArgs constructs the ffmpeg CLI arguments for streaming remux/transcode.
 func BuildFFmpegArgs(spec StreamSpec) ([]string, error) {
+	analyzeDur := "600000"
+	probeSize := "524288"
+	if spec.AudioOnly || strings.EqualFold(filepath.Ext(strings.TrimSpace(spec.LocalPath)), ".opus") {
+		// 128 kbps audio is ~16 KB/s: a 1 MB probesize would download 12 sequential HLS
+		// segments (~62s of audio) before emitting byte 1. 64 KB probes a single segment.
+		analyzeDur = "200000"
+		probeSize = "65536"
+	}
 	args := []string{
 		"-nostdin",
 		"-hide_banner",
 		"-loglevel", "error",
-		"-analyzeduration", "1000000",
-		"-probesize", "1000000",
+		"-analyzeduration", analyzeDur,
+		"-probesize", probeSize,
 	}
 
 	addInput := func(target string) {

@@ -1325,17 +1325,21 @@ func (s *State) CycleQuality() (*State, tea.Cmd) {
 	return s.applyPlaybackProfile(next, false, label)
 }
 
-// ToggleVideoMode switches audio-only vs video mode live on the active mpv instance.
+// ToggleVideoMode switches audio-only vs video mode live on the active player engine.
 func (s *State) ToggleVideoMode() (*State, tea.Cmd) {
 	vt, ok := s.Deps.Engine.(videoModeToggler)
 	if !ok {
 		return s, s.toastCmd(s.Catalog().App.ToastHotSwapUnavailable)
 	}
 	ctx := s.appCtx
-	return s, func() tea.Msg {
+	toggleCmd := func() tea.Msg {
 		videoOn, err := vt.ToggleVideoMode(ctx)
 		return VideoModeToggledMsg{VideoOn: videoOn, Err: err}
 	}
+	if s.CastActive != nil {
+		return s, tea.Batch(s.toastCmd("Switching mode on "+s.CastActive.Name+"…"), toggleCmd)
+	}
+	return s, toggleCmd
 }
 
 // ToggleSponsorBlock flips automatic SponsorBlock segment skipping, configures the engine,

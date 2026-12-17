@@ -143,13 +143,13 @@ func TestCastEnginePlayAudioAndToggleVideo(t *testing.T) {
 		t.Errorf("Volume = %v, want 65", eng.Status().Volume)
 	}
 
-	// Toggle from audio to video mode live
-	audioOnly, err := eng.ToggleVideoMode(ctx)
+	// Toggle from audio to video mode live (returns videoOn == true)
+	videoOn, err := eng.ToggleVideoMode(ctx)
 	if err != nil {
 		t.Fatalf("ToggleVideoMode error = %v", err)
 	}
-	if audioOnly {
-		t.Errorf("expected audioOnly=false after toggle")
+	if !videoOn {
+		t.Errorf("expected videoOn=true after toggle from audio")
 	}
 	dev.mu.Lock()
 	if len(dev.loaded) != 2 || dev.loaded[1].AudioOnly {

@@ -38,10 +38,11 @@ type Engine struct {
 	loadGen    uint64
 	loading    bool
 	seekTimer  *time.Timer
-	currentURI string
-	nextURI    string
-	nextIdx    int
-	status     player.Status
+	currentURI  string
+	nextURI     string
+	nextIdx     int
+	preloading  bool
+	status      player.Status
 	subs       map[chan player.Status]struct{}
 	pollCancel context.CancelFunc
 	closed     bool
@@ -216,8 +217,26 @@ func (e *Engine) loadTrack(ctx context.Context, v model.Video, audioOnly bool, s
 	e.mu.Unlock()
 
 	e.broadcast(stCopy)
+	go e.warmAlternateMode(v, !audioOnly, quality)
 	go e.preloadNext()
 	return nil
+}
+
+// warmAlternateMode pre-resolves the opposite mode (Video while playing Audio, or
+// Audio while playing Video) in the background so hot-swapping modes has 0ms resolve latency.
+func (e *Engine) warmAlternateMode(v model.Video, targetAudioOnly bool, quality int) {
+	if strings.TrimSpace(v.LocalPath) != "" || strings.TrimSpace(v.ID) == "" || e.resolver == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+	if cr, hasCast := e.resolver.(interface {
+		ResolveForCast(ctx context.Context, videoID string, audioOnly bool, maxHeight int) (player.ResolvedStream, bool)
+	}); hasCast {
+		_, _ = cr.ResolveForCast(ctx, v.ID, targetAudioOnly, quality)
+		return
+	}
+	_, _ = e.resolver.WaitOrGetForMode(ctx, v.ID, targetAudioOnly, 10*time.Second)
 }
 
 func (e *Engine) preloadNext() {
@@ -226,7 +245,7 @@ func (e *Engine) preloadNext() {
 		return
 	}
 	e.mu.Lock()
-	if e.closed || e.queuePos < 0 || e.queuePos+1 >= len(e.queue) {
+	if e.closed || e.preloading || e.queuePos < 0 || e.queuePos+1 >= len(e.queue) {
 		e.mu.Unlock()
 		return
 	}
@@ -235,11 +254,18 @@ func (e *Engine) preloadNext() {
 		e.mu.Unlock()
 		return
 	}
+	e.preloading = true
 	nextVideo := e.queue[nextIdx]
 	audioOnly := e.audioOnly
 	quality := e.quality
 	gen := e.loadGen
 	e.mu.Unlock()
+
+	defer func() {
+		e.mu.Lock()
+		e.preloading = false
+		e.mu.Unlock()
+	}()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
@@ -529,24 +555,28 @@ func (e *Engine) SetVolume(ctx context.Context, vol float64) error {
 }
 
 // ToggleVideoMode switches the current cast track between audio-only and video mode live.
+// Returns videoOn == true when video mode is now active, matching internal/app's contract.
 func (e *Engine) ToggleVideoMode(ctx context.Context) (bool, error) {
 	e.mu.Lock()
 	e.audioOnly = !e.audioOnly
 	audioOnly := e.audioOnly
+	videoOn := !audioOnly
 	hasCur := e.queuePos >= 0 && e.queuePos < len(e.queue)
 	var cur model.Video
 	if hasCur {
 		cur = e.queue[e.queuePos]
 	}
 	pos := e.status.TimePos
+	isPureAudioLocal := strings.TrimSpace(cur.LocalPath) != "" && strings.HasPrefix(e.lastRoute.ContentType, "audio/")
 	e.mu.Unlock()
 
-	if hasCur {
+	// Pure local audio files (.mp3/.flac/.opus) have no video track to reload on the TV.
+	if hasCur && !isPureAudioLocal {
 		if err := e.loadTrack(ctx, cur, audioOnly, pos); err != nil {
-			return audioOnly, err
+			return videoOn, err
 		}
 	}
-	return audioOnly, nil
+	return videoOn, nil
 }
 
 // Playlist returns the current cast queue as player.PlaylistItems.
@@ -708,6 +738,9 @@ func (e *Engine) pollOnce(ctx context.Context) {
 	case StatePlaying:
 		e.status.Paused = false
 		e.wasPlaying = true
+		if e.nextURI == "" && !e.preloading && e.queuePos >= 0 && e.queuePos+1 < len(e.queue) {
+			triggerPreload = true
+		}
 	case StatePaused:
 		e.status.Paused = true
 	case StateStopped, StateNoMedia:
