@@ -176,7 +176,7 @@ func TestDeviceSOAPControlFlow(t *testing.T) {
 	if pos.State != cast.StatePlaying || pos.Position != 90*time.Second || pos.Duration != 5*time.Minute || pos.Volume != 35 {
 		t.Fatalf("unexpected Position(): %+v", pos)
 	}
-	wantPrefix := []string{"SetAVTransportURI", "Play", "Seek", "SetVolume", "GetTransportInfo", "GetPositionInfo", "GetVolume"}
+	wantPrefix := []string{"Stop", "SetAVTransportURI", "Play", "Seek", "SetVolume", "GetTransportInfo", "GetPositionInfo", "GetVolume"}
 	if len(actions) != len(wantPrefix) {
 		t.Fatalf("actions = %v, want %v", actions, wantPrefix)
 	}

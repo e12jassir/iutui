@@ -32,6 +32,12 @@ func (d *Device) Load(ctx context.Context, item cast.MediaItem) error {
 	if strings.TrimSpace(item.URL) == "" {
 		return errors.New("dlna load: empty media URL")
 	}
+	// Samsung Tizen requires Stop before SetAVTransportURI when replacing an active
+	// or transitioning stream; bound Stop to 2s so a stuck renderer cannot burn the
+	// full Load timeout.
+	stopCtx, stopCancel := context.WithTimeout(ctx, 2*time.Second)
+	_ = d.Stop(stopCtx)
+	stopCancel()
 
 	didl := BuildDIDLLite(item)
 	body := fmt.Sprintf(
@@ -40,11 +46,7 @@ func (d *Device) Load(ctx context.Context, item cast.MediaItem) error {
 		xmlEscape(didl),
 	)
 	if _, err := d.soapCall(ctx, d.avTransportURL, avTransportURN, "SetAVTransportURI", body); err != nil {
-		// Only incur the extra Stop round-trip if the TV rejects a direct URI replacement.
-		_ = d.Stop(ctx)
-		if _, retryErr := d.soapCall(ctx, d.avTransportURL, avTransportURN, "SetAVTransportURI", body); retryErr != nil {
-			return fmt.Errorf("dlna SetAVTransportURI: %w", retryErr)
-		}
+		return fmt.Errorf("dlna SetAVTransportURI: %w", err)
 	}
 	return d.playAfterLoad(ctx)
 }
