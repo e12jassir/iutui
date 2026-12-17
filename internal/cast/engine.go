@@ -134,7 +134,7 @@ func (e *Engine) buildMediaItem(ctx context.Context, v model.Video, audioOnly bo
 	effectiveAudioOnly := audioOnly || strings.HasPrefix(strings.ToLower(dec.ContentType), "audio/")
 	art := strings.TrimSpace(v.Thumbnail)
 	if effectiveAudioOnly {
-		art = bestArtworkURL(ctx, v)
+		art = bestArtworkURL(ctx, v, e.srv, e.dev.Info().Host)
 	}
 	dur := parseModelDuration(v.Duration)
 	item := MediaItem{
@@ -773,10 +773,11 @@ func parseModelDuration(raw string) time.Duration {
 var artworkHTTPClient = &http.Client{Timeout: 400 * time.Millisecond}
 
 // bestArtworkURL upgrades low-res YouTube thumbnails (mqdefault/hqdefault) to
-// maxresdefault.jpg (1280x720) or sddefault.jpg so album art looks sharp on 4K TVs.
-func bestArtworkURL(ctx context.Context, v model.Video) string {
+// maxresdefault.jpg (1280x720) or sddefault.jpg, and extracts embedded cover art
+// over LAN for offline local audio files so album art always renders on 4K TVs.
+func bestArtworkURL(ctx context.Context, v model.Video, srv *castserver.Server, targetHost string) string {
 	id := strings.TrimSpace(v.ID)
-	if v.LocalPath == "" && isStandardYouTubeID(id) {
+	if isStandardYouTubeID(id) {
 		for _, variant := range []string{"maxresdefault.jpg", "sddefault.jpg"} {
 			candidate := "https://i.ytimg.com/vi/" + id + "/" + variant
 			req, err := http.NewRequestWithContext(ctx, http.MethodHead, candidate, nil)
@@ -793,7 +794,16 @@ func bestArtworkURL(ctx context.Context, v model.Video) string {
 		}
 		return "https://i.ytimg.com/vi/" + id + "/hqdefault.jpg"
 	}
-	return strings.TrimSpace(v.Thumbnail)
+	thumb := strings.TrimSpace(v.Thumbnail)
+	if strings.HasPrefix(thumb, "http://") || strings.HasPrefix(thumb, "https://") {
+		return thumb
+	}
+	if strings.TrimSpace(v.LocalPath) != "" && srv != nil {
+		if artURL, err := srv.RegisterArtwork(v.LocalPath, targetHost); err == nil {
+			return artURL
+		}
+	}
+	return thumb
 }
 
 func isStandardYouTubeID(id string) bool {

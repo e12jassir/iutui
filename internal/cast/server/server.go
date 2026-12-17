@@ -68,9 +68,10 @@ type Server struct {
 	baseCtx    context.Context
 	baseCancel context.CancelFunc
 
-	mu      sync.RWMutex
-	streams map[string]registeredStream
-	order   []string
+	mu       sync.RWMutex
+	streams  map[string]registeredStream
+	artworks map[string]string
+	order    []string
 }
 
 // New starts a local HTTP stream server on an ephemeral port bound to all interfaces
@@ -93,9 +94,11 @@ func New(ffmpegBin string) (*Server, error) {
 		baseCtx:    baseCtx,
 		baseCancel: baseCancel,
 		streams:    make(map[string]registeredStream),
+		artworks:   make(map[string]string),
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/stream/", s.handleStream)
+	mux.HandleFunc("/artwork/", s.handleArtwork)
 	s.httpServer = &http.Server{
 		Handler:           mux,
 		ReadHeaderTimeout: 10 * time.Second,
@@ -183,6 +186,64 @@ func (s *Server) Register(spec StreamSpec, targetHost string) (streamURL string,
 
 	streamURL = fmt.Sprintf("http://%s:%d/stream/%s", lanIP, s.Port(), token)
 	return streamURL, decision, nil
+}
+
+// RegisterArtwork exposes embedded cover art from a local audio/media file as a LAN JPEG URL.
+func (s *Server) RegisterArtwork(localMediaPath, targetHost string) (string, error) {
+	p := strings.TrimSpace(localMediaPath)
+	if p == "" {
+		return "", errors.New("empty local media path")
+	}
+	lanIP, err := LocalIPForTarget(targetHost)
+	if err != nil {
+		return "", err
+	}
+	token := randomToken() + ".jpg"
+	s.mu.Lock()
+	s.artworks[token] = p
+	if len(s.artworks) > 32 {
+		for k := range s.artworks {
+			if k != token {
+				delete(s.artworks, k)
+				break
+			}
+		}
+	}
+	s.mu.Unlock()
+	return fmt.Sprintf("http://%s:%d/artwork/%s", lanIP, s.Port(), token), nil
+}
+
+func (s *Server) handleArtwork(w http.ResponseWriter, r *http.Request) {
+	token := strings.TrimPrefix(r.URL.Path, "/artwork/")
+	if token == "" || strings.Contains(token, "/") {
+		http.NotFound(w, r)
+		return
+	}
+	s.mu.RLock()
+	mediaPath, ok := s.artworks[token]
+	s.mu.RUnlock()
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", "image/jpeg")
+	w.Header().Set("transferMode.dlna.org", "Interactive")
+	if r.Method == http.MethodHead {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	cmd := exec.CommandContext(r.Context(), s.ffmpegBin,
+		"-nostdin", "-hide_banner", "-loglevel", "error",
+		"-i", mediaPath, "-an", "-c:v", "mjpeg", "-frames:v", "1", "-f", "image2", "pipe:1",
+	)
+	img, err := cmd.Output()
+	if err != nil || len(img) == 0 {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Length", strconv.Itoa(len(img)))
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(img)
 }
 
 // SelectRoute chooses the optimal delivery mode, MIME type, and extension for spec.

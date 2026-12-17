@@ -372,7 +372,54 @@ func (s *State) indexOfVisibleVideo(id string) int {
 }
 
 func (s *State) playVideo(v model.Video, mode string) (*State, tea.Cmd) {
+	if s.CastActive != nil {
+		return s.playVideoWithFollowUp(v, mode, s.upcomingCastFollowUp(v.ID, 12))
+	}
 	return s.playVideoWithFollowUp(v, mode, nil)
+}
+
+func (s *State) upcomingCastFollowUp(currentID string, limit int) []model.Video {
+	if limit <= 0 {
+		return nil
+	}
+	var out []model.Video
+	seen := map[string]bool{currentID: true}
+	lp, hasLocal := s.Deps.Downloader.(localFileProvider)
+	attachLocal := func(item model.Video) model.Video {
+		if item.LocalPath == "" && hasLocal && item.ID != "" {
+			if p := strings.TrimSpace(lp.LocalFile(item.ID)); p != "" {
+				item.LocalPath = p
+			}
+		}
+		return item
+	}
+	for _, qv := range s.Queue {
+		if qv.ID == "" || seen[qv.ID] || model.IsPlaylistID(qv.ID) {
+			continue
+		}
+		seen[qv.ID] = true
+		out = append(out, attachLocal(qv))
+		if len(out) >= limit {
+			return out
+		}
+	}
+	items := s.VisibleItems()
+	startIdx := 0
+	for i, it := range items {
+		if it.ID == currentID {
+			startIdx = i + 1
+			break
+		}
+	}
+	for i := startIdx; i < len(items) && len(out) < limit; i++ {
+		it := items[i]
+		if it.ID == "" || seen[it.ID] || it.Duration == "Canal" || model.IsPlaylistID(it.ID) || IsLocalPlaylistID(it.ID) {
+			continue
+		}
+		seen[it.ID] = true
+		out = append(out, attachLocal(it))
+	}
+	return out
 }
 
 func (s *State) playVideoWithFollowUp(v model.Video, mode string, followUp []model.Video) (*State, tea.Cmd) {
