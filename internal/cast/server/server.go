@@ -189,10 +189,7 @@ func (s *Server) Register(spec StreamSpec, targetHost string) (streamURL string,
 func SelectRoute(spec StreamSpec) (RouteDecision, error) {
 	if strings.TrimSpace(spec.LocalPath) != "" {
 		ext := strings.ToLower(filepath.Ext(spec.LocalPath))
-		if spec.AudioOnly && (ext == ".webm" || ext == ".opus") {
-			return RouteDecision{Mode: ModeFFmpeg, ContentType: "audio/mpeg", Ext: ".mp3"}, nil
-		}
-		if spec.StartSec > 0 && (ext == ".webm" || ext == ".opus") {
+		if ext == ".opus" || (spec.AudioOnly && ext == ".webm") || (spec.StartSec > 0 && (ext == ".webm" || ext == ".opus")) {
 			return RouteDecision{Mode: ModeFFmpeg, ContentType: "audio/mpeg", Ext: ".mp3"}, nil
 		}
 		ct, normExt := mimeForExt(ext, spec.AudioOnly)
@@ -264,7 +261,7 @@ func BuildFFmpegArgs(spec StreamSpec) ([]string, error) {
 		args = append(args, "-i", target)
 	}
 
-	if spec.AudioOnly {
+	if spec.AudioOnly || strings.EqualFold(filepath.Ext(strings.TrimSpace(spec.LocalPath)), ".opus") {
 		src := strings.TrimSpace(spec.LocalPath)
 		if src == "" {
 			src = strings.TrimSpace(spec.AudioURL)

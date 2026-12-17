@@ -131,8 +131,9 @@ func (e *Engine) buildMediaItem(ctx context.Context, v model.Video, audioOnly bo
 		return MediaItem{}, castserver.RouteDecision{}, fmt.Errorf("register cast stream: %w", err)
 	}
 
+	effectiveAudioOnly := audioOnly || strings.HasPrefix(strings.ToLower(dec.ContentType), "audio/")
 	art := strings.TrimSpace(v.Thumbnail)
-	if audioOnly {
+	if effectiveAudioOnly {
 		art = bestArtworkURL(ctx, v)
 	}
 	dur := parseModelDuration(v.Duration)
@@ -142,7 +143,7 @@ func (e *Engine) buildMediaItem(ctx context.Context, v model.Video, audioOnly bo
 		Title:       v.Title,
 		Artist:      v.Channel,
 		ArtworkURL:  art,
-		AudioOnly:   audioOnly,
+		AudioOnly:   effectiveAudioOnly,
 		Seekable:    dec.Mode != castserver.ModeFFmpeg,
 		Duration:    dur,
 	}

@@ -243,9 +243,10 @@ func (d *Device) soapCall(ctx context.Context, endpoint, serviceURN, action, inn
 
 // BuildDIDLLite creates UPnP DIDL-Lite metadata distinguishing audio-only and video items.
 func BuildDIDLLite(item cast.MediaItem) string {
-	upnpClass := "object.item.videoItem.movie"
 	mime := strings.TrimSpace(item.ContentType)
-	if item.AudioOnly {
+	isAudio := item.AudioOnly || strings.HasPrefix(strings.ToLower(mime), "audio/")
+	upnpClass := "object.item.videoItem.movie"
+	if isAudio {
 		upnpClass = "object.item.audioItem.musicTrack"
 		if mime == "" {
 			mime = "audio/mpeg"

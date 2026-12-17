@@ -95,6 +95,18 @@ func TestBuildDIDLLite(t *testing.T) {
 			t.Errorf("expected video/x-mkv protocolInfo in %s", xmlStr)
 		}
 	})
+
+	t.Run("audio MIME forces musicTrack class even when AudioOnly is false", func(t *testing.T) {
+		xmlStr := BuildDIDLLite(cast.MediaItem{
+			URL:         "http://192.168.1.86:39681/stream/song.mp3",
+			ContentType: "audio/mpeg",
+			Title:       "La Pelusa",
+			AudioOnly:   false,
+		})
+		if !strings.Contains(xmlStr, "object.item.audioItem.musicTrack") {
+			t.Errorf("expected musicTrack class for audio/mpeg item, got:\n%s", xmlStr)
+		}
+	})
 }
 
 func TestDurationParsing(t *testing.T) {
