@@ -44,6 +44,12 @@ func BuildMPVArgs(opts LaunchOpts) []string {
 		// Cap forward/backward demuxer buffers so mpv does not pre-fetch 150+ MiB ahead per track,
 		// keep ~15s (2-3 HLS segments) buffered ahead to prevent mid-track stalls, and pass each
 		// lavf option as its own -append flag (mpv does not split comma-separated values inside one -append).
+		probeSize := "524288"
+		analyzeDur := "0.4"
+		if opts.AudioOnly || opts.Mode == "audio" {
+			probeSize = "131072"
+			analyzeDur = "0.25"
+		}
 		args = append(args,
 			"--hwdec=auto-safe",
 			"--really-quiet",
@@ -52,7 +58,11 @@ func BuildMPVArgs(opts LaunchOpts) []string {
 			"--demuxer-readahead-secs=15",
 			"--demuxer-max-bytes=24MiB",
 			"--demuxer-max-back-bytes=8MiB",
+			"--demuxer-lavf-analyzeduration="+analyzeDur,
+			"--demuxer-lavf-probesize="+probeSize,
+			"--demuxer-lavf-o-append=fflags=+nobuffer",
 			"--demuxer-lavf-o-append=http_persistent=1",
+			"--demuxer-lavf-o-append=http_multiple=1",
 			"--demuxer-lavf-o-append=protocol_whitelist=file,http,https,tcp,tls,crypto",
 		)
 	}

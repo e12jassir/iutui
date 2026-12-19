@@ -130,6 +130,16 @@ func normalizeNotifyTitle(s string) string {
 	return r.Replace(s)
 }
 
+func isAudioOnlyFileExt(path string) bool {
+	lower := strings.ToLower(strings.TrimSpace(path))
+	for _, ext := range []string{".opus", ".mp3", ".m4a", ".ogg", ".flac", ".wav", ".aac"} {
+		if strings.HasSuffix(lower, ext) {
+			return true
+		}
+	}
+	return false
+}
+
 func isTransientStreamTitle(title string) bool {
 	lower := strings.ToLower(strings.TrimSpace(title))
 	return lower == "" ||
@@ -457,10 +467,13 @@ func (s *State) playVideoWithFollowUp(v model.Video, mode string, followUp []mod
 	targetVideo := v
 	offlineLocal := false
 	if !isMixTarget(v.ID, mode) {
+		wantVideoOnly := mode == "video" || mode == "window" || mode == "pip" || mode == "fs"
 		if lp, ok := s.Deps.Downloader.(localFileProvider); ok {
 			if localPath := strings.TrimSpace(lp.LocalFile(v.ID)); localPath != "" {
-				targetVideo.LocalPath = localPath
-				offlineLocal = true
+				if !wantVideoOnly || !isAudioOnlyFileExt(localPath) {
+					targetVideo.LocalPath = localPath
+					offlineLocal = true
+				}
 			}
 		}
 	}

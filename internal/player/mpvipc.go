@@ -330,7 +330,7 @@ func NewIPCClient(opts ...IPCOption) *IPCClient {
 		initialBackoff:  100 * time.Millisecond,
 		maxBackoff:      5 * time.Second,
 		cmdTimeout:      2 * time.Second,
-		fadeDuration:    90 * time.Millisecond,
+		fadeDuration:    45 * time.Millisecond,
 		sbClient:        NewSponsorBlockClient(),
 		nowFn:           time.Now,
 		ctx:             ctx,

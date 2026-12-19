@@ -743,12 +743,12 @@ func TestStreamResolver_InnerTubeFastPathAndFallback(t *testing.T) {
 		if _, err := os.Stat(markerFile); !os.IsNotExist(err) {
 			t.Fatalf("expected InnerTube fast path to skip yt-dlp binary completely")
 		}
-		if len(gotClients) < 2 || gotClients[0] != "ANDROID_VR" || gotClients[1] != "VISIONOS" {
-			t.Fatalf("expected ANDROID_VR for audioOnly and VISIONOS for video mode, got %v", gotClients)
+		if len(gotClients) < 2 || gotClients[0] != "VISIONOS" || gotClients[1] != "VISIONOS" {
+			t.Fatalf("expected VISIONOS first for both audioOnly and video mode, got %v", gotClients)
 		}
 	})
 
-	t.Run("audioOnly prioritizes ANDROID_VR progressive Opus for AudioDiskCache and falls back to VISIONOS HLS", func(t *testing.T) {
+	t.Run("audioOnly prioritizes VISIONOS HLS and falls back to ANDROID_VR progressive Opus when VISIONOS fails", func(t *testing.T) {
 		tmpDir := t.TempDir()
 		bin := writeFakeYTDLP(t, "exit 1\n")
 		opusPayload := strings.Repeat("OggS-opus-48khz-frame-", 128)
@@ -773,6 +773,14 @@ func TestStreamResolver_InnerTubeFastPathAndFallback(t *testing.T) {
 					} `json:"context"`
 				}
 				_ = json.NewDecoder(r.Body).Decode(&req)
+				if req.Context.Client.ClientName == "VISIONOS" {
+					if req.VideoID == "opusVid0001" {
+						_, _ = w.Write([]byte(`{"playabilityStatus":{"status":"UNPLAYABLE"}}`))
+						return
+					}
+					_, _ = fmt.Fprintf(w, `{"playabilityStatus":{"status":"OK"},"streamingData":{"hlsManifestUrl":%q}}`, srv.URL+"/hls/master.m3u8")
+					return
+				}
 				if req.Context.Client.ClientName == "ANDROID_VR" {
 					if req.VideoID == "vrFailVid01" {
 						_, _ = w.Write([]byte(`{"playabilityStatus":{"status":"UNPLAYABLE"}}`))
@@ -787,10 +795,6 @@ func TestStreamResolver_InnerTubeFastPathAndFallback(t *testing.T) {
 							]
 						}
 					}`, srv.URL+"/audio/itag140.m4a", srv.URL+"/audio/itag251.webm?c=ANDROID_VR")
-					return
-				}
-				if req.Context.Client.ClientName == "VISIONOS" {
-					_, _ = fmt.Fprintf(w, `{"playabilityStatus":{"status":"OK"},"streamingData":{"hlsManifestUrl":%q}}`, srv.URL+"/hls/master.m3u8")
 					return
 				}
 				_, _ = w.Write([]byte(`{"playabilityStatus":{"status":"UNPLAYABLE"}}`))
@@ -1848,4 +1852,145 @@ func TestStreamResolver_MultiAudioPrefersOriginalOverAutoDubbedTracks(t *testing
 			t.Fatalf("expected yt-dlp -S lang,acodec:opus,abr to keep language preference above bitrate, got:\n%s", string(rawArgs))
 		}
 	})
+}
+
+func TestStreamResolver_ParallelHLSAndLocalSeg0Prefetch(t *testing.T) {
+	tmpDir := t.TempDir()
+	bin := writeFakeYTDLP(t, "exit 1\n")
+
+	var mu sync.Mutex
+	var gotClients []string
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/guide":
+			_, _ = w.Write([]byte(`{"responseContext":{"visitorData":"vd_fast"}}`))
+		case "/hls/master.m3u8":
+			_, _ = fmt.Fprintf(w,
+				"#EXTM3U\n"+
+					"#EXT-X-MEDIA:URI=%q,TYPE=AUDIO,GROUP-ID=\"234\",NAME=\"Original\",DEFAULT=YES\n"+
+					"#EXT-X-STREAM-INF:BANDWIDTH=1500000,RESOLUTION=1280x720,CODECS=\"avc1.4d401f\",AUDIO=\"234\"\n"+
+					"%s\n",
+				srv.URL+"/hls/a234.m3u8", srv.URL+"/hls/v720.m3u8",
+			)
+		case "/hls/a234.m3u8":
+			_, _ = fmt.Fprintf(w, "#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:5.0,\n%s/seg-a0.ts\n#EXTINF:5.0,\n%s/seg-a1.ts\n#EXT-X-ENDLIST\n", srv.URL, srv.URL)
+		case "/hls/v720.m3u8":
+			_, _ = fmt.Fprintf(w, "#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:5.0,\n%s/seg-v0.ts\n#EXTINF:5.0,\n%s/seg-v1.ts\n#EXT-X-ENDLIST\n", srv.URL, srv.URL)
+		case "/seg-a0.ts":
+			w.Header().Set("Content-Type", "video/mp2t")
+			pkt := make([]byte, 376)
+			pkt[0] = 0x47
+			pkt[188] = 0x47
+			copy(pkt[4:], "AUDIO-SEG0")
+			_, _ = w.Write(pkt)
+		case "/seg-v0.ts":
+			w.Header().Set("Content-Type", "video/mp2t")
+			pkt := make([]byte, 376)
+			pkt[0] = 0x47
+			pkt[188] = 0x47
+			copy(pkt[4:], "VIDEO-SEG0")
+			_, _ = w.Write(pkt)
+		default:
+			var req struct {
+				Context struct {
+					Client struct {
+						ClientName string `json:"clientName"`
+					} `json:"client"`
+				} `json:"context"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			gotClients = append(gotClients, req.Context.Client.ClientName)
+			mu.Unlock()
+			if req.Context.Client.ClientName == "VISIONOS" {
+				_, _ = fmt.Fprintf(w, `{"playabilityStatus":{"status":"OK"},"streamingData":{"hlsManifestUrl":%q}}`, srv.URL+"/hls/master.m3u8")
+				return
+			}
+			_, _ = w.Write([]byte(`{"playabilityStatus":{"status":"LOGIN_REQUIRED"}}`))
+		}
+	}))
+	defer srv.Close()
+
+	r := NewStreamResolver(bin, 720)
+	r.SetDiskCachePath(filepath.Join(tmpDir, "streams.json"))
+	r.SetInnerTubeEndpoint(srv.URL + "/player")
+
+	stA, ok := r.WaitOrGetForMode(context.Background(), "fastAudio01", true, 3*time.Second)
+	if !ok {
+		t.Fatal("WaitOrGetForMode audio failed")
+	}
+	mu.Lock()
+	firstClient := ""
+	if len(gotClients) > 0 {
+		firstClient = gotClients[0]
+	}
+	mu.Unlock()
+	if firstClient != "VISIONOS" {
+		t.Fatalf("first audio client = %q, want VISIONOS (skipping broken ANDROID_VR)", firstClient)
+	}
+
+	rawAudioM3U8, err := os.ReadFile(stA.AudioURL)
+	if err != nil {
+		t.Fatalf("read cached audio m3u8: %v", err)
+	}
+	audioLines := strings.Split(strings.TrimSpace(string(rawAudioM3U8)), "\n")
+	var seg0Line, seg1Line string
+	for _, ln := range audioLines {
+		ln = strings.TrimSpace(ln)
+		if ln == "" || strings.HasPrefix(ln, "#") {
+			continue
+		}
+		if seg0Line == "" {
+			seg0Line = ln
+		} else if seg1Line == "" {
+			seg1Line = ln
+		}
+	}
+	if strings.HasPrefix(seg0Line, "http") {
+		t.Fatalf("expected segment 0 in audio.m3u8 to be prefetched locally, got remote URL %q", seg0Line)
+	}
+	if seg0Bytes, err := os.ReadFile(seg0Line); err != nil || len(seg0Bytes) != 376 || seg0Bytes[0] != 0x47 || !strings.HasPrefix(string(seg0Bytes[4:]), "AUDIO-SEG0") {
+		t.Fatalf("unexpected local seg0 content err=%v len=%d", err, len(seg0Bytes))
+	}
+	if !strings.HasSuffix(seg1Line, "/seg-a1.ts") {
+		t.Fatalf("expected segment 1 to remain remote URL, got %q", seg1Line)
+	}
+
+	stV, ok := r.ResolveForCast(context.Background(), "fastVideo01", false, 720)
+	if !ok {
+		t.Fatal("ResolveForCast video failed")
+	}
+	rawVideoM3U8, err := os.ReadFile(stV.VideoURL)
+	if err != nil {
+		t.Fatalf("read cached video m3u8: %v", err)
+	}
+	if strings.Contains(string(rawVideoM3U8), "/seg-v0.ts") {
+		t.Fatalf("expected video segment 0 to be rewritten to local prefetched file, got:\n%s", string(rawVideoM3U8))
+	}
+}
+
+func TestIsValidMediaSegmentPayload(t *testing.T) {
+	tsPkt := make([]byte, 376)
+	tsPkt[0] = 0x47
+	tsPkt[188] = 0x47
+
+	cases := []struct {
+		name string
+		data []byte
+		want bool
+	}{
+		{"mpegts 188-byte sync", tsPkt, true},
+		{"rfc8216 ID3 packed audio", []byte("ID3\x04\x00\x00\x00\x00\x00#PRIV\x00com.apple.streaming"), true},
+		{"raw ADTS AAC syncword", []byte{0xFF, 0xF1, 0x50, 0x80, 0x02, 0x1F, 0xFC}, true},
+		{"fMP4 styp box", []byte{0x00, 0x00, 0x00, 0x18, 's', 't', 'y', 'p', 'm', 's', 'd', 'h'}, true},
+		{"JSON error body", []byte(`{"playabilityStatus":{"status":"UNPLAYABLE"}}`), false},
+		{"HTML error body", []byte(`<!DOCTYPE html><html><body>403 Forbidden</body></html>`), false},
+		{"empty", nil, false},
+	}
+	for _, tc := range cases {
+		if got := isValidMediaSegmentPayload(tc.data); got != tc.want {
+			t.Errorf("isValidMediaSegmentPayload(%s) = %v, want %v", tc.name, got, tc.want)
+		}
+	}
 }

@@ -137,7 +137,43 @@ func isUsableStreamTarget(target string) bool {
 		return true
 	}
 	info, err := os.Stat(trimmed)
-	return err == nil && !info.IsDir() && info.Size() > 0
+	if err != nil || info.IsDir() || info.Size() <= 0 {
+		return false
+	}
+	if strings.HasSuffix(strings.ToLower(trimmed), ".m3u8") {
+		return isUsableLocalM3U8(trimmed)
+	}
+	return true
+}
+
+func isUsableLocalM3U8(path string) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = f.Close() }()
+	raw, err := io.ReadAll(io.LimitReader(f, 8192))
+	if err != nil || len(raw) == 0 {
+		return false
+	}
+	checked := 0
+	for _, line := range strings.Split(string(raw), "\n") {
+		tr := strings.TrimSpace(line)
+		if tr == "" || strings.HasPrefix(tr, "#") {
+			continue
+		}
+		checked++
+		if !strings.HasPrefix(tr, "http://") && !strings.HasPrefix(tr, "https://") {
+			info, serr := os.Stat(tr)
+			if serr != nil || info.IsDir() || info.Size() <= 0 {
+				return false
+			}
+		}
+		if checked >= 4 {
+			break
+		}
+	}
+	return checked > 0
 }
 
 func isUsableResolvedStream(st ResolvedStream, now time.Time) bool {
@@ -509,10 +545,15 @@ func (r *StreamResolver) ResolveForCast(ctx context.Context, videoID string, aud
 	hc := r.httpClient
 	endpoint := r.innerTubeURL
 	enabled := r.enableInnerTube
+	curQuality := r.quality
+	cachedMain, hitMain := r.cache[videoID]
 	r.mu.RUnlock()
+	now := time.Now()
+	if hitMain && curQuality > 0 && curQuality <= maxHeight && isUsableResolvedStream(cachedMain, now) {
+		return cachedMain, true
+	}
 	if enabled && hc != nil && endpoint != "" {
 		cacheKey := fmt.Sprintf("%s:%d", videoID, maxHeight)
-		now := time.Now()
 		r.mu.RLock()
 		cached, hit := r.castCache[cacheKey]
 		r.mu.RUnlock()
@@ -1074,8 +1115,8 @@ var (
 		iosClientSpec,
 	}
 	innerTubeAudioClients = []innerTubeClientSpec{
-		androidVRClientSpec,
 		visionOSClientSpec,
+		androidVRClientSpec,
 		iosClientSpec,
 	}
 )
@@ -1354,10 +1395,11 @@ func (r *StreamResolver) resolveViaInnerTube(ctx context.Context, hc *http.Clien
 }
 
 var (
-	m3u8AttrRe    = regexp.MustCompile(`([A-Z0-9-]+)=("[^"]*"|[^,]*)`)
-	urlPathExpRe  = regexp.MustCompile(`/expire/(\d{9,12})(?:/|$)`)
-	maxHLSFiles   = 200
-	maxHLSFileAge = 3 * time.Hour
+	m3u8AttrRe              = regexp.MustCompile(`([A-Z0-9-]+)=("[^"]*"|[^,]*)`)
+	urlPathExpRe            = regexp.MustCompile(`/expire/(\d{9,12})(?:/|$)`)
+	maxHLSFiles             = 400
+	maxHLSFileAge           = 3 * time.Hour
+	firstSegPrefetchTimeout = 1100 * time.Millisecond
 )
 
 func parseM3U8Attrs(attrLine string) map[string]string {
@@ -1657,12 +1699,32 @@ func (r *StreamResolver) resolveInnerTubeHLS(ctx context.Context, hc *http.Clien
 	}
 
 	vTag := fmt.Sprintf("v%d", maxHeight)
-	videoTarget, vExp := r.cacheVODMediaM3U8(ctx, hc, videoID, vTag, chosen.uri)
-	audioTarget := ""
+	audioURI := ""
 	if chosen.audioGroup != "" && audioByGroup[chosen.audioGroup] != "" {
-		audioTarget, _ = r.cacheVODMediaM3U8(ctx, hc, videoID, "a", audioByGroup[chosen.audioGroup])
+		audioURI = audioByGroup[chosen.audioGroup]
 	} else if bestAudioURI != "" && chosen.audioGroup != "" {
-		audioTarget, _ = r.cacheVODMediaM3U8(ctx, hc, videoID, "a", bestAudioURI)
+		audioURI = bestAudioURI
+	}
+
+	var (
+		videoTarget string
+		vExp        time.Time
+		audioTarget string
+	)
+	if audioURI != "" {
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			videoTarget, vExp = r.cacheVODMediaM3U8(ctx, hc, videoID, vTag, chosen.uri)
+		}()
+		go func() {
+			defer wg.Done()
+			audioTarget, _ = r.cacheVODMediaM3U8(ctx, hc, videoID, "a", audioURI)
+		}()
+		wg.Wait()
+	} else {
+		videoTarget, vExp = r.cacheVODMediaM3U8(ctx, hc, videoID, vTag, chosen.uri)
 	}
 	return ResolvedStream{
 		VideoURL:  videoTarget,
@@ -1718,40 +1780,56 @@ func (r *StreamResolver) cacheVODMediaM3U8(ctx context.Context, hc *http.Client,
 		return mediaURL, fallbackExp
 	}
 
-	// Resolve any relative segment URLs against mediaURL and inspect expiry from the first segment URL.
+	if err := os.MkdirAll(hlsDir, 0o700); err != nil {
+		return mediaURL, fallbackExp
+	}
+
+	// Resolve any relative segment URLs against mediaURL, inspect expiry from the
+	// first segment URL, and opportunistically pre-cache segment 0 via our pooled
+	// HTTP/2 client so mpv and ffmpeg skip cold CDN DNS/TLS handshakes on byte 1.
 	exp := fallbackExp
-	var rewritten strings.Builder
-	rewritten.Grow(len(text) + 128)
+	rawLines := strings.Split(text, "\n")
+	outLines := make([]string, 0, len(rawLines))
 	foundSeg := false
-	for _, rawLine := range strings.Split(text, "\n") {
+	firstSegIdx := -1
+	firstSegURL := ""
+	hasEncryption := false
+	for _, rawLine := range rawLines {
 		trimmed := strings.TrimSpace(rawLine)
+		if strings.HasPrefix(trimmed, "#EXT-X-KEY:") && !strings.Contains(trimmed, "METHOD=NONE") {
+			hasEncryption = true
+		}
 		if trimmed != "" && !strings.HasPrefix(trimmed, "#") {
 			absSeg := resolveRelativeM3U8URL(mediaURL, trimmed)
 			if !foundSeg {
 				foundSeg = true
 				exp = extractStreamExpiry(absSeg)
+				firstSegIdx = len(outLines)
+				firstSegURL = absSeg
 			}
-			rewritten.WriteString(absSeg)
-			rewritten.WriteByte('\n')
+			outLines = append(outLines, absSeg)
 			continue
 		}
-		rewritten.WriteString(trimmed)
-		rewritten.WriteByte('\n')
+		outLines = append(outLines, trimmed)
 	}
 	if !foundSeg {
 		return mediaURL, fallbackExp
 	}
 
-	if err := os.MkdirAll(hlsDir, 0o700); err != nil {
-		return mediaURL, exp
+	if !hasEncryption && firstSegIdx >= 0 && firstSegURL != "" {
+		if localSeg0 := r.prefetchFirstHLSSegment(ctx, hc, hlsDir, safeID, kindTag, firstSegURL); localSeg0 != "" {
+			outLines[firstSegIdx] = localSeg0
+		}
 	}
+
+	rewritten := strings.Join(outLines, "\n") + "\n"
 	destPath := filepath.Join(hlsDir, fmt.Sprintf("%s-%s.m3u8", safeID, kindTag))
 	tmpFile, err := os.CreateTemp(hlsDir, ".tmp-hls-*")
 	if err != nil {
 		return mediaURL, exp
 	}
 	tmpPath := tmpFile.Name()
-	if _, err := tmpFile.WriteString(rewritten.String()); err != nil {
+	if _, err := tmpFile.WriteString(rewritten); err != nil {
 		_ = tmpFile.Close()
 		_ = os.Remove(tmpPath)
 		return mediaURL, exp
@@ -1767,6 +1845,100 @@ func (r *StreamResolver) cacheVODMediaM3U8(ctx context.Context, hc *http.Client,
 	}
 	r.pruneHLSCacheDir(hlsDir)
 	return destPath, exp
+}
+
+func isValidMediaSegmentPayload(data []byte) bool {
+	if len(data) >= 188 && data[0] == 0x47 && (len(data) < 189 || data[188] == 0x47) {
+		return true // MPEG-TS 188-byte sync byte framing
+	}
+	if len(data) >= 10 && data[0] == 'I' && data[1] == 'D' && data[2] == '3' {
+		return true // RFC 8216 HLS packed audio (ID3 timestamp header + ADTS AAC/MP3)
+	}
+	if len(data) >= 4 && data[0] == 0xFF && (data[1]&0xF0) == 0xF0 {
+		return true // Raw ADTS AAC / MPEG audio frame syncword
+	}
+	if len(data) >= 8 {
+		box := string(data[4:8])
+		if box == "ftyp" || box == "styp" || box == "moof" || box == "sidx" {
+			return true // ISO BMFF / fMP4 segment
+		}
+	}
+	return false
+}
+
+func seg0CapForKind(kindTag string) int64 {
+	if kindTag == "a" {
+		return 512 * 1024 // Audio seg0 is ~80-170 KiB
+	}
+	// Prefetch video seg0 for <=720p (e.g. v360, v480, v720 used by Cast and default 720p),
+	// while skipping 1080p+ (v0, v1080) where multi-MB segments stream faster directly in mpv.
+	switch kindTag {
+	case "v144", "v240", "v360", "v480", "v720":
+		return 2 * 1024 * 1024
+	default:
+		return 0
+	}
+}
+
+func (r *StreamResolver) prefetchFirstHLSSegment(ctx context.Context, hc *http.Client, hlsDir, safeID, kindTag, segURL string) string {
+	maxBytes := seg0CapForKind(kindTag)
+	if maxBytes <= 0 {
+		return ""
+	}
+	if !strings.HasPrefix(segURL, "http://") && !strings.HasPrefix(segURL, "https://") {
+		return ""
+	}
+	segCtx, cancel := context.WithTimeout(ctx, firstSegPrefetchTimeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(segCtx, http.MethodGet, segURL, nil)
+	if err != nil {
+		return ""
+	}
+	req.Header.Set("User-Agent", visionOSUserAgent)
+	resp, err := hc.Do(req)
+	if err != nil {
+		return ""
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return ""
+	}
+	if resp.ContentLength > maxBytes {
+		return ""
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+	if err != nil || len(data) == 0 || int64(len(data)) > maxBytes {
+		return ""
+	}
+	if resp.ContentLength > 0 && int64(len(data)) != resp.ContentLength {
+		return ""
+	}
+	if !isValidMediaSegmentPayload(data) {
+		return ""
+	}
+
+	destPath := filepath.Join(hlsDir, fmt.Sprintf("%s-%s-seg0.ts", safeID, kindTag))
+	tmpFile, err := os.CreateTemp(hlsDir, ".tmp-seg0-*")
+	if err != nil {
+		return ""
+	}
+	tmpPath := tmpFile.Name()
+	if _, err := tmpFile.Write(data); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
+		return ""
+	}
+	if err := tmpFile.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return ""
+	}
+	_ = os.Chmod(tmpPath, 0o600)
+	if err := os.Rename(tmpPath, destPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return ""
+	}
+	return destPath
 }
 
 func (r *StreamResolver) pruneHLSCacheDir(hlsDir string) {

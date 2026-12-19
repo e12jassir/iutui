@@ -423,7 +423,7 @@ func (c *IPCClient) playWithResume(ctx context.Context, v model.Video, mode stri
 		return ctx.Err()
 	}
 
-	skipReconnect, ok := c.cutActivePlayback(waitCtx, seq)
+	wasPlaying, skipReconnect, ok := c.cutActivePlayback(waitCtx, seq)
 	if !ok {
 		return nil
 	}
@@ -449,7 +449,7 @@ func (c *IPCClient) playWithResume(ctx context.Context, v model.Video, mode stri
 		}
 	}
 
-	if err := c.playOnSingleMPV(ctx, waitCtx, seq, v, plan, skipReconnect, startPos, startPaused); err != nil {
+	if err := c.playOnSingleMPV(ctx, waitCtx, seq, v, plan, wasPlaying, skipReconnect, startPos, startPaused); err != nil {
 		return err
 	}
 
@@ -458,18 +458,19 @@ func (c *IPCClient) playWithResume(ctx context.Context, v model.Video, mode stri
 	return nil
 }
 
-func (c *IPCClient) cutActivePlayback(waitCtx context.Context, seq uint64) (skipReconnect bool, ok bool) {
+func (c *IPCClient) cutActivePlayback(waitCtx context.Context, seq uint64) (wasPlaying bool, skipReconnect bool, ok bool) {
 	if c.isConnected() || (c.hasManagedProc() && c.tryConnectImmediateCtx(waitCtx, 200*time.Millisecond)) {
 		if !c.isCurrentPlay(seq) || c.ctx.Err() != nil {
-			return false, false
+			return false, false, false
 		}
-		if c.fadeDuration > 0 && c.isAudioActivelyPlaying() {
+		wasPlaying = c.isAudioActivelyPlaying()
+		if c.fadeDuration > 0 && wasPlaying {
 			fseq, fctx := c.beginFade()
 			mergedCtx, cancelMerged := c.mergeFadeCtx(fctx, waitCtx)
 			c.fadeOutSync(mergedCtx, fseq)
 			cancelMerged()
 			if !c.isCurrentPlay(seq) || c.ctx.Err() != nil {
-				return false, false
+				return false, false, false
 			}
 		}
 		conn := c.getConn()
@@ -478,7 +479,7 @@ func (c *IPCClient) cutActivePlayback(waitCtx context.Context, seq uint64) (skip
 		stopCancel()
 		if stopErr != nil {
 			if !c.isCurrentPlay(seq) || c.ctx.Err() != nil {
-				return false, false
+				return false, false, false
 			}
 			if conn != nil {
 				c.handleDisconnect(conn)
@@ -489,13 +490,13 @@ func (c *IPCClient) cutActivePlayback(waitCtx context.Context, seq uint64) (skip
 				quitCancel()
 			}
 			c.killManagedMPV()
-			return true, true
+			return false, true, true
 		}
-		return false, true
+		return wasPlaying, false, true
 	}
 	if c.hasManagedProc() {
 		if !c.isCurrentPlay(seq) || c.ctx.Err() != nil {
-			return false, false
+			return false, false, false
 		}
 		if c.isConnected() && !c.hasManagedProc() {
 			quitCtx, quitCancel := context.WithTimeout(waitCtx, 150*time.Millisecond)
@@ -503,9 +504,9 @@ func (c *IPCClient) cutActivePlayback(waitCtx context.Context, seq uint64) (skip
 			quitCancel()
 		}
 		c.killManagedMPV()
-		return true, true
+		return false, true, true
 	}
-	return false, true
+	return false, false, true
 }
 
 func (c *IPCClient) resolvePlayTarget(waitCtx context.Context, v model.Video, mode string) resolvedPlayTarget {
@@ -727,7 +728,7 @@ func (c *IPCClient) WarmUp() {
 	c.signalWake()
 }
 
-func (c *IPCClient) playOnSingleMPV(ctx, waitCtx context.Context, seq uint64, v model.Video, plan resolvedPlayTarget, skipReconnect bool, startPos float64, startPaused bool) error {
+func (c *IPCClient) playOnSingleMPV(ctx, waitCtx context.Context, seq uint64, v model.Video, plan resolvedPlayTarget, wasPlaying, skipReconnect bool, startPos float64, startPaused bool) error {
 	if !skipReconnect && !c.isConnected() {
 		if c.hasManagedProc() || socketExists(c.socketFinder()) {
 			_ = c.tryConnectImmediateCtx(waitCtx, 150*time.Millisecond)
@@ -744,7 +745,7 @@ func (c *IPCClient) playOnSingleMPV(ctx, waitCtx context.Context, seq uint64, v 
 		return ctx.Err()
 	}
 
-	if !startPaused && c.tryPlayViaIPC(waitCtx, seq, v, plan, startPos) {
+	if !startPaused && c.tryPlayViaIPC(waitCtx, seq, v, plan, wasPlaying, startPos) {
 		c.step3Mu.Unlock()
 		return nil
 	}
@@ -827,7 +828,7 @@ func (c *IPCClient) playOnSingleMPV(ctx, waitCtx context.Context, seq uint64, v 
 	return nil
 }
 
-func (c *IPCClient) tryPlayViaIPC(waitCtx context.Context, seq uint64, v model.Video, plan resolvedPlayTarget, startPos float64) bool {
+func (c *IPCClient) tryPlayViaIPC(waitCtx context.Context, seq uint64, v model.Video, plan resolvedPlayTarget, wasPlaying bool, startPos float64) bool {
 	if !c.isConnected() {
 		return false
 	}
@@ -868,10 +869,13 @@ func (c *IPCClient) tryPlayViaIPC(waitCtx context.Context, seq uint64, v model.V
 	}
 
 	var fseq uint64
-	if c.fadeDuration > 0 {
+	if c.fadeDuration > 0 && wasPlaying {
 		fseq, _ = c.beginFade()
 		c.setGainBestEffort(waitCtx, fadeFloorDB)
 		c.pendingFadeIn.Store(true)
+	} else if c.fadeDuration > 0 {
+		c.resetFadeState()
+		c.setGainBestEffort(waitCtx, 0.0)
 	}
 
 	c.armDirectStreamFallback(seq, v, plan)
@@ -948,7 +952,7 @@ func (c *IPCClient) tryPlayViaIPC(waitCtx context.Context, seq uint64, v model.V
 	c.broadcast(st)
 	if c.isCurrentPlay(seq) {
 		_, _ = c.sendCommand(waitCtx, "set_property", "pause", false)
-		if c.fadeDuration > 0 {
+		if c.fadeDuration > 0 && wasPlaying {
 			c.scheduleFadeInSafety(fseq, max(200*time.Millisecond, 6*c.fadeDuration))
 		}
 	}
