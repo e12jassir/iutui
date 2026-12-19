@@ -259,3 +259,145 @@ func TestServerFFmpegHeadDoesNotSpawnProcess(t *testing.T) {
 		t.Errorf("Content-Type = %q, want video/mpeg", ct)
 	}
 }
+
+func TestBuildFFmpegArgsScopesProbeFlagsPerInputAndFlushesMuxer(t *testing.T) {
+	args, err := BuildFFmpegArgs(StreamSpec{
+		VideoURL: "https://example.com/v.m3u8",
+		AudioURL: "https://example.com/a.m3u8",
+	})
+	if err != nil {
+		t.Fatalf("BuildFFmpegArgs() error = %v", err)
+	}
+	var inputPositions []int
+	var probePositions []int
+	for i, a := range args {
+		if a == "-i" {
+			inputPositions = append(inputPositions, i)
+		}
+		if a == "-probesize" {
+			probePositions = append(probePositions, i)
+		}
+	}
+	if len(inputPositions) != 2 {
+		t.Fatalf("expected 2 -i inputs, got %d in %v", len(inputPositions), args)
+	}
+	if len(probePositions) < 2 || probePositions[0] >= inputPositions[0] || probePositions[1] <= inputPositions[0] || probePositions[1] >= inputPositions[1] {
+		t.Fatalf("expected per-input -probesize before BOTH inputs 0 and 1, got probes=%v inputs=%v args=%v", probePositions, inputPositions, args)
+	}
+	for _, want := range []string{"-flush_packets", "-muxdelay", "-muxpreload"} {
+		if !slices.Contains(args, want) {
+			t.Errorf("expected low-latency muxer flag %q in %v", want, args)
+		}
+	}
+}
+
+func TestServerFFmpegSurvivesDLNAProbeGetWithoutRespawning(t *testing.T) {
+	dir := t.TempDir()
+	countFile := filepath.Join(dir, "spawns.txt")
+	fakeFFmpeg := filepath.Join(dir, "fake-ffmpeg.sh")
+	script := "#!/bin/sh\necho x >> \"" + countFile + "\"\nsleep 0.08\nhead -c 65536 /dev/zero | tr '\\0' 'M'\n"
+	if err := os.WriteFile(fakeFFmpeg, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	srv, err := New(fakeFFmpeg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	streamURL, _, err := srv.Register(StreamSpec{
+		VideoURL: "https://manifest.googlevideo.com/hls_playlist/index.m3u8",
+	}, "127.0.0.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.Prewarm(streamURL)
+
+	// Simulate Samsung Tizen SetAVTransportURI Probe GET #1 (reads 4 KiB and closes socket).
+	probeResp, err := http.Get(streamURL)
+	if err != nil {
+		t.Fatalf("probe GET #1: %v", err)
+	}
+	probeBuf := make([]byte, 4096)
+	if _, err := io.ReadFull(probeResp.Body, probeBuf); err != nil {
+		t.Fatalf("read probe bytes: %v", err)
+	}
+	_ = probeResp.Body.Close()
+
+	// Simulate Samsung Tizen Play GET #2 (reads full 64 KiB stream).
+	playResp, err := http.Get(streamURL)
+	if err != nil {
+		t.Fatalf("play GET #2: %v", err)
+	}
+	fullBody, err := io.ReadAll(playResp.Body)
+	_ = playResp.Body.Close()
+	if err != nil {
+		t.Fatalf("read full stream: %v", err)
+	}
+	if len(fullBody) != 65536 {
+		t.Fatalf("full stream len = %d, want 65536", len(fullBody))
+	}
+
+	spawnsRaw, err := os.ReadFile(countFile)
+	if err != nil {
+		t.Fatalf("read spawn count: %v", err)
+	}
+	spawns := len(strings.Split(strings.TrimSpace(string(spawnsRaw)), "\n"))
+	if spawns != 1 {
+		t.Fatalf("ffmpeg spawn count across DLNA probe GET + playback GET = %d, want 1", spawns)
+	}
+}
+
+func TestSliceLocalM3U8ForSeekAndOutputSideHLSSeek(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "video.m3u8")
+	playlist := "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:7\n" +
+		"#EXTINF:7.0,\nhttps://cdn.example/seg0.ts\n" +
+		"#EXTINF:7.0,\nhttps://cdn.example/seg1.ts\n" +
+		"#EXTINF:7.0,\nhttps://cdn.example/seg2.ts\n" +
+		"#EXT-X-ENDLIST\n"
+	if err := os.WriteFile(src, []byte(playlist), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sliced, ok := sliceLocalM3U8ForSeek(src, 15.0)
+	if !ok {
+		t.Fatal("expected sliceLocalM3U8ForSeek to succeed")
+	}
+	defer os.Remove(sliced)
+
+	gotRaw, err := os.ReadFile(sliced)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := string(gotRaw)
+	if strings.Contains(got, "seg0.ts") || strings.Contains(got, "seg1.ts") {
+		t.Fatalf("expected seg0 and seg1 to be trimmed for startSec=15.0, got:\n%s", got)
+	}
+	if !strings.Contains(got, "seg2.ts") {
+		t.Fatalf("expected seg2.ts to remain in sliced playlist, got:\n%s", got)
+	}
+
+	// Remote HLS seek must place -ss AFTER -i (never input-side -ss before -i on HLS).
+	args, err := BuildFFmpegArgs(StreamSpec{
+		VideoURL: "https://manifest.googlevideo.com/v.m3u8",
+		AudioURL: "https://manifest.googlevideo.com/a.m3u8",
+		StartSec: 12.5,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lastInput := -1
+	ssIdx := -1
+	for i, a := range args {
+		if a == "-i" {
+			lastInput = i
+		}
+		if a == "-ss" {
+			ssIdx = i
+		}
+	}
+	if ssIdx <= lastInput {
+		t.Fatalf("expected -ss after last -i for HLS inputs, got ssIdx=%d lastInput=%d args=%v", ssIdx, lastInput, args)
+	}
+}

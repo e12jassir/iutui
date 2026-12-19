@@ -227,35 +227,57 @@ func ssdpSearch(ctx context.Context, timeout time.Duration) ([]string, error) {
 		return nil, err
 	}
 
-	mx := int(timeout.Seconds())
-	if mx < 1 {
-		mx = 1
+	sendBurst := func() {
+		for _, st := range []string{avTransportURN, mediaRendererURN} {
+			payload := fmt.Sprintf(
+				"M-SEARCH * HTTP/1.1\r\nHOST: %s\r\nMAN: \"ssdp:discover\"\r\nMX: 1\r\nST: %s\r\n\r\n",
+				ssdpMulticastAddr, st,
+			)
+			_, _ = conn.WriteToUDP([]byte(payload), dst)
+		}
 	}
-	if mx > 4 {
-		mx = 4
-	}
-	for _, st := range []string{avTransportURN, mediaRendererURN} {
-		payload := fmt.Sprintf(
-			"M-SEARCH * HTTP/1.1\r\nHOST: %s\r\nMAN: \"ssdp:discover\"\r\nMX: %d\r\nST: %s\r\n\r\n",
-			ssdpMulticastAddr, mx, st,
-		)
-		_, _ = conn.WriteToUDP([]byte(payload), dst)
-	}
+	sendBurst()
 
-	deadline := time.Now().Add(timeout)
-	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
-		deadline = ctxDeadline
+	hardDeadline := time.Now().Add(timeout)
+	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(hardDeadline) {
+		hardDeadline = ctxDeadline
 	}
-	_ = conn.SetReadDeadline(deadline)
 
 	seen := make(map[string]bool)
 	var locations []string
 	buf := make([]byte, 4096)
+	sentRetry := false
+	startTime := time.Now()
+	const quietWindow = 320 * time.Millisecond
+
 	for ctx.Err() == nil {
+		now := time.Now()
+		if !now.Before(hardDeadline) {
+			break
+		}
+		stepDeadline := hardDeadline
+		if len(locations) > 0 {
+			if q := now.Add(quietWindow); q.Before(stepDeadline) {
+				stepDeadline = q
+			}
+		} else if !sentRetry {
+			if retryAt := startTime.Add(220 * time.Millisecond); now.Before(retryAt) && retryAt.Before(stepDeadline) {
+				stepDeadline = retryAt
+			}
+		}
+		_ = conn.SetReadDeadline(stepDeadline)
 		n, _, err := conn.ReadFromUDP(buf)
 		if err != nil {
 			if ne, ok := err.(net.Error); ok && ne.Timeout() {
-				break
+				if len(locations) > 0 {
+					// At least one DLNA device responded and no new device arrived within quietWindow.
+					break
+				}
+				if !sentRetry && time.Now().Before(hardDeadline) {
+					sentRetry = true
+					sendBurst()
+					continue
+				}
 			}
 			break
 		}

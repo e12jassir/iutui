@@ -38,11 +38,11 @@ type Engine struct {
 	loadGen    uint64
 	loading    bool
 	seekTimer  *time.Timer
-	currentURI  string
-	nextURI     string
-	nextIdx     int
-	preloading  bool
-	status      player.Status
+	currentURI string
+	nextURI    string
+	nextIdx    int
+	preloading bool
+	status     player.Status
 	subs       map[chan player.Status]struct{}
 	pollCancel context.CancelFunc
 	closed     bool
@@ -97,8 +97,19 @@ func (e *Engine) buildMediaItem(ctx context.Context, v model.Video, audioOnly bo
 		IsLive:    v.IsLive,
 		StartSec:  startPos,
 	}
+	var precomputedArt string
+	var artWG sync.WaitGroup
+	if audioOnly && spec.LocalPath == "" && isStandardYouTubeID(strings.TrimSpace(v.ID)) {
+		artWG.Add(1)
+		go func() {
+			defer artWG.Done()
+			precomputedArt = bestArtworkURL(ctx, v, e.srv, e.dev.Info().Host)
+		}()
+	}
+
 	if spec.LocalPath == "" {
 		if e.resolver == nil {
+			artWG.Wait()
 			return MediaItem{}, castserver.RouteDecision{}, errors.New("cast engine has no stream resolver")
 		}
 		var st player.ResolvedStream
@@ -111,6 +122,7 @@ func (e *Engine) buildMediaItem(ctx context.Context, v model.Video, audioOnly bo
 			st, ok = e.resolver.WaitOrGetForMode(ctx, v.ID, audioOnly, 12*time.Second)
 		}
 		if !ok {
+			artWG.Wait()
 			return MediaItem{}, castserver.RouteDecision{}, fmt.Errorf("could not resolve stream for %s", v.ID)
 		}
 		spec.VideoURL = st.VideoURL
@@ -126,6 +138,7 @@ func (e *Engine) buildMediaItem(ctx context.Context, v model.Video, audioOnly bo
 			v.Title = st.Title
 		}
 	}
+	artWG.Wait()
 
 	streamURL, dec, err := e.srv.Register(spec, e.dev.Info().Host)
 	if err != nil {
@@ -135,7 +148,11 @@ func (e *Engine) buildMediaItem(ctx context.Context, v model.Video, audioOnly bo
 	effectiveAudioOnly := audioOnly || strings.HasPrefix(strings.ToLower(dec.ContentType), "audio/")
 	art := strings.TrimSpace(v.Thumbnail)
 	if effectiveAudioOnly {
-		art = bestArtworkURL(ctx, v, e.srv, e.dev.Info().Host)
+		if precomputedArt != "" {
+			art = precomputedArt
+		} else {
+			art = bestArtworkURL(ctx, v, e.srv, e.dev.Info().Host)
+		}
 	}
 	dur := parseModelDuration(v.Duration)
 	item := MediaItem{
@@ -184,6 +201,11 @@ func (e *Engine) loadTrack(ctx context.Context, v model.Video, audioOnly bool, s
 	if err != nil {
 		return err
 	}
+	// Pre-start ffmpeg while DLNA Stop + SetAVTransportURI SOAP calls travel over Wi-Fi
+	// so the TV's initial probe GET receives muxed bytes immediately from RAM.
+	if dec.Mode == castserver.ModeFFmpeg && e.srv != nil {
+		e.srv.Prewarm(item.URL)
+	}
 	if err := e.dev.Load(ctx, item); err != nil {
 		return err
 	}
@@ -217,9 +239,30 @@ func (e *Engine) loadTrack(ctx context.Context, v model.Video, audioOnly bool, s
 	e.mu.Unlock()
 
 	e.broadcast(stCopy)
-	go e.warmAlternateMode(v, !audioOnly, quality)
-	go e.preloadNext()
+	go e.schedulePostLoadWarmup(gen, v, !audioOnly, quality)
 	return nil
+}
+
+func (e *Engine) schedulePostLoadWarmup(gen uint64, v model.Video, targetAudioOnly bool, quality int) {
+	// Give the TV a 300ms uncontested window to open its playback GET before
+	// issuing SetNextAVTransportURI, and 2.5s before warming the opposite mode.
+	time.Sleep(300 * time.Millisecond)
+	e.mu.Lock()
+	active := !e.closed && e.loadGen == gen
+	e.mu.Unlock()
+	if !active {
+		return
+	}
+	e.preloadNext()
+
+	time.Sleep(2200 * time.Millisecond)
+	e.mu.Lock()
+	stillActive := !e.closed && e.loadGen == gen
+	e.mu.Unlock()
+	if !stillActive {
+		return
+	}
+	e.warmAlternateMode(v, targetAudioOnly, quality)
 }
 
 // warmAlternateMode pre-resolves the opposite mode (Video while playing Audio, or
@@ -573,7 +616,10 @@ func (e *Engine) ToggleVideoMode(ctx context.Context) (bool, error) {
 	// Pure local audio files (.mp3/.flac/.opus) have no video track to reload on the TV.
 	if hasCur && !isPureAudioLocal {
 		if err := e.loadTrack(ctx, cur, audioOnly, pos); err != nil {
-			return videoOn, err
+			e.mu.Lock()
+			e.audioOnly = !audioOnly
+			e.mu.Unlock()
+			return !videoOn, err
 		}
 	}
 	return videoOn, nil
@@ -803,7 +849,10 @@ func parseModelDuration(raw string) time.Duration {
 	return 0
 }
 
-var artworkHTTPClient = &http.Client{Timeout: 400 * time.Millisecond}
+var (
+	artworkHTTPClient = &http.Client{Timeout: 400 * time.Millisecond}
+	artworkURLCache   sync.Map
+)
 
 // bestArtworkURL upgrades low-res YouTube thumbnails (mqdefault/hqdefault) to
 // maxresdefault.jpg (1280x720) or sddefault.jpg, and extracts embedded cover art
@@ -811,21 +860,42 @@ var artworkHTTPClient = &http.Client{Timeout: 400 * time.Millisecond}
 func bestArtworkURL(ctx context.Context, v model.Video, srv *castserver.Server, targetHost string) string {
 	id := strings.TrimSpace(v.ID)
 	if isStandardYouTubeID(id) {
-		for _, variant := range []string{"maxresdefault.jpg", "sddefault.jpg"} {
-			candidate := "https://i.ytimg.com/vi/" + id + "/" + variant
-			req, err := http.NewRequestWithContext(ctx, http.MethodHead, candidate, nil)
-			if err != nil {
-				continue
-			}
-			resp, err := artworkHTTPClient.Do(req)
-			if err == nil {
-				_ = resp.Body.Close()
-				if resp.StatusCode == http.StatusOK {
-					return candidate
-				}
+		if cached, ok := artworkURLCache.Load(id); ok {
+			if s, ok := cached.(string); ok && s != "" {
+				return s
 			}
 		}
-		return "https://i.ytimg.com/vi/" + id + "/hqdefault.jpg"
+		variants := []string{"maxresdefault.jpg", "sddefault.jpg"}
+		okVariant := make([]bool, len(variants))
+		var wg sync.WaitGroup
+		for idx, variant := range variants {
+			wg.Add(1)
+			go func(i int, vr string) {
+				defer wg.Done()
+				candidate := "https://i.ytimg.com/vi/" + id + "/" + vr
+				req, err := http.NewRequestWithContext(ctx, http.MethodHead, candidate, nil)
+				if err != nil {
+					return
+				}
+				resp, err := artworkHTTPClient.Do(req)
+				if err == nil {
+					_ = resp.Body.Close()
+					if resp.StatusCode == http.StatusOK {
+						okVariant[i] = true
+					}
+				}
+			}(idx, variant)
+		}
+		wg.Wait()
+		chosen := "https://i.ytimg.com/vi/" + id + "/hqdefault.jpg"
+		for idx, variant := range variants {
+			if okVariant[idx] {
+				chosen = "https://i.ytimg.com/vi/" + id + "/" + variant
+				break
+			}
+		}
+		artworkURLCache.Store(id, chosen)
+		return chosen
 	}
 	thumb := strings.TrimSpace(v.Thumbnail)
 	if strings.HasPrefix(thumb, "http://") || strings.HasPrefix(thumb, "https://") {
